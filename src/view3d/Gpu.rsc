@@ -26,7 +26,7 @@ use iced::widget::shader::wgpu;
 use wgpu::util::DeviceExt;
 
 #[cfg(feature = "view3d")]
-use super::{Geometrie, Image, Maillage, MeshId, Style, View3d};
+use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MeshId, Style, View3d};
 
 /// Format de la profondeur (une extension y accorde son pipeline).
 #[cfg(feature = "view3d")]
@@ -126,7 +126,7 @@ struct MaillageGpu {
 enum Appel {
     Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, instance: u32 },
     Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
-    Traits { sommets: u32, instance: u32 },
+    Traits { premier: u32, sommets: u32, instance: u32 },
 }
 
 /// Ce qu'il faut pour dessiner une vue : uniforme, instances, traits, appels.
@@ -328,17 +328,31 @@ pub(crate) class Gpu {
                 }
             }
         }
-        let lignes: Vec<SommetTrait> = vue
+        let (centre, rayon) = vue.sphere();
+        let vue_proj = camera.projection(aspect, centre, rayon) * camera.vue();
+        let mut lignes: Vec<SommetTrait> = vue
             .tous_les_traits()
             .iter()
             .flat_map(|l| [SommetTrait { position: l.a, couleur: l.color }, SommetTrait { position: l.b, couleur: l.color }])
             .collect();
+        let identite = Mat4::IDENTITY.to_cols_array_2d();
         if !lignes.is_empty() {
             let instance = instances.len() as u32;
-            let identite = Mat4::IDENTITY.to_cols_array_2d();
             let normale = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
             instances.push(InstanceGpu { modele: identite, normale, teinte: [1.0; 4], params: [1.0, 0.0, 1.0, 0.0] });
-            traits.push(Appel::Traits { sommets: lignes.len() as u32, instance });
+            traits.push(Appel::Traits { premier: 0, sommets: lignes.len() as u32, instance });
+        }
+        if vue.axes && vue.style_axes == AxesStyle::SketchUp {
+            for m in axes_infinis(&camera, vue_proj, camera.plans(centre, rayon), [viewport[2], viewport[3]]) {
+                let premier = lignes.len() as u32;
+                lignes.push(SommetTrait { position: m.a.into(), couleur: m.couleur });
+                lignes.push(SommetTrait { position: m.b.into(), couleur: m.couleur });
+                // Pour les traits, la ligne 0 de `normale` porte le motif : direction a l'ecran, pointille.
+                let normale = [[m.ecran[0], m.ecran[1], 0.0, if m.pointille { 1.0 } else { 0.0 }], [0.0; 4], [0.0; 4]];
+                let instance = instances.len() as u32;
+                instances.push(InstanceGpu { modele: identite, normale, teinte: [1.0; 4], params: [1.0, 0.0, 1.0, m.profondeur] });
+                traits.push(Appel::Traits { premier, sommets: 2, instance });
+            }
         }
         translucides.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut appels = opaques;
@@ -346,8 +360,6 @@ pub(crate) class Gpu {
         appels.extend(translucides.into_iter().map(|(_, a)| a));
 
         // L'uniforme.
-        let (centre, rayon) = vue.sphere();
-        let vue_proj = camera.projection(aspect, centre, rayon) * camera.vue();
         let (section, cap, coupe) = match vue.coupe {
             Some(p) => {
                 let n = Vec3::from(p.normal).normalize_or_zero();
@@ -447,12 +459,12 @@ pub(crate) class Gpu {
                     passe.set_vertex_buffer(1, instances.slice(..));
                     passe.draw(0..*sommets, *instance..*instance + 1);
                 }
-                Appel::Traits { sommets, instance } => {
+                Appel::Traits { premier, sommets, instance } => {
                     let Some(t) = &c.traits else { continue };
                     passe.set_pipeline(&self.traits);
                     passe.set_vertex_buffer(0, t.slice(..));
                     passe.set_vertex_buffer(1, instances.slice(..));
-                    passe.draw(0..*sommets, *instance..*instance + 1);
+                    passe.draw(*premier..*premier + *sommets, *instance..*instance + 1);
                 }
             }
         }
@@ -744,4 +756,99 @@ impl Aretes {
         let tampon = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d aretes"), contents: contenu, usage: wgpu::BufferUsages::VERTEX });
         Aretes { tampon, vives: nb_vives.min(toutes), toutes }
     }
+}
+
+/// Un morceau d'axe infini (`AxesStyle::SketchUp`).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy)]
+struct MorceauAxe {
+    a: Vec3,
+    b: Vec3,
+    couleur: [f32; 4],
+    /// 0 : profondeur vraie ; 1 : au fond (au-dela du plan lointain) ; 2 :
+    /// devant tout (en deca du plan proche).
+    profondeur: f32,
+    /// Direction du morceau a l'ecran (pixels), pour le pointille.
+    ecran: [f32; 2],
+    pointille: bool,
+}
+
+/// Les trois axes, droites infinies, decoupes par les plans de la camera :
+/// entre les plans, la profondeur vraie (caches par le modele) ; au-dela du
+/// lointain, jusque presque au point de fuite, au fond ; en deca du proche
+/// (jusque pres de l'oeil en perspective), devant tout. `plans` : (proche, lointain) de
+/// `Camera::plans` ; `taille` : la place en pixels.
+#[cfg(feature = "view3d")]
+fn axes_infinis(camera: &Camera, vue_proj: Mat4, plans: (f32, f32), taille: [f32; 2]) -> Vec<MorceauAxe> {
+    const MARGE: f32 = 1.2;
+    const COULEURS: [[f32; 3]; 3] = [[0.92, 0.12, 0.12], [0.1, 0.72, 0.1], [0.15, 0.3, 0.98]];
+    let (proche, loin) = plans;
+    let (oeil, avant) = (camera.oeil(), camera.avant());
+    let tan = (camera.fov.to_radians() * 0.5).tan();
+    let (l, h) = (taille[0].max(1.0), taille[1].max(1.0));
+    let profondeur0 = (-oeil).dot(avant);
+    // Assez loin pour sortir de l'image sur le cote.
+    let largeur_vue = if camera.ortho { camera.demi_hauteur() } else { profondeur0.abs().max(proche) * tan };
+    let cote = 4.0 * (oeil.length() + largeur_vue * (l / h + 1.0) + loin);
+    let ecran = |p: Vec3| {
+        let c = vue_proj * p.extend(1.0);
+        [c.x / c.w * l * 0.5, -c.y / c.w * h * 0.5]
+    };
+    let mut morceaux = vec![];
+    for (k, rgb) in COULEURS.into_iter().enumerate() {
+        for signe in [1.0f32, -1.0] {
+            let mut d = Vec3::ZERO;
+            d[k] = signe;
+            let dd = d.dot(avant);
+            // Jusqu'ou aller : sortir de l'image, et (en perspective) arriver a
+            // moins d'un pixel du point de fuite.
+            let mut fin = cote;
+            if !camera.ortho && dd > 1e-6 {
+                let fuite = loin.max(oeil.length() * h / tan * 2.0) * 1e3;
+                fin = fin.max((fuite - profondeur0) / dd);
+            }
+            let couleur = if signe > 0.0 { [rgb[0], rgb[1], rgb[2], 1.0] } else { [rgb[0] * 0.7, rgb[1] * 0.7, rgb[2] * 0.7, 0.55] };
+            let pres_de_l_oeil = if camera.ortho { f32::NEG_INFINITY } else { proche * 1e-4 };
+            // En deca du plan proche : devant tout. En perspective, jusque tout
+            // pres de l'oeil (ce qui est derriere ne se voit pas).
+            let zones = [(proche, loin, 0.0), (loin, f32::INFINITY, 1.0), (pres_de_l_oeil, proche, 2.0)];
+            for (bas, haut, profondeur) in zones {
+                // Les t de [0, fin] ou la profondeur est dans [bas, haut].
+                let (mut t0, mut t1) = if dd.abs() < 1e-6 {
+                    if profondeur0 < bas || profondeur0 > haut {
+                        continue;
+                    }
+                    (0.0, fin)
+                } else {
+                    let (u, v) = ((bas - profondeur0) / dd, (haut - profondeur0) / dd);
+                    (u.min(v).max(0.0), u.max(v).min(fin))
+                };
+                // Et dans l'image (avec une marge) : pas de sommet a des millions
+                // de pixels, que le GPU decouperait mal.
+                let (c0, c1) = (vue_proj * glam::Vec4::new(0.0, 0.0, 0.0, 1.0), vue_proj * d.extend(0.0));
+                for (sx, sy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+                    // MARGE * w - (sx * x + sy * y) >= 0, lineaire en t.
+                    let f0 = MARGE * c0.w - sx * c0.x - sy * c0.y;
+                    let f1 = MARGE * c1.w - sx * c1.x - sy * c1.y;
+                    if f1.abs() < 1e-12 {
+                        if f0 < 0.0 {
+                            t1 = t0;
+                        }
+                    } else if f1 > 0.0 {
+                        t0 = t0.max(-f0 / f1);
+                    } else {
+                        t1 = t1.min(-f0 / f1);
+                    }
+                }
+                if t1 - t0 <= fin * 1e-7 {
+                    continue;
+                }
+                let (a, b) = (d * t0, d * t1);
+                let (ea, eb) = (ecran(a), ecran(b));
+                let dir = glam::Vec2::new(eb[0] - ea[0], eb[1] - ea[1]).normalize_or_zero();
+                morceaux.push(MorceauAxe { a, b, couleur, profondeur, ecran: dir.into(), pointille: signe < 0.0 });
+            }
+        }
+    }
+    morceaux
 }

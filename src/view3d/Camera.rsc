@@ -84,16 +84,21 @@ pub class Camera {
     /// Projection pour une image de rapport `aspect` (largeur / hauteur), la
     /// scene tenant dans la sphere (`centre`, `rayon`).
     pub(crate) fn projection(&self, aspect: f32, centre: Vec3, rayon: f32) -> Mat4 {
+        let (pres, loin) = self.plans(centre, rayon);
+        if self.ortho {
+            let h = self.demi_hauteur();
+            Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, pres, loin)
+        } else {
+            Mat4::perspective_rh(self.fov.to_radians(), aspect, pres, loin)
+        }
+    }
+
+    /// Les plans proche et lointain (profondeurs le long du regard) de `projection`.
+    pub(crate) fn plans(&self, centre: Vec3, rayon: f32) -> (f32, f32) {
         let dc = (self.oeil() - centre).length();
         let marge = self.distance * 0.01 + 1e-4;
         let loin = dc + 2.0 * rayon + marge;
-        if self.ortho {
-            let h = self.demi_hauteur();
-            Mat4::orthographic_rh(-h * aspect, h * aspect, -h, h, dc - 2.0 * rayon - marge, loin)
-        } else {
-            let pres = (dc - 2.0 * rayon).max(loin * 1e-4).max(1e-6);
-            Mat4::perspective_rh(self.fov.to_radians(), aspect, pres, loin)
-        }
+        if self.ortho { (dc - 2.0 * rayon - marge, loin) } else { ((dc - 2.0 * rayon).max(loin * 1e-4).max(1e-6), loin) }
     }
 
     /// Le rayon qui passe par le pixel (`x`, `y`) d'une image `l` x `h` :

@@ -125,6 +125,19 @@ pub enum StdView {
 }
 
 
+/// Le dessin des axes (`View3d::set_axes_style`).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxesStyle {
+    /// Trois segments a l'origine, un peu plus longs que la scene.
+    #[default]
+    Gizmo,
+    /// Comme SketchUp : des droites infinies qui traversent toute la vue, a
+    /// tout zoom ; partie positive pleine et saturee, partie negative plus
+    /// sombre, translucide et en pointille. Cachees par le modele, hors coupe.
+    SketchUp,
+}
+
 /// Comment la souris mene la camera (`View3d::set_navigation`).
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -132,7 +145,8 @@ pub enum Navigation {
     /// Glisser a gauche tourne, au milieu (ou Maj + gauche) deplace.
     #[default]
     Default,
-    /// Comme SketchUp : le bouton du milieu tourne (Maj : deplace), un double
+    /// Comme SketchUp : le bouton du milieu tourne (Maj : deplace ; glisser a
+    /// droite deplace aussi, un clic droit reste un `Picked`), un double
     /// clic du milieu recentre sur le point vise ; le bouton gauche reste a
     /// l'outil de l'application (sauf outils Orbit, Pan, Zoom : touches O, H,
     /// Z ; Maj + Z cadre tout ; Echap revient a Select).
@@ -229,6 +243,7 @@ pub class View3d {
     prochain: u64,
     pub(crate) lignes: Arc<Vec<Line>>,
     pub(crate) axes: bool,
+    pub(crate) style_axes: AxesStyle,
     pub(crate) grille: Option<f32>,
     pub(crate) coupe: Option<Plane>,
     pub(crate) camera: Camera,
@@ -244,6 +259,7 @@ pub class View3d {
             prochain: 1,
             lignes: Arc::new(vec![]),
             axes: false,
+            style_axes: AxesStyle::Gizmo,
             grille: None,
             coupe: None,
             camera: Camera::new(),
@@ -328,9 +344,14 @@ pub class View3d {
         self.lignes = Arc::new(lines);
     }
 
-    /// Les axes X (rouge), Y (vert), Z (bleu) a l'origine.
+    /// Les axes X (rouge), Y (vert), Z (bleu) a l'origine (voir `set_axes_style`).
     pub fn show_axes(&mut self, show: bool) {
         self.axes = show;
+    }
+
+    /// Segments a l'origine (`Gizmo`, par defaut) ou droites infinies (`SketchUp`).
+    pub fn set_axes_style(&mut self, style: AxesStyle) {
+        self.style_axes = style;
     }
 
     /// Une grille dans le plan Z = 0, de ce pas ; `None` : pas de grille.
@@ -536,7 +557,7 @@ pub class View3d {
     pub(crate) fn tous_les_traits(&self) -> Vec<Line> {
         let mut traits: Vec<Line> = self.lignes.iter().copied().collect();
         let boite = self.boite();
-        if self.axes {
+        if self.axes && self.style_axes == AxesStyle::Gizmo {
             let (_, r) = self.sphere();
             let l = if boite.is_some() { r * 1.2 } else { 1.0 };
             for (k, c) in [[0.9, 0.25, 0.25, 1.0], [0.3, 0.8, 0.3, 1.0], [0.3, 0.45, 0.95, 1.0]].into_iter().enumerate() {
@@ -830,5 +851,55 @@ mod tests {
         assert!(!(r == 255 && g == 0 && b == 0), "le centre est la cavite, pas un aplat");
         let paroi = image.pixel(50, 50 - 35);
         assert_eq!(paroi, [255, 0, 0, 255], "la paroi coupee est pleine");
+    }
+
+    #[test]
+    fn axes_infinis_a_la_sketchup() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance { color: [0.5, 0.5, 0.5, 1.0], edges: false, ..Default::default() });
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.show_axes(true);
+        let boite = v.bounds();
+        // Le bord de l'image : y a-t-il un axe (rouge, vert, bleu sature) ?
+        let au_bord = |i: &Image, k: usize| {
+            let (l, h) = (i.width, i.height);
+            let bord = (0..l).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (l - 1, y)]));
+            bord.filter(|&(x, y)| {
+                let p = i.pixel(x, y);
+                p[k] > 100 && (0..3).all(|j| j == k || (p[j] as f32) < p[k] as f32 * 0.6)
+            })
+            .count()
+        };
+        let image = match v.render(160, 120, Some(StdView::Iso)) {
+            Ok(i) => i,
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test du rendu saute : {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        image.save_png(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/axes_gizmo.png")).unwrap();
+        let gizmo = [0, 1, 2].map(|k| au_bord(&image, k));
+        assert!(gizmo.iter().sum::<usize>() <= 2, "gizmo : les axes ne traversent pas la vue : {gizmo:?}");
+
+        v.set_axes_style(AxesStyle::SketchUp);
+        assert_eq!(v.bounds(), boite, "les axes ne comptent pas dans la boite");
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        for (nom, ortho, zoom) in [("axes_iso", false, 1.0), ("axes_iso_loin", false, 40.0), ("axes_ortho", true, 1.0), ("axes_pres", false, 0.15)] {
+            v.camera.ortho = ortho;
+            v.set_view(StdView::Iso);
+            v.camera.distance *= zoom;
+            let image = v.render(160, 120, None).unwrap();
+            image.save_png(dossier.join(format!("{nom}.png"))).unwrap();
+            for k in 0..3 {
+                assert!(au_bord(&image, k) >= 1, "{nom} : l'axe {k} traverse la vue jusqu'au bord");
+            }
+            if zoom == 1.0 {
+                // Le centre (l'origine, dans le cube) : les axes y sont caches.
+                let [r, g, b, _] = image.pixel(80, 60);
+                assert!(r == g && g == b, "{nom} : l'origine est cachee par le cube : {:?}", [r, g, b]);
+            }
+        }
     }
 }

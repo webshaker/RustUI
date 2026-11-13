@@ -3,7 +3,7 @@
 //! Glisser a gauche : tourner autour du point sous le curseur ; au milieu (ou
 //! Maj + gauche) : deplacer ; molette : zoomer vers le curseur ; clic : designer.
 //! La bordure entre les panneaux se tire.
-use rust_ui::view3d::{Instance, MeshData, Navigation, Plane, StdView, View3d, View3dEvent};
+use rust_ui::view3d::{AxesStyle, Instance, MeshData, Navigation, Plane, StdView, View3d, View3dEvent};
 use rust_ui::{Direction, Panel, Window};
 
 struct Document {
@@ -43,8 +43,9 @@ fn main() -> rust_ui::AppResult {
             d.vue.set_section(v.then_some(Plane { point: [0.0, 0.0, 1.0], normal: [0.0, -1.0, 0.0], cap_color: Some([0.85, 0.3, 0.25, 1.0]) }));
         });
         let sketchup = d.vue.navigation() == Navigation::SketchUp;
-        p.add_checkbox("Navigation SketchUp", sketchup, |d: &mut Document, v| {
+        p.add_checkbox("Navigation et axes SketchUp", sketchup, |d: &mut Document, v| {
             d.vue.set_navigation(if v { Navigation::SketchUp } else { Navigation::Default });
+            d.vue.set_axes_style(if v { AxesStyle::SketchUp } else { AxesStyle::Gizmo });
         });
         if sketchup {
             p.add_line("Outil", format!("{:?}", d.vue.nav_tool()));

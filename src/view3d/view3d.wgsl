@@ -103,7 +103,13 @@ struct TraitOut {
     @location(0) world: vec3<f32>,
     @location(1) color: vec4<f32>,
     @location(2) params: vec4<f32>,
+    // xy : direction du trait a l'ecran (pixels) ; w : pointille (0 pour les aretes :
+    // leur n0 est une vraie ligne de matrice, de w nul).
+    @location(3) @interpolate(flat) motif: vec4<f32>,
 };
+
+// Axes infinis (params.w) : 1 au fond, 2 devant tout.
+const FOND: f32 = 0.999999;
 
 @vertex
 fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: Instance) -> TraitOut {
@@ -118,6 +124,11 @@ fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: In
     }
     var o: TraitOut;
     o.clip = frame.view_proj * vec4<f32>(w, 1.0);
+    if inst.params.w > 1.5 {
+        o.clip.z = 0.0;
+    } else if inst.params.w > 0.5 {
+        o.clip.z = o.clip.w * FOND;
+    }
     o.world = monde;
     var c = color * inst.tint;
     if inst.params.y > 0.5 {
@@ -125,12 +136,17 @@ fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: In
     }
     o.color = c;
     o.params = inst.params;
+    o.motif = inst.n0;
     return o;
 }
 
 @fragment
 fn fs_trait(v: TraitOut) -> @location(0) vec4<f32> {
     if coupe(v.world, v.params) {
+        discard;
+    }
+    // Pointille : 4 pixels sur 8, le long du trait.
+    if v.motif.w > 0.5 && fract(dot(v.clip.xy, v.motif.xy) / 8.0) >= 0.5 {
         discard;
     }
     return sortie(lineaire(v.color.rgb), v.color.a * v.params.z);
