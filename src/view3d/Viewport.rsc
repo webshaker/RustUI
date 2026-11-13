@@ -20,7 +20,7 @@ use iced::widget::shader::{self, wgpu};
 use iced::{Element, Length, Point, Rectangle, event, keyboard, mouse};
 
 #[cfg(feature = "view3d")]
-use super::{Camera, DragPhase, Gpu, Hit, MeshId, NavTool, Navigation, View3d, View3dEvent};
+use super::{Camera, Cursor, DragPhase, Gpu, Hit, MeshId, NavTool, Navigation, View3d, View3dEvent};
 #[cfg(feature = "view3d")]
 use std::time::{Duration, Instant};
 
@@ -349,16 +349,26 @@ pub(crate) class Programme {
         }
 
         fn mouse_interaction(&self, etat: &Etat3d, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+            let application = match self.vue.curseur {
+                Cursor::Default => mouse::Interaction::default(),
+                Cursor::Move => mouse::Interaction::Move,
+                Cursor::Rotate => mouse::Interaction::Grab,
+                Cursor::Scale => mouse::Interaction::ResizingDiagonallyDown,
+                Cursor::Crosshair => mouse::Interaction::Crosshair,
+            };
             match etat.glisse {
                 Some(g) if g.bouge && !matches!(g.geste, Geste::Clic | Geste::Application) => mouse::Interaction::Grabbing,
+                // Le glisser de l'outil de l'application garde son curseur.
+                Some(g) if g.geste == Geste::Application => application,
                 Some(_) => mouse::Interaction::default(),
-                // L'outil de navigation se voit au curseur.
-                None if self.vue.navigation == Navigation::SketchUp && cursor.is_over(bounds) => match self.vue.outil {
-                    NavTool::Select => mouse::Interaction::default(),
+                None if !cursor.is_over(bounds) => mouse::Interaction::default(),
+                // L'outil de navigation se voit au curseur, sinon celui de l'application.
+                None if self.vue.navigation == Navigation::SketchUp => match self.vue.outil {
+                    NavTool::Select => application,
                     NavTool::Orbit | NavTool::Pan => mouse::Interaction::Grab,
                     NavTool::Zoom => mouse::Interaction::ResizingVertically,
                 },
-                None => mouse::Interaction::default(),
+                None => application,
             }
         }
     }
@@ -604,5 +614,27 @@ mod tests {
         vue.set_nav_keys(false);
         assert!(cle(&touche(&vue, &mut etat, "o", keyboard::Modifiers::empty())).is_some());
         assert!(camera(&touche(&vue, &mut etat, "Z", keyboard::Modifiers::SHIFT)), "Maj + Z reste");
+    }
+
+    #[test]
+    fn le_curseur_de_l_outil_de_l_application() {
+        let mut vue = scene(Navigation::SketchUp);
+        let mut etat = Etat3d::default();
+        let (c, loin) = (Point::new(200.0, 150.0), Point::new(260.0, 150.0));
+        let curseur = |vue: &View3d, etat: &Etat3d, p: Point| Programme { vue: vue.clone() }.mouse_interaction(etat, B, mouse::Cursor::Available(p));
+        vue.set_cursor(Cursor::Move);
+        assert_eq!(curseur(&vue, &etat, c), mouse::Interaction::Move);
+        assert_eq!(curseur(&vue, &etat, Point::new(500.0, 500.0)), mouse::Interaction::default(), "hors de la vue");
+        // Pendant le glisser de l'outil, le meme ; pendant une orbite, la main fermee.
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
+        assert_eq!(curseur(&vue, &etat, loin), mouse::Interaction::Move);
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), loin);
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)), c);
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
+        assert_eq!(curseur(&vue, &etat, loin), mouse::Interaction::Grabbing);
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)), loin);
+        vue.set_cursor(Cursor::Scale);
+        assert_eq!(curseur(&vue, &etat, c), mouse::Interaction::ResizingDiagonallyDown);
     }
 }

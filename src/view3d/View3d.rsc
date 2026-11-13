@@ -190,6 +190,23 @@ pub enum NavTool {
     Zoom,
 }
 
+/// Le curseur de la souris sur la vue, choisi par l'application pour son
+/// outil (`View3d::set_cursor`). Les outils de navigation et les gestes de
+/// camera gardent le leur.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Cursor {
+    #[default]
+    Default,
+    /// Les quatre fleches.
+    Move,
+    /// La main (le systeme n'a pas de curseur de rotation).
+    Rotate,
+    /// La double fleche en diagonale.
+    Scale,
+    Crosshair,
+}
+
 /// Un rayon dans la scene : du pixel vers l'avant (`dir` unitaire). En
 /// orthographique, `origin` recule derriere l'oeil (tout est devant).
 #[cfg(feature = "view3d")]
@@ -350,6 +367,7 @@ pub class View3d {
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
     pub(crate) cles_application: bool,
+    pub(crate) curseur: Cursor,
     pub(crate) navigation: Navigation,
     pub(crate) outil: NavTool,
 
@@ -371,6 +389,7 @@ pub class View3d {
             pointeur: false,
             cles_navigation: true,
             cles_application: false,
+            curseur: Cursor::Default,
             navigation: Navigation::Default,
             outil: NavTool::Select,
         }
@@ -543,6 +562,11 @@ pub class View3d {
     /// quand meme : c'est pourquoi un clic ailleurs les rend.)
     pub fn set_key_events(&mut self, on: bool) {
         self.cles_application = on;
+    }
+
+    /// Le curseur sur la vue (celui de l'outil de l'application).
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        self.curseur = cursor;
     }
 
     /// Le rayon sous le pixel (`x`, `y`) d'une vue `width` x `height`.
