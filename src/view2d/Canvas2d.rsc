@@ -146,7 +146,15 @@ pub(crate) class Programme2d {
             let camera = self.vue.camera_pour(l, h);
             let capture = |s: Option<Sortie2d>| (event::Status::Captured, s);
             match event {
-                canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => etat.touches = m,
+                canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                    etat.touches = m;
+                    // Pour l'application, curseur sur la vue (meme apres un
+                    // clic ailleurs : ce n'est pas de la frappe). Non capture :
+                    // la fenetre les voit aussi.
+                    if self.vue.cles_application && cursor.is_over(bounds) {
+                        return (event::Status::Ignored, self.sortie(camera, None, Some(View2dEvent::ModifiersChanged(m))));
+                    }
+                }
                 canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     // Echap pendant un glisser de l'application : abandon.
                     if let Some(g) = &mut etat.glisse
@@ -799,6 +807,18 @@ mod tests {
         assert!(s.camera.is_some() && matches!(s.event, Some(View2dEvent::CameraChanged(_))));
         vue.set_nav_keys(false);
         assert!(cle(touche(&vue, &mut etat, z, keyboard::Modifiers::SHIFT, c)));
+
+        // Alt enfonce puis relache, sans clic : l'etat des touches, curseur sur la vue.
+        let mods = |vue: &View2d, etat: &mut Etat2d, m: keyboard::Modifiers, ou: Point| {
+            envoyer(vue, etat, canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(m)), ou).and_then(|s| s.event)
+        };
+        assert!(matches!(mods(&vue, &mut etat, keyboard::Modifiers::ALT, c), Some(View2dEvent::ModifiersChanged(m)) if m.alt()));
+        assert!(matches!(mods(&vue, &mut etat, rien, c), Some(View2dEvent::ModifiersChanged(m)) if m.is_empty()));
+        assert!(mods(&vue, &mut etat, keyboard::Modifiers::ALT, dehors).is_none(), "hors de la vue");
+        assert!(etat.touches.alt(), "suivies quand meme");
+        vue.set_key_events(false);
+        assert!(mods(&vue, &mut etat, rien, c).is_none(), "non sans set_key_events");
+        vue.set_key_events(true);
 
         // Curseur de l'application ; main fermee pendant que la vue glisse.
         let curseur = |vue: &View2d, etat: &Etat2d, p: Point| Programme2d { vue: vue.clone() }.mouse_interaction(etat, B, mouse::Cursor::Available(p));

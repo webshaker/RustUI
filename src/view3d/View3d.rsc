@@ -311,6 +311,10 @@ pub enum View3dEvent {
     /// donne des fractions) ; `ray`, `x`, `y` : sous le curseur. Hors
     /// `around_actions`.
     Wheel { delta: f32, modifiers: iced::keyboard::Modifiers, ray: Ray, x: f32, y: f32 },
+    /// Ctrl, Maj, Alt ou Logo enfonce ou relache, curseur sur la vue
+    /// (`set_key_events`), sans clic : l'etat complet des touches. Les
+    /// raccourcis Alt+touche restent a la fenetre. Hors `around_actions`.
+    ModifiersChanged(iced::keyboard::Modifiers),
 }
 
 /// Couleurs par sommet, partagees avec l'affichage.

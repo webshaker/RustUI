@@ -197,7 +197,15 @@ pub(crate) class Programme {
                 etat.ailleurs = false;
             }
             match event {
-                shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => etat.touches = m,
+                shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                    etat.touches = m;
+                    // Pour l'application, curseur sur la vue (meme apres un
+                    // clic ailleurs : ce n'est pas de la frappe). Non capture :
+                    // la fenetre les voit aussi.
+                    if self.vue.cles_application && cursor.is_over(bounds) {
+                        return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::ModifiersChanged(m))));
+                    }
+                }
                 shader::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     // Echap pendant un glisser de l'application : abandon.
                     if let Some(g) = &mut etat.glisse
@@ -654,6 +662,22 @@ mod tests {
         assert!(camera(&molette(&vue, &mut etat, cran)));
         ctrl(&mut etat, keyboard::Modifiers::SHIFT);
         assert!(camera(&molette(&vue, &mut etat, cran)));
+    }
+
+    #[test]
+    fn touches_de_modification_pour_l_application() {
+        let mut vue = scene(Navigation::SketchUp);
+        let mut etat = Etat3d::default();
+        let (c, dehors) = (Point::new(200.0, 150.0), Point::new(900.0, 900.0));
+        let mods = |vue: &View3d, etat: &mut Etat3d, m: keyboard::Modifiers, ou: Point| envoyer(vue, etat, shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)), ou);
+        assert!(mods(&vue, &mut etat, keyboard::Modifiers::ALT, c).is_empty(), "non par defaut");
+        assert!(etat.touches.alt());
+        vue.set_key_events(true);
+        let s = mods(&vue, &mut etat, keyboard::Modifiers::ALT | keyboard::Modifiers::SHIFT, c);
+        assert!(matches!(s.as_slice(), [Sortie::Event(View3dEvent::ModifiersChanged(m))] if m.alt() && m.shift()), "{s:?}");
+        let s = mods(&vue, &mut etat, keyboard::Modifiers::empty(), c);
+        assert!(matches!(s.as_slice(), [Sortie::Event(View3dEvent::ModifiersChanged(m))] if m.is_empty()), "{s:?}");
+        assert!(mods(&vue, &mut etat, keyboard::Modifiers::ALT, dehors).is_empty(), "hors de la vue");
     }
 
     #[test]

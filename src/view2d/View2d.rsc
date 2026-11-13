@@ -223,6 +223,10 @@ pub enum View2dEvent {
     CameraChanged(Camera2d),
     /// Une touche, curseur sur la vue (`set_key_events`). Hors `around_actions`.
     Key { key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, pressed: bool },
+    /// Ctrl, Maj, Alt ou Logo enfonce ou relache, curseur sur la vue
+    /// (`set_key_events`), sans clic : l'etat complet des touches. Les
+    /// raccourcis Alt+touche restent a la fenetre. Hors `around_actions`.
+    ModifiersChanged(iced::keyboard::Modifiers),
 }
 
 #[cfg(feature = "view2d")]
