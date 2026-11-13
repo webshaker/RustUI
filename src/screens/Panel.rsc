@@ -31,6 +31,9 @@ pub enum Msg {
     Toggle(usize, bool),
     /// Un evenement d'un widget (`Panel::add_widget`), pour l'action `usize`.
     Event(usize, Payload),
+    /// Comme `Event`, hors `Window::around_actions` : ce qui change la vue sans
+    /// etre une action (la camera d'une vue 3D, le survol).
+    Direct(usize, Payload),
     Show(&'static str),
     OpenMenu(usize),
     OpenSubmenu(usize),
@@ -70,6 +73,9 @@ pub(crate) enum Action<D> {
     Text(SurTexte<D>),
     Toggle(SurCase<D>),
     Event(SurEvenement<D>),
+    /// Hors `around_actions` (`Msg::Direct`).
+    #[cfg_attr(not(feature = "view3d"), allow(dead_code))]
+    Direct(SurEvenement<D>),
 }
 
 /// Les actions de l'affichage en cours (refaites a chaque affichage).
@@ -330,6 +336,52 @@ pub class Panel<'a, D> {
             })),
         );
         self.items.push(Item::Element(element.into().map(move |e| Msg::Event(i, Payload(Arc::new(e))))));
+    }
+
+    /// Une vue 3D (option `view3d`) sur toute la place. `view` : la vue du
+    /// document ; `lens` : ou la trouver pour y ranger la camera que les
+    /// gestes deplacent (sans passer par `Window::around_actions` : bouger la
+    /// camera n'est pas une action a annuler). `on_event` recoit `Picked`
+    /// (par `around_actions`, comme un clic de bouton), `Hovered` et
+    /// `CameraChanged` (hors `around_actions`).
+    ///
+    /// ```ignore
+    /// p.set_padding(0);
+    /// p.add_view3d(&doc.vue, |d: &mut Doc| &mut d.vue, |d, ev| {
+    ///     if let View3dEvent::Picked { hit, .. } = ev { d.selection = hit.map(|h| h.tag); }
+    /// });
+    /// ```
+    #[cfg(feature = "view3d")]
+    pub fn add_view3d(
+        &mut self,
+        view: &crate::view3d::View3d,
+        lens: impl Fn(&mut D) -> &mut crate::view3d::View3d + 'static,
+        on_event: impl Fn(&mut D, crate::view3d::View3dEvent) + 'static,
+    ) {
+        use crate::view3d::{Programme, Sortie, View3dEvent};
+        let on_event = std::rc::Rc::new(on_event);
+        let sur_evenement = on_event.clone();
+        let direct = enregistrer(
+            self.actions,
+            Action::Direct(Box::new(move |d, p: &Payload| match p.0.downcast_ref::<Sortie>() {
+                Some(Sortie::Camera(c)) => lens(d).camera = *c,
+                Some(Sortie::Event(e)) => on_event(d, e.clone()),
+                None => {}
+            })),
+        );
+        let action = enregistrer(
+            self.actions,
+            Action::Event(Box::new(move |d, p: &Payload| {
+                if let Some(Sortie::Event(e)) = p.0.downcast_ref::<Sortie>() {
+                    sur_evenement(d, e.clone());
+                }
+            })),
+        );
+        let element = Programme::element(view).map(move |s| match s {
+            Sortie::Event(View3dEvent::Picked { .. }) => Msg::Event(action, Payload(Arc::new(s))),
+            _ => Msg::Direct(direct, Payload(Arc::new(s))),
+        });
+        self.items.push(Item::Element(element));
     }
 
     /// Un dessin (`canvas::Program`) qui occupe toute la place ; ses

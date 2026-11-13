@@ -1,0 +1,137 @@
+// Vue 3D de RustUI : faces (opaques puis translucides) et traits.
+//
+// Le groupe 0 (une seule uniforme, `Frame`) est le contrat d'une future
+// extension : son WGSL pourra declarer la meme structure.
+// Couleurs d'entree en sRGB ; calcul en lineaire ; la sortie est encodee par
+// le materiel si la cible est *Srgb, sinon ici (flags.y).
+
+struct Frame {
+    view_proj: mat4x4<f32>,
+    // xyz : l'oeil.
+    eye: vec4<f32>,
+    // xyz : la direction du regard.
+    forward: vec4<f32>,
+    // xyz : vers la lumiere (fixe par rapport a la camera : en haut a gauche de l oeil).
+    light: vec4<f32>,
+    // Coupe : xyz normale (vers ce qui disparait), w = -dot(normale, point).
+    section: vec4<f32>,
+    // Couleur des coupes ; a < 0 : la couleur du maillage assombrie.
+    cap: vec4<f32>,
+    // x : coupe active ; y : cible sRGB ; z : orthographique ; w : recul des traits (ortho).
+    flags: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+
+struct Instance {
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+    @location(7) n0: vec4<f32>,
+    @location(8) n1: vec4<f32>,
+    @location(9) n2: vec4<f32>,
+    @location(10) tint: vec4<f32>,
+    // x : hors coupe ; y : surbrillance ; z : opacite du style.
+    @location(11) params: vec4<f32>,
+};
+
+const SURBRILLANCE: vec3<f32> = vec3<f32>(1.0, 0.55, 0.1);
+
+fn lineaire(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+fn sortie(c: vec3<f32>, a: f32) -> vec4<f32> {
+    if frame.flags.y > 0.5 {
+        return vec4<f32>(c, a);
+    }
+    return vec4<f32>(pow(c, vec3<f32>(1.0 / 2.2)), a);
+}
+
+fn coupe(p: vec3<f32>, params: vec4<f32>) -> bool {
+    return frame.flags.x > 0.5 && params.x < 0.5 && dot(frame.section.xyz, p) + frame.section.w > 0.0;
+}
+
+struct FaceOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) params: vec4<f32>,
+};
+
+@vertex
+fn vs_face(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>, inst: Instance) -> FaceOut {
+    let m = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let n = mat3x3<f32>(inst.n0.xyz, inst.n1.xyz, inst.n2.xyz);
+    let w = m * vec4<f32>(pos, 1.0);
+    var o: FaceOut;
+    o.clip = frame.view_proj * w;
+    o.world = w.xyz;
+    o.normal = n * normal;
+    o.color = color * inst.tint;
+    o.params = inst.params;
+    return o;
+}
+
+@fragment
+fn fs_face(v: FaceOut, @builtin(front_facing) devant: bool) -> @location(0) vec4<f32> {
+    if coupe(v.world, v.params) {
+        discard;
+    }
+    var base = lineaire(v.color.rgb);
+    if v.params.y > 0.5 {
+        base = mix(base, lineaire(SURBRILLANCE), 0.45);
+    }
+    let alpha = v.color.a * v.params.z;
+    // Vu par l'arriere a travers la coupe : la matiere coupee, en aplat.
+    if !devant && frame.flags.x > 0.5 && v.params.x < 0.5 {
+        if frame.cap.a < 0.0 {
+            return sortie(base * 0.45, alpha);
+        }
+        return sortie(lineaire(frame.cap.rgb), alpha * frame.cap.a);
+    }
+    // Lumiere liee a la camera, un peu en haut a gauche : les faces d un
+    // cube vu en iso ne se confondent pas. Des deux cotes de la face.
+    let d = abs(dot(normalize(v.normal), frame.light.xyz));
+    return sortie(base * (0.28 + 0.72 * d), alpha);
+}
+
+struct TraitOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) params: vec4<f32>,
+};
+
+@vertex
+fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: Instance) -> TraitOut {
+    let m = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let monde = (m * vec4<f32>(pos, 1.0)).xyz;
+    // Avance un peu le trait vers l'oeil : il passe devant sa face (pas de z-fighting).
+    var w = monde;
+    if frame.flags.z > 0.5 {
+        w = w - frame.forward.xyz * frame.flags.w;
+    } else {
+        w = w + (frame.eye.xyz - w) * 0.002;
+    }
+    var o: TraitOut;
+    o.clip = frame.view_proj * vec4<f32>(w, 1.0);
+    o.world = monde;
+    var c = color * inst.tint;
+    if inst.params.y > 0.5 {
+        c = vec4<f32>(SURBRILLANCE, c.a);
+    }
+    o.color = c;
+    o.params = inst.params;
+    return o;
+}
+
+@fragment
+fn fs_trait(v: TraitOut) -> @location(0) vec4<f32> {
+    if coupe(v.world, v.params) {
+        discard;
+    }
+    return sortie(lineaire(v.color.rgb), v.color.a * v.params.z);
+}

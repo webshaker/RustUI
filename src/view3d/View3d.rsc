@@ -1,0 +1,783 @@
+//! Une vue 3D (option `view3d`) : des maillages places dans une scene, une
+//! camera, une coupe. Ce ne sont que des donnees : elles vivent dans le
+//! document de l'application (aucune poignee GPU ici), `Panel::add_view3d`
+//! les affiche, `render` / `render_sheet` les dessinent hors fenetre.
+//!
+//! ```ignore
+//! let mut vue = View3d::new();
+//! let piece = vue.add_mesh(MeshData { positions, indices, ..Default::default() });
+//! vue.set_instance(piece, Instance { color: [0.8, 0.5, 0.2, 1.0], ..Default::default() });
+//! vue.set_view(StdView::Iso);                     // oriente et cadre
+//! vue.render_sheet(1024)?.save_png("vues.png")?;  // Iso, Front, Top, Right
+//! ```
+//!
+//! Repere : Z vers le haut. Couleurs : sRGB, de 0 a 1.
+
+#[cfg(feature = "view3d")]
+use std::collections::BTreeMap;
+#[cfg(feature = "view3d")]
+use std::sync::Arc;
+#[cfg(feature = "view3d")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(feature = "view3d")]
+use glam::{Mat3, Mat4, Vec3};
+
+#[cfg(feature = "view3d")]
+use super::{Camera, Gpu, Image};
+
+/// Designe un maillage d'une `View3d`.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MeshId(pub u64);
+
+/// Un maillage de triangles. `indices` : trois par triangle, dans `positions`.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Default)]
+pub struct MeshData {
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    /// Une par sommet ; sans elles, chaque triangle est plat.
+    pub normals: Option<Vec<[f32; 3]>>,
+    /// RGBA par sommet ; un triangle dont un sommet n'est pas opaque est translucide.
+    pub colors: Option<Vec<[f32; 4]>>,
+}
+
+/// Comment un maillage est dessine.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Style {
+    Solid,
+    /// Translucide, d'opacite donnee (0 a 1), sans ecrire la profondeur.
+    Ghost(f32),
+    /// Toutes les aretes, sans les faces.
+    Wire,
+    Hidden,
+}
+
+/// La place et l'aspect d'un maillage.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Instance {
+    /// Matrice 4x4 par colonnes (`glam::Mat4::to_cols_array_2d`).
+    pub transform: [[f32; 4]; 4],
+    /// Teinte : multiplie les couleurs par sommet (blanc par defaut quand il y en a).
+    pub color: [f32; 4],
+    pub style: Style,
+    /// Les aretes vives (angle de plus de 30 degres, ou bord) en trait fin.
+    pub edges: bool,
+    /// En surbrillance (orange).
+    pub highlight: bool,
+    /// Peut etre designe a la souris (`Picked`, `Hovered`, `pick`).
+    pub pickable: bool,
+    /// La coupe ne s'applique pas a ce maillage (reperes, annotations).
+    pub ignore_section: bool,
+}
+
+#[cfg(feature = "view3d")]
+impl Default for Instance {
+    fn default() -> Self {
+        Instance {
+            transform: Mat4::IDENTITY.to_cols_array_2d(),
+            color: [0.72, 0.74, 0.78, 1.0],
+            style: Style::Solid,
+            edges: true,
+            highlight: false,
+            pickable: true,
+            ignore_section: false,
+        }
+    }
+}
+
+/// Un segment de la couche de traits libres.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Line {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub color: [f32; 4],
+}
+
+/// Plan de coupe : ce qui est du cote de `normal` disparait. La matiere coupee
+/// se voit pleine : l'interieur (faces arriere) est peint en `cap_color`, ou
+/// dans la couleur du maillage assombrie si `None`. Suppose des maillages
+/// fermes, aux triangles tournes vers l'exterieur (sens trigonometrique).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Plane {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub cap_color: Option<[f32; 4]>,
+}
+
+/// Vues standard, Z en haut. Front regarde vers +Y (X a droite), Right vers -X
+/// (Y a droite), Top vers -Z (X a droite, Y en haut).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdView {
+    Iso,
+    Front,
+    Back,
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Ce que designe un rayon.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hit {
+    pub mesh: MeshId,
+    /// L'etiquette du maillage (`set_tag`).
+    pub tag: u64,
+    /// Le rang du triangle dans `MeshData::indices` (indices `3 * triangle ..`).
+    pub triangle: usize,
+    pub point: [f32; 3],
+    /// Normale du triangle, dans la scene.
+    pub normal: [f32; 3],
+    /// Distance le long du rayon.
+    pub distance: f32,
+}
+
+/// Ce qui arrive dans une vue affichee (`Panel::add_view3d`).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum View3dEvent {
+    /// Un clic sans glisser ; `hit` : `None` dans le vide. Passe par
+    /// `Window::around_actions`, comme toute action.
+    Picked { hit: Option<Hit>, button: iced::mouse::Button, modifiers: iced::keyboard::Modifiers },
+    /// Le maillage (ou le triangle) sous le curseur change. Hors `around_actions`.
+    Hovered(Option<Hit>),
+    /// Fin d'un geste de camera (orbite, deplacement, zoom), pour qui veut
+    /// l'enregistrer. Hors `around_actions`.
+    CameraChanged(Camera),
+}
+
+/// Couleurs par sommet, partagees avec l'affichage.
+#[cfg(feature = "view3d")]
+pub(crate) type Couleurs = Arc<Vec<[f32; 4]>>;
+
+/// La geometrie d'un maillage, partagee (sans copie) avec l'affichage.
+#[cfg(feature = "view3d")]
+#[derive(Debug)]
+pub(crate) struct Geometrie {
+    pub(crate) positions: Vec<[f32; 3]>,
+    pub(crate) indices: Vec<u32>,
+    pub(crate) normales: Option<Vec<[f32; 3]>>,
+    pub(crate) min: Vec3,
+    pub(crate) max: Vec3,
+}
+
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone)]
+pub(crate) struct Maillage {
+    pub(crate) geometrie: Arc<Geometrie>,
+    pub(crate) couleurs: Option<Couleurs>,
+    /// Change quand la geometrie change (le GPU la recharge).
+    pub(crate) version: u64,
+    /// Change quand seules les couleurs changent.
+    pub(crate) version_couleurs: u64,
+    pub(crate) instance: Instance,
+    pub(crate) etiquette: u64,
+}
+
+#[cfg(feature = "view3d")]
+static PROCHAINE_VUE: AtomicU64 = AtomicU64::new(1);
+#[cfg(feature = "view3d")]
+static PROCHAINE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(feature = "view3d")]
+fn version() -> u64 {
+    PROCHAINE_VERSION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// La scene, sa camera, sa coupe.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone)]
+pub class View3d {
+    /// Designe la vue pour le GPU (ses maillages charges).
+    pub(crate) id: u64,
+    pub(crate) maillages: BTreeMap<MeshId, Maillage>,
+    prochain: u64,
+    pub(crate) lignes: Arc<Vec<Line>>,
+    pub(crate) axes: bool,
+    pub(crate) grille: Option<f32>,
+    pub(crate) coupe: Option<Plane>,
+    pub(crate) camera: Camera,
+    pub(crate) fond: [f32; 4],
+    pub(crate) survol: bool,
+
+    pub fn new() -> Self {
+        View3d {
+            id: PROCHAINE_VUE.fetch_add(1, Ordering::Relaxed),
+            maillages: BTreeMap::new(),
+            prochain: 1,
+            lignes: Arc::new(vec![]),
+            axes: false,
+            grille: None,
+            coupe: None,
+            camera: Camera::new(),
+            fond: [0.08, 0.08, 0.08, 1.0],
+            survol: true,
+        }
+    }
+
+    /// Ajoute un maillage, dessine avec `Instance::default()` (teinte blanche
+    /// s'il a des couleurs par sommet).
+    pub fn add_mesh(&mut self, data: MeshData) -> MeshId {
+        let id = MeshId(self.prochain);
+        self.prochain += 1;
+        let mut instance = Instance::default();
+        if data.colors.is_some() {
+            instance.color = [1.0; 4];
+        }
+        let (geometrie, couleurs) = Self::verifier(data);
+        self.maillages.insert(id, Maillage { geometrie, couleurs, version: version(), version_couleurs: version(), instance, etiquette: 0 });
+        id
+    }
+
+    /// Remplace la geometrie (et les couleurs) d'un maillage ; garde son instance.
+    pub fn update_mesh(&mut self, id: MeshId, data: MeshData) {
+        let (geometrie, couleurs) = Self::verifier(data);
+        if let Some(m) = self.maillages.get_mut(&id) {
+            m.geometrie = geometrie;
+            m.couleurs = couleurs;
+            m.version = version();
+            m.version_couleurs = version();
+        }
+    }
+
+    /// Change seulement les couleurs par sommet (positions et indices ne sont
+    /// pas recharges) : une carte de temperature, par exemple.
+    pub fn update_mesh_colors(&mut self, id: MeshId, colors: Vec<[f32; 4]>) {
+        if let Some(m) = self.maillages.get_mut(&id) {
+            assert_eq!(colors.len(), m.geometrie.positions.len(), "une couleur par sommet");
+            m.couleurs = Some(Arc::new(colors));
+            m.version_couleurs = version();
+        }
+    }
+
+    pub fn remove_mesh(&mut self, id: MeshId) {
+        self.maillages.remove(&id);
+    }
+
+    /// Retire tous les maillages.
+    pub fn clear(&mut self) {
+        self.maillages.clear();
+    }
+
+    pub fn meshes(&self) -> Vec<MeshId> {
+        self.maillages.keys().copied().collect()
+    }
+
+    pub fn set_instance(&mut self, id: MeshId, instance: Instance) {
+        if let Some(m) = self.maillages.get_mut(&id) {
+            m.instance = instance;
+        }
+    }
+
+    pub fn instance(&self, id: MeshId) -> Option<Instance> {
+        self.maillages.get(&id).map(|m| m.instance)
+    }
+
+    /// Une etiquette libre (l'identifiant d'un objet de l'application), rendue dans `Hit`.
+    pub fn set_tag(&mut self, id: MeshId, tag: u64) {
+        if let Some(m) = self.maillages.get_mut(&id) {
+            m.etiquette = tag;
+        }
+    }
+
+    pub fn tag(&self, id: MeshId) -> Option<u64> {
+        self.maillages.get(&id).map(|m| m.etiquette)
+    }
+
+    /// La couche de traits libres (boites, constructions...).
+    pub fn set_lines(&mut self, lines: Vec<Line>) {
+        self.lignes = Arc::new(lines);
+    }
+
+    /// Les axes X (rouge), Y (vert), Z (bleu) a l'origine.
+    pub fn show_axes(&mut self, show: bool) {
+        self.axes = show;
+    }
+
+    /// Une grille dans le plan Z = 0, de ce pas ; `None` : pas de grille.
+    pub fn show_grid(&mut self, step: Option<f32>) {
+        self.grille = step.filter(|s| *s > 0.0);
+    }
+
+    pub fn set_section(&mut self, plane: Option<Plane>) {
+        self.coupe = plane;
+    }
+
+    pub fn section(&self) -> Option<Plane> {
+        self.coupe
+    }
+
+    pub fn camera(&self) -> Camera {
+        self.camera
+    }
+
+    pub fn set_camera(&mut self, camera: Camera) {
+        self.camera = camera;
+    }
+
+    /// Oriente vers une vue standard et cadre toute la scene.
+    pub fn set_view(&mut self, view: StdView) {
+        self.camera.orienter(view);
+        self.fit_all();
+    }
+
+    /// Cadre toute la scene (pour une image au moins aussi large que haute).
+    pub fn fit_all(&mut self) {
+        self.cadrer(1.0);
+    }
+
+    /// Cadre toute la scene dans une image de rapport `aspect` (largeur / hauteur).
+    pub fn fit_all_aspect(&mut self, aspect: f32) {
+        self.cadrer(aspect);
+    }
+
+    /// Couleur du fond (sRGB).
+    pub fn set_background(&mut self, color: [f32; 4]) {
+        self.fond = color;
+    }
+
+    /// Envoyer `View3dEvent::Hovered` (oui par defaut ; chaque mouvement de
+    /// souris lance alors un rayon : a couper pour des millions de triangles).
+    pub fn set_hover_events(&mut self, on: bool) {
+        self.survol = on;
+    }
+
+    /// La boite (min, max) des maillages visibles, dans la scene.
+    pub fn bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        self.boite().map(|(a, b)| (a.into(), b.into()))
+    }
+
+    /// Ce qui est sous le pixel (`x`, `y`) d'une image `width` x `height`
+    /// vue par la camera (le meme calcul que la souris).
+    pub fn pick(&self, x: f32, y: f32, width: f32, height: f32) -> Option<Hit> {
+        let (o, d) = self.rayon(x, y, width, height);
+        self.lancer(o, d)
+    }
+
+    /// Dessine la scene hors fenetre, `width` x `height` pixels. `view` :
+    /// oriente et cadre sur cette vue standard (sur une copie de la camera) ;
+    /// `None` : la camera actuelle. Coupe, styles, surbrillance et traits compris.
+    pub fn render(&self, width: u32, height: u32, view: Option<StdView>) -> Result<Image, String> {
+        let mut v = self.clone();
+        if let Some(s) = view {
+            v.camera.orienter(s);
+            v.cadrer(width as f32 / height.max(1) as f32);
+        }
+        Gpu::hors_ecran(&v, width.max(1), height.max(1))
+    }
+
+    /// Planche de quatre vues, `size` x `size` pixels : Iso (perspective) ;
+    /// Front, Top, Right (orthographiques : les proportions se lisent). Chaque
+    /// case porte son nom, son orientation, et les dimensions de la scene.
+    pub fn render_sheet(&self, size: u32) -> Result<Image, String> {
+        let t = (size / 2).max(16);
+        let fond = Image::octets(self.fond);
+        let mut planche = Image::new(2 * t, 2 * t, fond);
+        let cases = [
+            (StdView::Iso, false, "ISO"),
+            (StdView::Front, true, "FRONT  X+ RIGHT  Z+ UP"),
+            (StdView::Top, true, "TOP  X+ RIGHT  Y+ UP"),
+            (StdView::Right, true, "RIGHT  Y+ RIGHT  Z+ UP"),
+        ];
+        let echelle = if t >= 400 { 2 } else { 1 };
+        let dimensions = self.boite().map(|(a, b)| {
+            let d = b - a;
+            format!("X {:.1}  Y {:.1}  Z {:.1}", d.x, d.y, d.z)
+        });
+        for (k, (vue, ortho, nom)) in cases.into_iter().enumerate() {
+            let mut v = self.clone();
+            v.camera.ortho = ortho;
+            v.camera.orienter(vue);
+            v.cadrer(1.0);
+            let mut image = Gpu::hors_ecran(&v, t, t)?;
+            image.texte(6, 6, nom, echelle, [255, 255, 255, 255]);
+            if let Some(d) = &dimensions {
+                image.texte(6, t.saturating_sub(6 + 7 * echelle), d, echelle, [255, 255, 255, 255]);
+            }
+            planche.coller(&image, (k as u32 % 2) * t, (k as u32 / 2) * t);
+        }
+        let trait_ = [90, 90, 90, 255];
+        planche.rectangle(t, 0, 1, 2 * t, trait_);
+        planche.rectangle(0, t, 2 * t, 1, trait_);
+        Ok(planche)
+    }
+
+    // --- interne ---------------------------------------------------------
+
+    fn verifier(data: MeshData) -> (Arc<Geometrie>, Option<Couleurs>) {
+        let n = data.positions.len();
+        assert!(data.indices.len().is_multiple_of(3), "MeshData : trois indices par triangle");
+        assert!(data.indices.iter().all(|&i| (i as usize) < n), "MeshData : un indice depasse les positions");
+        if let Some(v) = &data.normals {
+            assert_eq!(v.len(), n, "MeshData : une normale par sommet");
+        }
+        if let Some(v) = &data.colors {
+            assert_eq!(v.len(), n, "MeshData : une couleur par sommet");
+        }
+        let (mut min, mut max) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for p in &data.positions {
+            min = min.min(Vec3::from(*p));
+            max = max.max(Vec3::from(*p));
+        }
+        if n == 0 {
+            (min, max) = (Vec3::ZERO, Vec3::ZERO);
+        }
+        let g = Geometrie { positions: data.positions, indices: data.indices, normales: data.normals, min, max };
+        (Arc::new(g), data.colors.map(Arc::new))
+    }
+
+    pub(crate) fn cadrer(&mut self, aspect: f32) {
+        if let Some((a, b)) = self.boite() {
+            self.camera.cadrer(a, b, aspect);
+        }
+    }
+
+    /// La boite des maillages visibles.
+    pub(crate) fn boite(&self) -> Option<(Vec3, Vec3)> {
+        let mut b: Option<(Vec3, Vec3)> = None;
+        for m in self.maillages.values() {
+            if m.instance.style == Style::Hidden || m.geometrie.positions.is_empty() {
+                continue;
+            }
+            let t = Mat4::from_cols_array_2d(&m.instance.transform);
+            let (mn, mx) = (m.geometrie.min, m.geometrie.max);
+            for k in 0..8 {
+                let c = t.transform_point3(Vec3::new(
+                    if k & 1 == 0 { mn.x } else { mx.x },
+                    if k & 2 == 0 { mn.y } else { mx.y },
+                    if k & 4 == 0 { mn.z } else { mx.z },
+                ));
+                b = Some(match b {
+                    Some((a, z)) => (a.min(c), z.max(c)),
+                    None => (c, c),
+                });
+            }
+        }
+        b
+    }
+
+    /// La sphere qui contient la scene (maillages et traits) : pour la profondeur.
+    pub(crate) fn sphere(&self) -> (Vec3, f32) {
+        let mut b = self.boite();
+        for l in self.lignes.iter() {
+            for p in [Vec3::from(l.a), Vec3::from(l.b)] {
+                b = Some(match b {
+                    Some((a, z)) => (a.min(p), z.max(p)),
+                    None => (p, p),
+                });
+            }
+        }
+        match b {
+            Some((a, z)) => ((a + z) * 0.5, ((z - a).length() * 0.5).max(1e-3)),
+            None => (Vec3::ZERO, 1.0),
+        }
+    }
+
+    /// Les traits a dessiner : la couche libre, les axes, la grille.
+    pub(crate) fn tous_les_traits(&self) -> Vec<Line> {
+        let mut traits: Vec<Line> = self.lignes.iter().copied().collect();
+        let boite = self.boite();
+        if self.axes {
+            let (_, r) = self.sphere();
+            let l = if boite.is_some() { r * 1.2 } else { 1.0 };
+            for (k, c) in [[0.9, 0.25, 0.25, 1.0], [0.3, 0.8, 0.3, 1.0], [0.3, 0.45, 0.95, 1.0]].into_iter().enumerate() {
+                let mut b = [0.0; 3];
+                b[k] = l;
+                traits.push(Line { a: [0.0; 3], b, color: c });
+            }
+        }
+        if let Some(pas) = self.grille {
+            let (a, z) = boite.unwrap_or((Vec3::splat(-5.0 * pas), Vec3::splat(5.0 * pas)));
+            // Pas plus de 200 traits par sens : le pas grandit au besoin.
+            let mut pas = pas;
+            while ((z.x - a.x).max(z.y - a.y) + 2.0 * pas) / pas > 200.0 {
+                pas *= 2.0;
+            }
+            let (x0, x1) = (((a.x / pas).floor() - 1.0) * pas, ((z.x / pas).ceil() + 1.0) * pas);
+            let (y0, y1) = (((a.y / pas).floor() - 1.0) * pas, ((z.y / pas).ceil() + 1.0) * pas);
+            let c = [0.4, 0.4, 0.45, 0.5];
+            let mut x = x0;
+            while x <= x1 + pas * 0.5 {
+                traits.push(Line { a: [x, y0, 0.0], b: [x, y1, 0.0], color: c });
+                x += pas;
+            }
+            let mut y = y0;
+            while y <= y1 + pas * 0.5 {
+                traits.push(Line { a: [x0, y, 0.0], b: [x1, y, 0.0], color: c });
+                y += pas;
+            }
+        }
+        traits
+    }
+
+    pub(crate) fn rayon(&self, x: f32, y: f32, l: f32, h: f32) -> (Vec3, Vec3) {
+        let (c, r) = self.sphere();
+        let recul = (self.camera.oeil() - c).length() + 4.0 * r;
+        self.camera.rayon(x, y, l, h, recul)
+    }
+
+    /// Le point sous le pixel : ce que touche le rayon, sinon le plan qui
+    /// passe par le point vise, face a la camera.
+    pub(crate) fn point_sous(&self, x: f32, y: f32, l: f32, h: f32) -> Vec3 {
+        let (o, d) = self.rayon(x, y, l, h);
+        if let Some(hit) = self.lancer(o, d) {
+            return Vec3::from(hit.point);
+        }
+        let avant = self.camera.avant();
+        let denominateur = d.dot(avant);
+        if denominateur.abs() < 1e-6 {
+            return self.camera.cible();
+        }
+        o + d * ((self.camera.cible() - o).dot(avant) / denominateur)
+    }
+
+    /// Le triangle le plus proche le long du rayon (`d` unitaire), du cote
+    /// garde par la coupe.
+    pub(crate) fn lancer(&self, o: Vec3, d: Vec3) -> Option<Hit> {
+        let coupe = self.coupe.map(|s| (Vec3::from(s.normal).normalize_or_zero(), Vec3::from(s.point)));
+        let mut meilleur: Option<Hit> = None;
+        for (id, m) in &self.maillages {
+            let inst = &m.instance;
+            if inst.style == Style::Hidden || !inst.pickable {
+                continue;
+            }
+            let modele = Mat4::from_cols_array_2d(&inst.transform);
+            let inverse = modele.inverse();
+            let (lo, ld) = (inverse.transform_point3(o), inverse.transform_vector3(d));
+            let g = &m.geometrie;
+            if !Self::touche_boite(lo, ld, g.min, g.max) {
+                continue;
+            }
+            let normales = Mat3::from_mat4(inverse).transpose();
+            for (t, tri) in g.indices.chunks_exact(3).enumerate() {
+                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vec3::from(g.positions[i as usize]));
+                let Some(s) = Self::touche_triangle(lo, ld, a, b, c) else { continue };
+                if meilleur.as_ref().is_some_and(|h| s >= h.distance) {
+                    continue;
+                }
+                let p = o + d * s;
+                if let Some((n, q)) = coupe
+                    && !inst.ignore_section
+                    && n.dot(p - q) > 0.0
+                {
+                    continue;
+                }
+                let normale = (normales * (b - a).cross(c - a)).normalize_or_zero();
+                meilleur = Some(Hit { mesh: *id, tag: m.etiquette, triangle: t, point: p.into(), normal: normale.into(), distance: s });
+            }
+        }
+        meilleur
+    }
+
+    fn touche_boite(o: Vec3, d: Vec3, mn: Vec3, mx: Vec3) -> bool {
+        let marge = (mx - mn).max_element() * 1e-4 + 1e-6;
+        let (mn, mx) = (mn - Vec3::splat(marge), mx + Vec3::splat(marge));
+        let (mut t0, mut t1) = (f32::MIN, f32::MAX);
+        for k in 0..3 {
+            if d[k].abs() < 1e-12 {
+                if o[k] < mn[k] || o[k] > mx[k] {
+                    return false;
+                }
+            } else {
+                let (a, b) = ((mn[k] - o[k]) / d[k], (mx[k] - o[k]) / d[k]);
+                t0 = t0.max(a.min(b));
+                t1 = t1.min(a.max(b));
+            }
+        }
+        t1 >= t0.max(0.0)
+    }
+
+    /// Moller-Trumbore, des deux cotes ; la distance le long du rayon.
+    fn touche_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+        let (e1, e2) = (b - a, c - a);
+        let p = d.cross(e2);
+        let det = e1.dot(p);
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        let inv = 1.0 / det;
+        let s = o - a;
+        let u = s.dot(p) * inv;
+        if !(0.0..=1.0).contains(&u) {
+            return None;
+        }
+        let q = s.cross(e1);
+        let v = d.dot(q) * inv;
+        if v < 0.0 || u + v > 1.0 {
+            return None;
+        }
+        let t = e2.dot(q) * inv;
+        (t > 1e-7).then_some(t)
+    }
+}
+
+#[cfg(feature = "view3d")]
+impl Default for View3d {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(test, feature = "view3d"))]
+mod tests {
+    use super::*;
+    use crate::view3d::{Camera, StdView};
+
+    /// Cube de cote 2 centre a l'origine, triangles tournes vers l'exterieur.
+    fn cube() -> MeshData {
+        let positions: Vec<[f32; 3]> = (0..8).map(|i| [if i & 1 == 0 { -1.0 } else { 1.0 }, if i & 2 == 0 { -1.0 } else { 1.0 }, if i & 4 == 0 { -1.0 } else { 1.0 }]).collect();
+        let quads = [[0, 1, 3, 2], [4, 5, 7, 6], [0, 1, 5, 4], [2, 3, 7, 6], [0, 2, 6, 4], [1, 3, 7, 5]];
+        let mut indices = vec![];
+        for q in quads {
+            for tri in [[q[0], q[1], q[2]], [q[0], q[2], q[3]]] {
+                let [a, b, c] = tri.map(|i: u32| Vec3::from(positions[i as usize]));
+                // Exterieur : la normale s'eloigne du centre.
+                if (b - a).cross(c - a).dot((a + b + c) / 3.0) > 0.0 {
+                    indices.extend(tri);
+                } else {
+                    indices.extend([tri[0], tri[2], tri[1]]);
+                }
+            }
+        }
+        MeshData { positions, indices, ..Default::default() }
+    }
+
+    fn ecran(c: &Camera, p: Vec3) -> Vec3 {
+        let m = c.projection(1.0, Vec3::ZERO, 2.0) * c.vue();
+        m.project_point3(p)
+    }
+
+    #[test]
+    fn les_vues_standard_ont_leur_repere() {
+        let mut c = Camera::new();
+        let proche = |a: Vec3, b: Vec3| (a - b).length() < 1e-5;
+        c.orienter(StdView::Front);
+        assert!(proche(c.droite(), Vec3::X) && proche(c.haut(), Vec3::Z) && proche(c.avant(), Vec3::Y));
+        c.orienter(StdView::Top);
+        assert!(proche(c.droite(), Vec3::X) && proche(c.haut(), Vec3::Y) && proche(c.avant(), -Vec3::Z));
+        c.orienter(StdView::Right);
+        assert!(proche(c.droite(), Vec3::Y) && proche(c.haut(), Vec3::Z) && proche(c.avant(), -Vec3::X));
+    }
+
+    #[test]
+    fn les_gestes_gardent_le_point_sous_le_curseur() {
+        let c = Camera { target: [0.3, 0.1, 0.2], distance: 8.0, ..Camera::new() };
+        let pivot = Vec3::new(0.8, -0.5, 0.4);
+        let avant = ecran(&c, pivot);
+        let apres = ecran(&c.orbiter(pivot, 37.0, -21.0), pivot);
+        assert!((avant.truncate() - apres.truncate()).length() < 1e-4, "orbite : {avant} -> {apres}");
+        let z = c.zoomer(pivot, 0.5);
+        assert!((ecran(&z, pivot).truncate() - avant.truncate()).length() < 1e-4, "zoom vers le curseur");
+        assert!((z.distance - 4.0).abs() < 1e-5);
+        // Deplacement : 100 px a droite sur 600 px de haut ; le pivot suit.
+        let d = c.deplacer(pivot, 100.0, 0.0, 600.0);
+        let decale = ecran(&d, pivot).x - avant.x;
+        assert!((decale - 2.0 * 100.0 / 600.0).abs() < 1e-3, "{decale}");
+    }
+
+    #[test]
+    fn designer_un_triangle_et_traverser_la_coupe() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(cube());
+        v.set_tag(id, 42);
+        v.camera.ortho = true;
+        v.set_view(StdView::Front);
+        let hit = v.pick(50.0, 50.0, 100.0, 100.0).expect("le cube au centre");
+        assert_eq!((hit.mesh, hit.tag), (id, 42));
+        assert!((hit.point[1] + 1.0).abs() < 1e-4, "face avant (y = -1) : {:?}", hit.point);
+        let tri = &cube().indices[3 * hit.triangle..3 * hit.triangle + 3];
+        assert!(tri.iter().all(|&i| cube().positions[i as usize][1] == -1.0), "le rang du triangle est celui de MeshData");
+        // La moitie avant coupee : le rayon touche l'interieur de la face arriere.
+        v.set_section(Some(Plane { point: [0.0; 3], normal: [0.0, -1.0, 0.0], cap_color: None }));
+        let hit = v.pick(50.0, 50.0, 100.0, 100.0).expect("la face arriere");
+        assert!((hit.point[1] - 1.0).abs() < 1e-4, "{:?}", hit.point);
+        assert!(v.pick(2.0, 2.0, 100.0, 100.0).is_none() || v.pick(0.0, 0.0, 100.0, 100.0).is_none(), "le vide autour");
+    }
+
+    /// Le rendu hors fenetre, sur le vrai GPU de la machine (le test passe,
+    /// en le disant, s'il n'y en a pas). Images dans target/view3d-tests.
+    #[test]
+    fn rendu_hors_fenetre_coupe_et_planche() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance { color: [0.2, 0.5, 0.9, 1.0], ..Default::default() });
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.camera.ortho = true;
+        let image = match v.render(64, 64, Some(StdView::Front)) {
+            Ok(i) => i,
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test du rendu saute : {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        image.save_png(dossier.join("face.png")).unwrap();
+        let [r, g, b, a] = image.pixel(32, 32);
+        assert!(b > 150 && r < 120 && a == 255, "le cube, bleu, au centre : {:?}", [r, g, b, a]);
+        assert_eq!(image.pixel(1, 1), [0, 0, 0, 255], "le fond dans le coin (cadrage avec marge)");
+
+        // Coupe : la matiere coupee, en aplat rouge, au centre.
+        v.set_section(Some(Plane { point: [0.0; 3], normal: [0.0, -1.0, 0.0], cap_color: Some([1.0, 0.0, 0.0, 1.0]) }));
+        let image = v.render(64, 64, Some(StdView::Front)).unwrap();
+        image.save_png(dossier.join("coupe.png")).unwrap();
+        assert_eq!(image.pixel(32, 32), [255, 0, 0, 255], "aplat de coupe");
+
+        // Planche : quatre cases et leurs legendes.
+        v.set_section(None);
+        v.show_axes(true);
+        let planche = v.render_sheet(512).unwrap();
+        planche.save_png(dossier.join("planche.png")).unwrap();
+        assert_eq!((planche.width, planche.height), (512, 512));
+        assert_eq!(planche.pixel(256, 10), [90, 90, 90, 255], "le trait entre les cases");
+        let centre_case = |x: u32, y: u32| planche.pixel(x + 128, y + 128);
+        for (x, y) in [(0, 0), (256, 0), (0, 256), (256, 256)] {
+            assert_ne!(centre_case(x, y), [0, 0, 0, 255], "case ({x}, {y}) vide");
+        }
+    }
+
+    /// Une boite creuse coupee en deux : les parois se lisent pleines (aplat),
+    /// la cavite reste visible. Image : target/view3d-tests/creuse.png.
+    #[test]
+    fn coupe_d_une_boite_creuse() {
+        let exterieur = cube();
+        let mut interieur = cube();
+        for p in &mut interieur.positions {
+            *p = p.map(|v| v * 0.5);
+        }
+        // La cavite : triangles tournes vers l'interieur.
+        for tri in interieur.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
+        let n = exterieur.positions.len() as u32;
+        let mut boite = exterieur;
+        boite.indices.extend(interieur.indices.iter().map(|i| i + n));
+        boite.positions.extend(interieur.positions);
+        let mut v = View3d::new();
+        v.add_mesh(boite);
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.set_section(Some(Plane { point: [0.0; 3], normal: [0.0, -1.0, 0.0], cap_color: Some([1.0, 0.0, 0.0, 1.0]) }));
+        v.camera.ortho = true;
+        let image = match v.render(100, 100, Some(StdView::Front)) {
+            Ok(i) => i,
+            Err(e) if e.contains("adaptateur") => return,
+            Err(e) => panic!("{e}"),
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        image.save_png(dossier.join("creuse.png")).unwrap();
+        v.render_sheet(512).unwrap().save_png(dossier.join("creuse_planche.png")).unwrap();
+        // La paroi coupee (entre 0.5 et 1 du centre) en rouge, la cavite non.
+        let [r, g, b, _] = image.pixel(50, 50);
+        assert!(!(r == 255 && g == 0 && b == 0), "le centre est la cavite, pas un aplat");
+        let paroi = image.pixel(50, 50 - 35);
+        assert_eq!(paroi, [255, 0, 0, 255], "la paroi coupee est pleine");
+    }
+}

@@ -1,0 +1,747 @@
+//! Le dessin d'une `View3d` sur le GPU, le meme a l'ecran (dans le widget
+//! `shader` d'iced) et hors fenetre (`View3d::render`, son propre peripherique).
+//!
+//! Passes, dans une seule passe de rendu : faces opaques, puis traits (aretes,
+//! couche libre, axes, grille), puis faces translucides de la plus lointaine a
+//! la plus proche (sans ecrire la profondeur). Une future extension (voxels de
+//! ThermoSim) se placera entre les opaques et les translucides, avec le groupe
+//! 0 du shader et `DEPTH_FORMAT`.
+//!
+//! Pieges deja payes par ThermoSim, evites ici : le format de la cible vient
+//! d'iced (jamais ecrit en dur) ; la couleur est chargee (`LoadOp::Load`) ; le
+//! viewport est la place du widget en pixels physiques et le rognage
+//! (`clip_bounds`) passe par le scissor, pas par le viewport ; un tampon ne
+//! depasse pas 128 Mo (les gros maillages sont decoupes).
+
+#[cfg(feature = "view3d")]
+use std::collections::HashMap;
+#[cfg(feature = "view3d")]
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(feature = "view3d")]
+use glam::{Mat3, Mat4, Vec3};
+#[cfg(feature = "view3d")]
+use iced::widget::shader::wgpu;
+#[cfg(feature = "view3d")]
+use wgpu::util::DeviceExt;
+
+#[cfg(feature = "view3d")]
+use super::{Geometrie, Image, Maillage, MeshId, Style, View3d};
+
+/// Format de la profondeur (une extension y accorde son pipeline).
+#[cfg(feature = "view3d")]
+pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
+/// Taille maximale d'un tampon (la limite courante est 256 Mo).
+#[cfg(feature = "view3d")]
+const LIMITE: usize = 128 << 20;
+
+/// Format des images hors fenetre.
+#[cfg(feature = "view3d")]
+const FORMAT_IMAGE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+#[cfg(feature = "view3d")]
+const SHADER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/view3d.wgsl"));
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Uniforme {
+    view_proj: [[f32; 4]; 4],
+    eye: [f32; 4],
+    forward: [f32; 4],
+    lumiere: [f32; 4],
+    section: [f32; 4],
+    cap: [f32; 4],
+    flags: [f32; 4],
+}
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct InstanceGpu {
+    modele: [[f32; 4]; 4],
+    normale: [[f32; 4]; 3],
+    teinte: [f32; 4],
+    params: [f32; 4],
+}
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Sommet {
+    position: [f32; 3],
+    normale: [f32; 3],
+}
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SommetTrait {
+    position: [f32; 3],
+    couleur: [f32; 4],
+}
+
+/// D'ou viennent les sommets d'un morceau.
+#[cfg(feature = "view3d")]
+enum Sources {
+    /// Les sommets du maillage, tels quels (un seul morceau).
+    Identite,
+    /// Trois sommets par triangle (normales plates).
+    Deplie,
+    /// Les sommets utilises par le morceau (`sources`), et ses coins renumerotes.
+    Table(Vec<u32>, Vec<u32>),
+}
+
+/// Une suite de triangles `t0..t1`, avec ses tampons.
+#[cfg(feature = "view3d")]
+struct Morceau {
+    t0: usize,
+    t1: usize,
+    sources: Sources,
+    sommets: wgpu::Buffer,
+    couleurs: wgpu::Buffer,
+    opaques: Option<(wgpu::Buffer, u32)>,
+    translucides: Option<(wgpu::Buffer, u32)>,
+}
+
+#[cfg(feature = "view3d")]
+struct Aretes {
+    tampon: wgpu::Buffer,
+    /// Sommets des aretes vives (en tete du tampon), puis de toutes.
+    vives: u32,
+    toutes: u32,
+}
+
+#[cfg(feature = "view3d")]
+struct MaillageGpu {
+    version: u64,
+    version_couleurs: u64,
+    morceaux: Vec<Morceau>,
+    aretes: Option<Aretes>,
+    vu: u64,
+}
+
+#[cfg(feature = "view3d")]
+enum Appel {
+    Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, instance: u32 },
+    Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
+    Traits { sommets: u32, instance: u32 },
+}
+
+/// Ce qu'il faut pour dessiner une vue : uniforme, instances, traits, appels.
+#[cfg(feature = "view3d")]
+struct Cible {
+    uniforme: wgpu::Buffer,
+    groupe: wgpu::BindGroup,
+    instances: Option<wgpu::Buffer>,
+    traits: Option<wgpu::Buffer>,
+    appels: Vec<Appel>,
+    /// Ou dessiner, en pixels physiques (x, y, largeur, hauteur).
+    viewport: [f32; 4],
+    vu: u64,
+}
+
+#[cfg(feature = "view3d")]
+pub(crate) class Gpu {
+    srgb: bool,
+    disposition: wgpu::BindGroupLayout,
+    faces: wgpu::RenderPipeline,
+    translucides: wgpu::RenderPipeline,
+    traits: wgpu::RenderPipeline,
+    maillages: HashMap<(u64, MeshId), MaillageGpu>,
+    cibles: HashMap<u64, Cible>,
+    profondeur: Option<(wgpu::Texture, wgpu::TextureView)>,
+    image: u64,
+
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
+        let disposition = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view3d frame"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let agencement = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d"), bind_group_layouts: &[&disposition], push_constant_ranges: &[] });
+
+        const SOMMET: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
+        const COULEUR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2 => Float32x4];
+        const TRAIT: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+        const INSTANCE: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
+            3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+            7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4
+        ];
+        let tampon = |taille: usize, pas: wgpu::VertexStepMode, attributs: &'static [wgpu::VertexAttribute]| wgpu::VertexBufferLayout {
+            array_stride: taille as wgpu::BufferAddress,
+            step_mode: pas,
+            attributes: attributs,
+        };
+        let instance = tampon(std::mem::size_of::<InstanceGpu>(), wgpu::VertexStepMode::Instance, &INSTANCE);
+        let faces_tampons = [
+            tampon(std::mem::size_of::<Sommet>(), wgpu::VertexStepMode::Vertex, &SOMMET),
+            tampon(16, wgpu::VertexStepMode::Vertex, &COULEUR),
+            instance.clone(),
+        ];
+        let traits_tampons = [tampon(std::mem::size_of::<SommetTrait>(), wgpu::VertexStepMode::Vertex, &TRAIT), instance];
+
+        let pipeline = |nom: &str, vs: &str, fs: &str, tampons: &[wgpu::VertexBufferLayout], topologie: wgpu::PrimitiveTopology, ecrit: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(nom),
+                layout: Some(&agencement),
+                vertex: wgpu::VertexState { module: &module, entry_point: vs, buffers: tampons },
+                primitive: wgpu::PrimitiveState { topology: topologie, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: ecrit,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: fs,
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview: None,
+            })
+        };
+        let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true);
+        let translucides = pipeline("view3d translucides", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false);
+        let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true);
+        Gpu {
+            srgb: format.is_srgb(),
+            disposition,
+            faces,
+            translucides,
+            traits,
+            maillages: HashMap::new(),
+            cibles: HashMap::new(),
+            profondeur: None,
+            image: 0,
+        }
+    }
+
+    /// La profondeur, a la taille de la cible entiere (pixels physiques).
+    pub(crate) fn profondeur(&mut self, device: &wgpu::Device, largeur: u32, hauteur: u32) {
+        let (l, h) = (largeur.max(1), hauteur.max(1));
+        if let Some((t, _)) = &self.profondeur
+            && t.width() == l
+            && t.height() == h
+        {
+            return;
+        }
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("view3d profondeur"),
+            size: wgpu::Extent3d { width: l, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            // TEXTURE_BINDING : une extension pourra un jour la lire.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let vue = texture.create_view(&Default::default());
+        self.profondeur = Some((texture, vue));
+    }
+
+    /// Charge ce qui a change et prepare les appels de la vue `cle`.
+    /// `viewport` : sa place dans la cible, en pixels physiques.
+    pub(crate) fn preparer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, viewport: [f32; 4]) {
+        self.image += 1;
+        let image = self.image;
+        let aspect = viewport[2] / viewport[3].max(1.0);
+
+        // Les maillages : charges, recolores, aretes au besoin.
+        for (id, m) in &vue.maillages {
+            if m.instance.style == Style::Hidden {
+                continue;
+            }
+            let k = (vue.id, *id);
+            let a_jour = self.maillages.get(&k).is_some_and(|g| g.version == m.version);
+            if !a_jour {
+                self.maillages.insert(k, MaillageGpu::new(device, m));
+            }
+            let g = self.maillages.get_mut(&k).expect("maillage charge");
+            if g.version_couleurs != m.version_couleurs {
+                g.recolorer(device, queue, m);
+            }
+            if g.aretes.is_none() && (m.instance.edges || m.instance.style == Style::Wire) {
+                g.aretes = Some(Aretes::new(device, &m.geometrie));
+            }
+            g.vu = image;
+        }
+
+        // Les instances et les appels.
+        let camera = vue.camera;
+        let oeil = camera.oeil();
+        let mut instances: Vec<InstanceGpu> = vec![];
+        let (mut opaques, mut traits, mut translucides): (Vec<Appel>, Vec<Appel>, Vec<(f32, Appel)>) = (vec![], vec![], vec![]);
+        for (id, m) in &vue.maillages {
+            let i = &m.instance;
+            if i.style == Style::Hidden {
+                continue;
+            }
+            let k = (vue.id, *id);
+            let Some(g) = self.maillages.get(&k) else { continue };
+            let modele = Mat4::from_cols_array_2d(&i.transform);
+            let n = Mat3::from_mat4(modele).inverse().transpose();
+            let normale = [n.x_axis.extend(0.0).into(), n.y_axis.extend(0.0).into(), n.z_axis.extend(0.0).into()];
+            let opacite = match i.style {
+                Style::Ghost(a) => a.clamp(0.0, 1.0),
+                _ => 1.0,
+            };
+            let hors_coupe = if i.ignore_section { 1.0 } else { 0.0 };
+            let surbrillance = if i.highlight { 1.0 } else { 0.0 };
+            let faces = instances.len() as u32;
+            instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: i.color, params: [hors_coupe, surbrillance, opacite, 0.0] });
+            let teinte_aretes = if i.style == Style::Wire { i.color } else { [0.1, 0.1, 0.12, i.color[3] * opacite] };
+            let aretes = instances.len() as u32;
+            instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: teinte_aretes, params: [hors_coupe, surbrillance, 1.0, 0.0] });
+
+            if i.style != Style::Wire {
+                let tout_translucide = matches!(i.style, Style::Ghost(_)) || i.color[3] < 0.999;
+                let centre = modele.transform_point3((m.geometrie.min + m.geometrie.max) * 0.5);
+                let loin = (centre - oeil).length();
+                for (n, mc) in g.morceaux.iter().enumerate() {
+                    if mc.opaques.is_some() {
+                        let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, instance: faces };
+                        if tout_translucide {
+                            translucides.push((loin, appel));
+                        } else {
+                            opaques.push(appel);
+                        }
+                    }
+                    if mc.translucides.is_some() {
+                        translucides.push((loin, Appel::Faces { maillage: k, morceau: n, translucides: true, passe_translucide: true, instance: faces }));
+                    }
+                }
+            }
+            if let Some(a) = &g.aretes {
+                let sommets = if i.style == Style::Wire { a.toutes } else if i.edges { a.vives } else { 0 };
+                if sommets > 0 {
+                    traits.push(Appel::Aretes { maillage: k, sommets, instance: aretes });
+                }
+            }
+        }
+        let lignes: Vec<SommetTrait> = vue
+            .tous_les_traits()
+            .iter()
+            .flat_map(|l| [SommetTrait { position: l.a, couleur: l.color }, SommetTrait { position: l.b, couleur: l.color }])
+            .collect();
+        if !lignes.is_empty() {
+            let instance = instances.len() as u32;
+            let identite = Mat4::IDENTITY.to_cols_array_2d();
+            let normale = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+            instances.push(InstanceGpu { modele: identite, normale, teinte: [1.0; 4], params: [1.0, 0.0, 1.0, 0.0] });
+            traits.push(Appel::Traits { sommets: lignes.len() as u32, instance });
+        }
+        translucides.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut appels = opaques;
+        appels.extend(traits);
+        appels.extend(translucides.into_iter().map(|(_, a)| a));
+
+        // L'uniforme.
+        let (centre, rayon) = vue.sphere();
+        let vue_proj = camera.projection(aspect, centre, rayon) * camera.vue();
+        let (section, cap, coupe) = match vue.coupe {
+            Some(p) => {
+                let n = Vec3::from(p.normal).normalize_or_zero();
+                let cap = p.cap_color.unwrap_or([0.0, 0.0, 0.0, -1.0]);
+                ([n.x, n.y, n.z, -n.dot(Vec3::from(p.point))], cap, if n == Vec3::ZERO { 0.0 } else { 1.0 })
+            }
+            None => ([0.0; 4], [0.0; 4], 0.0),
+        };
+        let u = Uniforme {
+            view_proj: vue_proj.to_cols_array_2d(),
+            eye: oeil.extend(1.0).into(),
+            forward: camera.avant().extend(0.0).into(),
+            lumiere: (-camera.avant() + camera.haut() * 0.55 - camera.droite() * 0.35).normalize().extend(0.0).into(),
+            section,
+            cap,
+            flags: [coupe, if self.srgb { 1.0 } else { 0.0 }, if camera.ortho { 1.0 } else { 0.0 }, 0.004 * camera.demi_hauteur()],
+        };
+
+        if !self.cibles.contains_key(&cle) {
+            let uniforme = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("view3d uniforme"),
+                size: std::mem::size_of::<Uniforme>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let groupe = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("view3d frame"),
+                layout: &self.disposition,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforme.as_entire_binding() }],
+            });
+            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, appels: vec![], viewport, vu: image });
+        }
+        let cible = self.cibles.get_mut(&cle).expect("cible creee");
+        queue.write_buffer(&cible.uniforme, 0, bytemuck::bytes_of(&u));
+        cible.instances = (!instances.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d instances"), contents: bytemuck::cast_slice(&instances), usage: wgpu::BufferUsages::VERTEX })
+        });
+        cible.traits = (!lignes.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d traits"), contents: bytemuck::cast_slice(&lignes), usage: wgpu::BufferUsages::VERTEX })
+        });
+        cible.appels = appels;
+        cible.viewport = viewport;
+        cible.vu = image;
+
+        // Oublie ce qui n'a pas servi depuis longtemps (maillages retires, vues fermees).
+        self.maillages.retain(|_, g| image - g.vu < 600);
+        self.cibles.retain(|_, c| image - c.vu < 600);
+    }
+
+    /// La passe de rendu de la vue `cle` dans `cible` : couleur chargee (ou
+    /// effacee avec `fond`), profondeur effacee, rognee a `rognage`.
+    pub(crate) fn passe(&self, encodeur: &mut wgpu::CommandEncoder, cible: &wgpu::TextureView, cle: u64, rognage: [u32; 4], fond: Option<wgpu::Color>) {
+        let (Some(c), Some((_, profondeur))) = (self.cibles.get(&cle), &self.profondeur) else { return };
+        if rognage[2] == 0 || rognage[3] == 0 || c.viewport[2] < 1.0 || c.viewport[3] < 1.0 {
+            return;
+        }
+        let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("view3d"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: cible,
+                resolve_target: None,
+                ops: wgpu::Operations { load: fond.map(wgpu::LoadOp::Clear).unwrap_or(wgpu::LoadOp::Load), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: profondeur,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+        });
+        let [x, y, l, h] = c.viewport;
+        passe.set_viewport(x, y, l, h, 0.0, 1.0);
+        passe.set_scissor_rect(rognage[0], rognage[1], rognage[2], rognage[3]);
+        self.dessiner(&mut passe, c);
+    }
+
+    fn dessiner<'p>(&'p self, passe: &mut wgpu::RenderPass<'p>, c: &'p Cible) {
+        let Some(instances) = &c.instances else { return };
+        passe.set_bind_group(0, &c.groupe, &[]);
+        for appel in &c.appels {
+            match appel {
+                Appel::Faces { maillage, morceau, translucides, passe_translucide, instance } => {
+                    let Some(mc) = self.maillages.get(maillage).and_then(|g| g.morceaux.get(*morceau)) else { continue };
+                    let Some((indices, n)) = (if *translucides { &mc.translucides } else { &mc.opaques }) else { continue };
+                    passe.set_pipeline(if *passe_translucide { &self.translucides } else { &self.faces });
+                    passe.set_vertex_buffer(0, mc.sommets.slice(..));
+                    passe.set_vertex_buffer(1, mc.couleurs.slice(..));
+                    passe.set_vertex_buffer(2, instances.slice(..));
+                    passe.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
+                }
+                Appel::Aretes { maillage, sommets, instance } => {
+                    let Some(a) = self.maillages.get(maillage).and_then(|g| g.aretes.as_ref()) else { continue };
+                    passe.set_pipeline(&self.traits);
+                    passe.set_vertex_buffer(0, a.tampon.slice(..));
+                    passe.set_vertex_buffer(1, instances.slice(..));
+                    passe.draw(0..*sommets, *instance..*instance + 1);
+                }
+                Appel::Traits { sommets, instance } => {
+                    let Some(t) = &c.traits else { continue };
+                    passe.set_pipeline(&self.traits);
+                    passe.set_vertex_buffer(0, t.slice(..));
+                    passe.set_vertex_buffer(1, instances.slice(..));
+                    passe.draw(0..*sommets, *instance..*instance + 1);
+                }
+            }
+        }
+    }
+
+    /// Dessine `vue` hors fenetre, avec un peripherique a soi (cree une fois).
+    pub(crate) fn hors_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Result<Image, String> {
+        type Materiel = Mutex<(wgpu::Device, wgpu::Queue, Gpu)>;
+        static MATERIEL: OnceLock<Result<Materiel, String>> = OnceLock::new();
+        let materiel = MATERIEL.get_or_init(|| {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+            let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: false,
+                compatible_surface: None,
+            }))
+            .ok_or("view3d : aucun adaptateur graphique pour le rendu hors fenetre")?;
+            let (device, queue) = pollster::block_on(adaptateur.request_device(
+                &wgpu::DeviceDescriptor { label: Some("rust_ui view3d"), required_features: wgpu::Features::empty(), required_limits: adaptateur.limits() },
+                None,
+            ))
+            .map_err(|e| format!("view3d : {e}"))?;
+            let gpu = Gpu::new(&device, FORMAT_IMAGE);
+            Ok(Mutex::new((device, queue, gpu)))
+        });
+        let materiel = materiel.as_ref().map_err(|e| e.clone())?;
+        let mut verrou = materiel.lock().map_err(|_| "view3d : rendu hors fenetre empoisonne".to_string())?;
+        let (device, queue, gpu) = &mut *verrou;
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("view3d image"),
+            size: wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT_IMAGE,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let cible = texture.create_view(&Default::default());
+        gpu.profondeur(device, largeur, hauteur);
+        let cle = u64::MAX - vue.id;
+        gpu.preparer(device, queue, vue, cle, [0.0, 0.0, largeur as f32, hauteur as f32]);
+        let lin = |c: f32| c.clamp(0.0, 1.0).powf(2.2) as f64;
+        let fond = wgpu::Color { r: lin(vue.fond[0]), g: lin(vue.fond[1]), b: lin(vue.fond[2]), a: vue.fond[3] as f64 };
+
+        let ligne = largeur * 4;
+        let ligne_alignee = ligne.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let lecture = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view3d lecture"),
+            size: (ligne_alignee * hauteur) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encodeur = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d image") });
+        gpu.passe(&mut encodeur, &cible, cle, [0, 0, largeur, hauteur], Some(fond));
+        // Une scene vide n'a pas de passe : le fond seul.
+        if gpu.cibles.get(&cle).is_none_or(|c| c.instances.is_none()) {
+            encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("view3d fond"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &cible,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(fond), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+        }
+        encodeur.copy_texture_to_buffer(
+            wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::ImageCopyBuffer { buffer: &lecture, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(ligne_alignee), rows_per_image: Some(hauteur) } },
+            wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
+        );
+        queue.submit([encodeur.finish()]);
+        let tranche = lecture.slice(..);
+        let (envoi, reception) = std::sync::mpsc::channel();
+        tranche.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = envoi.send(r);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        reception.recv().map_err(|e| e.to_string())?.map_err(|e| format!("view3d : lecture de l'image : {e}"))?;
+        let mut rgba = Vec::with_capacity((ligne * hauteur) as usize);
+        {
+            let donnees = tranche.get_mapped_range();
+            for j in 0..hauteur as usize {
+                let debut = j * ligne_alignee as usize;
+                rgba.extend_from_slice(&donnees[debut..debut + ligne as usize]);
+            }
+        }
+        lecture.unmap();
+        gpu.cibles.remove(&cle);
+        Ok(Image { width: largeur, height: hauteur, rgba })
+    }
+}
+
+#[cfg(feature = "view3d")]
+impl MaillageGpu {
+    fn new(device: &wgpu::Device, m: &Maillage) -> Self {
+        let g = &m.geometrie;
+        let morceaux = Self::decouper(g)
+            .into_iter()
+            .map(|(t0, t1, sources)| {
+                let sommets: Vec<Sommet> = Self::sommets(g, t0, t1, &sources);
+                let sommets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("view3d sommets"),
+                    contents: bytemuck::cast_slice(&sommets),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let couleurs = Self::couleurs(g, m.couleurs.as_deref().map(|c| c.as_slice()), t0, t1, &sources);
+                let couleurs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("view3d couleurs"),
+                    contents: bytemuck::cast_slice(&couleurs),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+                let mut mc = Morceau { t0, t1, sources, sommets, couleurs, opaques: None, translucides: None };
+                Self::trier(device, g, m.couleurs.as_deref().map(|c| c.as_slice()), &mut mc);
+                mc
+            })
+            .collect();
+        MaillageGpu { version: m.version, version_couleurs: m.version_couleurs, morceaux, aretes: None, vu: 0 }
+    }
+
+    /// Nouvelles couleurs : seules les couleurs et les listes de triangles
+    /// (opaques / translucides) sont rechargees.
+    fn recolorer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, m: &Maillage) {
+        let couleurs = m.couleurs.as_deref().map(|c| c.as_slice());
+        for mc in &mut self.morceaux {
+            let c = Self::couleurs(&m.geometrie, couleurs, mc.t0, mc.t1, &mc.sources);
+            queue.write_buffer(&mc.couleurs, 0, bytemuck::cast_slice(&c));
+            Self::trier(device, &m.geometrie, couleurs, mc);
+        }
+        self.version_couleurs = m.version_couleurs;
+    }
+
+    /// Les triangles en morceaux dont aucun tampon ne depasse `LIMITE`.
+    fn decouper(g: &Geometrie) -> Vec<(usize, usize, Sources)> {
+        let triangles = g.indices.len() / 3;
+        if g.normales.is_none() {
+            // Trois sommets (24 octets) et trois indices par triangle.
+            let par_morceau = (LIMITE / (3 * std::mem::size_of::<Sommet>())).max(1);
+            return (0..triangles.div_ceil(par_morceau).max(1))
+                .map(|k| (k * par_morceau, ((k + 1) * par_morceau).min(triangles), Sources::Deplie))
+                .collect();
+        }
+        if g.positions.len() * std::mem::size_of::<Sommet>() <= LIMITE && g.indices.len() * 4 <= LIMITE {
+            return vec![(0, triangles, Sources::Identite)];
+        }
+        let max_sommets = LIMITE / std::mem::size_of::<Sommet>();
+        let mut morceaux = vec![];
+        let mut t0 = 0;
+        while t0 < triangles {
+            let mut table: HashMap<u32, u32> = HashMap::new();
+            let (mut sources, mut coins) = (vec![], vec![]);
+            let mut t = t0;
+            while t < triangles && sources.len() + 3 <= max_sommets && coins.len() * 4 + 12 <= LIMITE {
+                for &i in &g.indices[3 * t..3 * t + 3] {
+                    let local = *table.entry(i).or_insert_with(|| {
+                        sources.push(i);
+                        sources.len() as u32 - 1
+                    });
+                    coins.push(local);
+                }
+                t += 1;
+            }
+            morceaux.push((t0, t, Sources::Table(sources, coins)));
+            t0 = t;
+        }
+        morceaux
+    }
+
+    fn sommets(g: &Geometrie, t0: usize, t1: usize, sources: &Sources) -> Vec<Sommet> {
+        let p = |i: u32| g.positions[i as usize];
+        let n = |i: u32| g.normales.as_ref().map(|n| n[i as usize]).unwrap_or([0.0, 0.0, 1.0]);
+        match sources {
+            Sources::Identite => g.positions.iter().enumerate().map(|(i, _)| Sommet { position: p(i as u32), normale: n(i as u32) }).collect(),
+            Sources::Table(s, _) => s.iter().map(|&i| Sommet { position: p(i), normale: n(i) }).collect(),
+            Sources::Deplie => (t0..t1)
+                .flat_map(|t| {
+                    let tri = &g.indices[3 * t..3 * t + 3];
+                    let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vec3::from(p(i)));
+                    let normale: [f32; 3] = (b - a).cross(c - a).normalize_or_zero().into();
+                    [tri[0], tri[1], tri[2]].map(|i| Sommet { position: p(i), normale })
+                })
+                .collect(),
+        }
+    }
+
+    fn couleurs(g: &Geometrie, couleurs: Option<&[[f32; 4]]>, t0: usize, t1: usize, sources: &Sources) -> Vec<[f32; 4]> {
+        let c = |i: u32| couleurs.map(|c| c[i as usize]).unwrap_or([1.0; 4]);
+        match sources {
+            Sources::Identite => (0..g.positions.len() as u32).map(c).collect(),
+            Sources::Table(s, _) => s.iter().map(|&i| c(i)).collect(),
+            Sources::Deplie => g.indices[3 * t0..3 * t1].iter().map(|&i| c(i)).collect(),
+        }
+    }
+
+    /// Repartit les triangles du morceau : opaques, ou translucides (un
+    /// sommet au moins pas tout a fait opaque).
+    fn trier(device: &wgpu::Device, g: &Geometrie, couleurs: Option<&[[f32; 4]]>, mc: &mut Morceau) {
+        let (mut opaques, mut translucides) = (vec![], vec![]);
+        for t in mc.t0..mc.t1 {
+            let originaux = &g.indices[3 * t..3 * t + 3];
+            let locaux: [u32; 3] = match &mc.sources {
+                Sources::Identite => [originaux[0], originaux[1], originaux[2]],
+                Sources::Deplie => {
+                    let k = (3 * (t - mc.t0)) as u32;
+                    [k, k + 1, k + 2]
+                }
+                Sources::Table(_, coins) => {
+                    let k = 3 * (t - mc.t0);
+                    [coins[k], coins[k + 1], coins[k + 2]]
+                }
+            };
+            let translucide = couleurs.is_some_and(|c| originaux.iter().any(|&i| c[i as usize][3] < 0.999));
+            if translucide {
+                translucides.extend_from_slice(&locaux);
+            } else {
+                opaques.extend_from_slice(&locaux);
+            }
+        }
+        let tampon = |indices: Vec<u32>| {
+            (!indices.is_empty()).then(|| {
+                let b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
+                (b, indices.len() as u32)
+            })
+        };
+        mc.opaques = tampon(opaques);
+        mc.translucides = tampon(translucides);
+    }
+}
+
+#[cfg(feature = "view3d")]
+impl Aretes {
+    /// Les aretes, sommets soudes par position : vives (bord, ou angle de
+    /// plus de 30 degres entre les faces) en tete, puis les autres.
+    fn new(device: &wgpu::Device, g: &Geometrie) -> Self {
+        let mut soudure: HashMap<[u32; 3], u32> = HashMap::with_capacity(g.positions.len());
+        let canonique: Vec<u32> = g
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| *soudure.entry(p.map(|v| (v + 0.0).to_bits())).or_insert(i as u32))
+            .collect();
+        // Arete -> (normale de la premiere face, nombre de faces, vive).
+        let mut aretes: HashMap<(u32, u32), (Vec3, u32, bool)> = HashMap::new();
+        let mut ordre: Vec<(u32, u32)> = vec![];
+        for tri in g.indices.chunks_exact(3) {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| canonique[i as usize]);
+            let [pa, pb, pc] = [a, b, c].map(|i| Vec3::from(g.positions[i as usize]));
+            let n = (pb - pa).cross(pc - pa).normalize_or_zero();
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                if u == v {
+                    continue;
+                }
+                let cle = (u.min(v), u.max(v));
+                match aretes.get_mut(&cle) {
+                    Some(e) => {
+                        e.1 += 1;
+                        if e.0.dot(n) < 0.866 {
+                            e.2 = true;
+                        }
+                    }
+                    None => {
+                        aretes.insert(cle, (n, 1, false));
+                        ordre.push(cle);
+                    }
+                }
+            }
+        }
+        let point = |i: u32| SommetTrait { position: g.positions[i as usize], couleur: [1.0; 4] };
+        let (mut vives, mut autres) = (vec![], vec![]);
+        for cle in ordre {
+            let (_, n, vive) = aretes[&cle];
+            let segment = [point(cle.0), point(cle.1)];
+            if vive || n != 2 {
+                vives.extend_from_slice(&segment);
+            } else {
+                autres.extend_from_slice(&segment);
+            }
+        }
+        let nb_vives = vives.len() as u32;
+        vives.extend(autres);
+        // Pas plus d'un tampon : au-dela, les dernieres aretes (les moins vives) sautent.
+        vives.truncate(LIMITE / std::mem::size_of::<SommetTrait>() / 2 * 2);
+        let toutes = vives.len() as u32;
+        let contenu: &[u8] = if vives.is_empty() { &[0u8; 28] } else { bytemuck::cast_slice(&vives) };
+        let tampon = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d aretes"), contents: contenu, usage: wgpu::BufferUsages::VERTEX });
+        Aretes { tampon, vives: nb_vives.min(toutes), toutes }
+    }
+}

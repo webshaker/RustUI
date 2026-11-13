@@ -355,6 +355,11 @@ impl<D: 'static> Moteur<D> {
 
     fn traiter(&mut self, m: Msg) -> Task<Msg> {
         match m {
+            Msg::Direct(i, p) => {
+                if let Some(Action::Direct(f)) = self.actions.borrow().get(i) {
+                    f(&mut self.doc, &p);
+                }
+            }
             Msg::Action(i) => {
                 if let Some(Action::Simple(f)) = self.actions.borrow().get(i) {
                     executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d));
@@ -866,5 +871,39 @@ mod tests {
 
         // Loin d'une bordure, rien ne se tire.
         assert!(tirer(&m, Point::new(100.0, 300.0), Point::new(150.0, 300.0)).is_empty());
+    }
+
+    /// Vue 3D : la camera arrive dans le document sans passer par
+    /// `around_actions` ; un clic (`Picked`) y passe, comme une action.
+    #[cfg(feature = "view3d")]
+    #[test]
+    fn la_camera_d_une_vue_3d_n_est_pas_une_action() {
+        use crate::view3d::{Camera, Sortie, View3d, View3dEvent};
+        #[derive(Default)]
+        struct Doc3 {
+            vue: View3d,
+            actions: u32,
+            clics: u32,
+        }
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        w.around_actions(|d: &mut Doc3, action| {
+            d.actions += 1;
+            action(d);
+        });
+        w.add_screen("a").add_panel(|_, p: &mut Panel<Doc3>, d| {
+            p.add_view3d(&d.vue, |d: &mut Doc3| &mut d.vue, |d, ev| {
+                if let View3dEvent::Picked { .. } = ev {
+                    d.clics += 1;
+                }
+            });
+        });
+        let mut m = Moteur::new(w, Doc3::default());
+        let _ = m.vue();
+        let camera = Camera { distance: 3.0, ..Camera::new() };
+        let _ = m.mise_a_jour(Msg::Direct(0, Payload(std::sync::Arc::new(Sortie::Camera(camera)))));
+        assert_eq!((m.doc.vue.camera(), m.doc.actions), (camera, 0));
+        let clic = Sortie::Event(View3dEvent::Picked { hit: None, button: iced::mouse::Button::Left, modifiers: Modifiers::empty() });
+        let _ = m.mise_a_jour(Msg::Event(1, Payload(std::sync::Arc::new(clic))));
+        assert_eq!((m.doc.clics, m.doc.actions), (1, 1));
     }
 }

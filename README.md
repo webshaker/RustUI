@@ -74,6 +74,7 @@ Chaque `add_*` rend l'élément, qui se règle en chaîne (`.color()`,
 | `Panel` : réglages | `set_width`, `set_height` (taille fixe : la place ne se tire pas), `set_min_size` (minimum quand on tire une bordure, 40 px par défaut), `hide`, `set_scroll`, `set_padding`, `set_spacing`, `set_background`, `set_centered` |
 | effets d'une action | `open_file`, `save_file`, `copy_to_clipboard`, `show_screen`, `quit` |
 | tests (option `testing`) | `testing::Harness` : la fenêtre sans l'ouvrir — `press("Ctrl+Z")`, `data()`, `layout(w, h)`, `capture(w, h, png)` |
+| vue 3D (option `view3d`) | `Panel::add_view3d(&doc.vue, |d| &mut d.vue, |d, ev| …)` ; `view3d::View3d` (dans le document) : `add_mesh`, `update_mesh`, `update_mesh_colors`, `set_instance` (`Solid`, `Ghost`, `Wire`, `Hidden`, arêtes, surbrillance), `set_tag`, `set_section` (coupes en aplat), `set_view`, `fit_all`, `camera`, `pick`, `render` / `render_sheet` (hors fenêtre, en PNG) — exemple : `cargo run --example vue3d --features view3d` |
 
 Migration progressive d'une application à `Message` : `Panel::add_legacy`,
 `Window::legacy`, `legacy_subscription`, `legacy_first` font passer une vue
