@@ -193,6 +193,23 @@ pub class Camera {
         c.distance = (self.distance * facteur).max(1e-5);
         c
     }
+
+    /// Amene `p` au centre de l'image sans tourner ni changer l'echelle : il
+    /// devient le point vise (l'oeil glisse dans son plan).
+    pub(crate) fn recentrer(&self, p: Vec3) -> Camera {
+        let mut c = *self;
+        let avant = self.avant();
+        let profondeur = (p - self.oeil()).dot(avant);
+        if self.ortho || profondeur <= self.distance * 1e-3 {
+            // Seulement le decalage dans le plan de l'image.
+            let d = p - self.cible();
+            c.target = (self.cible() + d - avant * d.dot(avant)).into();
+        } else {
+            c.target = p.into();
+            c.distance = profondeur;
+        }
+        c
+    }
 }
 
 #[cfg(feature = "view3d")]

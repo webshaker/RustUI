@@ -124,6 +124,33 @@ pub enum StdView {
     Bottom,
 }
 
+
+/// Comment la souris mene la camera (`View3d::set_navigation`).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Navigation {
+    /// Glisser a gauche tourne, au milieu (ou Maj + gauche) deplace.
+    #[default]
+    Default,
+    /// Comme SketchUp : le bouton du milieu tourne (Maj : deplace), un double
+    /// clic du milieu recentre sur le point vise ; le bouton gauche reste a
+    /// l'outil de l'application (sauf outils Orbit, Pan, Zoom : touches O, H,
+    /// Z ; Maj + Z cadre tout ; Echap revient a Select).
+    SketchUp,
+}
+
+/// L'outil du bouton gauche en navigation `SketchUp`.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NavTool {
+    /// Le bouton gauche est a l'application : un clic donne `Picked`.
+    #[default]
+    Select,
+    Orbit,
+    Pan,
+    /// Glisser vers le haut rapproche.
+    Zoom,
+}
 /// Ce que designe un rayon.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -207,6 +234,8 @@ pub class View3d {
     pub(crate) camera: Camera,
     pub(crate) fond: [f32; 4],
     pub(crate) survol: bool,
+    pub(crate) navigation: Navigation,
+    pub(crate) outil: NavTool,
 
     pub fn new() -> Self {
         View3d {
@@ -220,6 +249,8 @@ pub class View3d {
             camera: Camera::new(),
             fond: [0.08, 0.08, 0.08, 1.0],
             survol: true,
+            navigation: Navigation::Default,
+            outil: NavTool::Select,
         }
     }
 
@@ -348,6 +379,26 @@ pub class View3d {
     /// souris lance alors un rayon : a couper pour des millions de triangles).
     pub fn set_hover_events(&mut self, on: bool) {
         self.survol = on;
+    }
+
+    /// La facon de naviguer a la souris (`Navigation::Default` sinon).
+    pub fn set_navigation(&mut self, navigation: Navigation) {
+        self.navigation = navigation;
+        self.outil = NavTool::Select;
+    }
+
+    pub fn navigation(&self) -> Navigation {
+        self.navigation
+    }
+
+    /// L'outil du bouton gauche (navigation `SketchUp`) ; les touches O, H, Z
+    /// et Echap le changent aussi, dans le document.
+    pub fn set_nav_tool(&mut self, tool: NavTool) {
+        self.outil = tool;
+    }
+
+    pub fn nav_tool(&self) -> NavTool {
+        self.outil
     }
 
     /// La boite (min, max) des maillages visibles, dans la scene.

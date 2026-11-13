@@ -366,6 +366,7 @@ pub class Panel<'a, D> {
             Action::Direct(Box::new(move |d, p: &Payload| match p.0.downcast_ref::<Sortie>() {
                 Some(Sortie::Camera(c)) => lens(d).camera = *c,
                 Some(Sortie::Event(e)) => on_event(d, e.clone()),
+                Some(Sortie::Outil(t)) => lens(d).set_nav_tool(*t),
                 None => {}
             })),
         );
