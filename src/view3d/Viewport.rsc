@@ -2,7 +2,7 @@
 //!
 //! `Navigation::Default` : glisser a gauche tourne autour du point sous le
 //! curseur, glisser au milieu (ou Maj + gauche) deplace en gardant ce point
-//! sous le curseur. `Navigation::SketchUp` : le milieu tourne, Maj + milieu
+//! sous le curseur. `Navigation::SketchUp` : le milieu tourne, Maj + milieu (ou le droit)
 //! deplace, double clic du milieu recentre ; le gauche suit l'outil
 //! (`NavTool`, touches O, H, Z, Echap ; Maj + Z cadre tout). Dans les deux,
 //! la molette zoome vers le curseur et un clic sans glisser designe (`Picked`).
@@ -115,6 +115,8 @@ pub(crate) class Programme {
             Navigation::SketchUp => match bouton {
                 mouse::Button::Middle if touches.shift() => Geste::Deplacement,
                 mouse::Button::Middle => Geste::Orbite,
+                // Glisser a droite deplace aussi ; un clic droit reste un `Picked` (menu contextuel).
+                mouse::Button::Right => Geste::Deplacement,
                 mouse::Button::Left => match self.vue.outil {
                     NavTool::Select => Geste::Clic,
                     NavTool::Orbit => Geste::Orbite,
@@ -382,6 +384,13 @@ mod tests {
         assert_eq!(depl.yaw, vue.camera.yaw);
         assert_ne!(depl.target, vue.camera.target);
         etat.touches = keyboard::Modifiers::empty();
+        // Glisser a droite deplace ; un clic droit designe (menu contextuel).
+        let s = geste(&vue, &mut etat, mouse::Button::Right, c, loin);
+        let Some(Sortie::Camera(droit)) = s.first() else { panic!("droit : pas de camera") };
+        assert_eq!(droit.yaw, vue.camera.yaw);
+        assert_ne!(droit.target, vue.camera.target);
+        let s = geste(&vue, &mut etat, mouse::Button::Right, c, Point::new(202.0, 151.0));
+        assert!(s.iter().any(|s| matches!(s, Sortie::Event(View3dEvent::Picked { button: mouse::Button::Right, .. }))));
 
         // Touches : O, puis le gauche tourne et ne designe plus ; Echap revient.
         let s = touche(&vue, &mut etat, "o", keyboard::Modifiers::empty());
