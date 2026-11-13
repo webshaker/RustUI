@@ -243,6 +243,7 @@ pub class View2d {
     pub(crate) cadrage: Option<([f64; 2], [f64; 2])>,
     pub(crate) grille: bool,
     pub(crate) axes: bool,
+    pub(crate) barre: bool,
     pub(crate) fond: [f32; 4],
     pub(crate) survol: bool,
     pub(crate) pointeur: bool,
@@ -264,6 +265,7 @@ pub class View2d {
             cadrage: None,
             grille: true,
             axes: true,
+            barre: true,
             fond: [0.12, 0.12, 0.13, 1.0],
             survol: true,
             pointeur: false,
@@ -314,6 +316,18 @@ pub class View2d {
     /// pales du cote negatif. Oui par defaut.
     pub fn show_axes(&mut self, show: bool) {
         self.axes = show;
+    }
+
+    /// L'echelle graphique, en bas a gauche (comme sur une carte) : une regle
+    /// d'une longueur ronde (1, 2 ou 5 x 10^k mm, 80 a 200 pixels) et sa
+    /// longueur ecrite au-dessus. Oui par defaut.
+    pub fn show_scale_bar(&mut self, show: bool) {
+        self.barre = show;
+    }
+
+    /// Le pas de la grille (mineur), en mm, au zoom courant.
+    pub fn grid_step(&self) -> f64 {
+        super::pas_de_grille(self.camera.scale).0
     }
 
     pub fn set_background(&mut self, color: [f32; 4]) {

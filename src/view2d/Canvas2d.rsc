@@ -333,9 +333,7 @@ pub(crate) class Programme2d {
     fn dessiner_fond(&self, f: &mut Frame, camera: Camera2d) {
         let (l, h) = (f.width(), f.height());
         f.fill_rectangle(Point::ORIGIN, f.size(), couleur(self.vue.fond));
-        let [r, g, b, _] = self.vue.fond;
-        let clair = 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5;
-        let encre = |a: f32| if clair { Color::from_rgba(0.0, 0.0, 0.0, a) } else { Color::from_rgba(1.0, 1.0, 1.0, a) };
+        let encre = |a: f32| self.encre(a);
         let haut_gauche = camera.to_world(0.0, 0.0, l, h);
         let bas_droite = camera.to_world(l, h, l, h);
         // Une ligne d'un pixel tombe au milieu d'un pixel : nette.
@@ -478,6 +476,42 @@ pub(crate) class Programme2d {
             f.fill(&chemin, couleur(m.color));
             f.stroke(&chemin, Stroke::default().with_color(bord).with_width(1.0));
         }
+        if self.vue.barre {
+            self.dessiner_echelle(f, camera);
+        }
+    }
+
+    /// L'encre de la grille et de l'echelle : noire sur fond clair, blanche sur fond sombre.
+    fn encre(&self, alpha: f32) -> Color {
+        let [r, g, b, _] = self.vue.fond;
+        if 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5 { Color::from_rgba(0.0, 0.0, 0.0, alpha) } else { Color::from_rgba(1.0, 1.0, 1.0, alpha) }
+    }
+
+    /// L'echelle graphique en bas a gauche, cernee d'un halo de la couleur du
+    /// fond pour se lire par-dessus les formes.
+    fn dessiner_echelle(&self, f: &mut Frame, camera: Camera2d) {
+        const MARGE: f32 = 12.0;
+        let (_, px, texte) = barre_d_echelle(camera.scale);
+        let (x0, y) = (MARGE + 0.5, (f.height() - MARGE).floor() + 0.5);
+        let x1 = x0 + px.round();
+        let regle = [(Point::new(x0, y), Point::new(x1, y)), (Point::new(x0, y - 5.0), Point::new(x0, y)), (Point::new(x1, y - 5.0), Point::new(x1, y))];
+        let [r, g, b, _] = self.vue.fond;
+        let halo = Color::from_rgba(r, g, b, 0.75);
+        f.stroke(&segments(&regle), Stroke::default().with_color(halo).with_width(3.0));
+        f.stroke(&segments(&regle), Stroke::default().with_color(self.encre(0.9)).with_width(1.0));
+        let etiquette = |couleur: Color, dx: f32, dy: f32| canvas::Text {
+            content: texte.clone(),
+            position: Point::new((x0 + x1) * 0.5 + dx, y - 7.0 + dy),
+            color: couleur,
+            size: iced::Pixels(11.0),
+            horizontal_alignment: iced::alignment::Horizontal::Center,
+            vertical_alignment: iced::alignment::Vertical::Bottom,
+            ..Default::default()
+        };
+        for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+            f.fill_text(etiquette(halo, dx, dy));
+        }
+        f.fill_text(etiquette(self.encre(0.9), 0.0, 0.0));
     }
 }
 
@@ -509,6 +543,31 @@ fn pas_plat(p: &mut canvas::path::Builder, points: &[Point]) {
     if max.x - min.x < 0.01 || max.y - min.y < 0.01 {
         p.move_to(min);
         p.line_to(Point::new(min.x + 0.02, min.y + 0.02));
+    }
+}
+
+/// L'echelle graphique pour une echelle de `echelle` pixels par mm : sa
+/// longueur ronde (1, 2 ou 5 x 10^k mm, la plus petite qui fasse au moins 80
+/// pixels), sa longueur en pixels et son texte (« 20 mm », « 0.5 mm », « 2 m »).
+#[cfg(feature = "view2d")]
+pub(crate) fn barre_d_echelle(echelle: f64) -> (f64, f32, String) {
+    const MIN_PX: f64 = 80.0;
+    let mut k = (MIN_PX / echelle).log10().floor() as i32 - 1;
+    loop {
+        for m in [1.0, 2.0, 5.0] {
+            let mm = m * 10f64.powi(k);
+            if mm * echelle >= MIN_PX {
+                let texte = if k >= 3 {
+                    format!("{} m", m as i64 * 10i64.pow((k - 3) as u32))
+                } else if k >= 0 {
+                    format!("{} mm", m as i64 * 10i64.pow(k as u32))
+                } else {
+                    format!("{:.*} mm", (-k) as usize, mm)
+                };
+                return (mm, (mm * echelle) as f32, texte);
+            }
+        }
+        k += 1;
     }
 }
 
@@ -594,6 +653,17 @@ mod tests {
         assert!((pas_de_grille(100.0).0 - 0.1).abs() < 1e-12);
         assert!((pas_de_grille(20.0).0 - 0.5).abs() < 1e-12);
         assert!(pas_de_grille(8.0).1 < pas_de_grille(15.0).1, "les lignes mineures apparaissent en fondu");
+        let mut vue = View2d::new();
+        vue.set_camera(Camera2d { center: [0.0, 0.0], scale: 4.0 });
+        assert_eq!(vue.grid_step(), 5.0);
+        // Echelle graphique : 1, 2 ou 5 x 10^k mm, au moins 80 px (moins de 200).
+        let cas = [(4.0, 20.0, "20 mm"), (1.0, 100.0, "100 mm"), (0.5, 200.0, "200 mm"), (0.1, 1000.0, "1 m"), (0.03, 5000.0, "5 m"), (100.0, 1.0, "1 mm"), (200.0, 0.5, "0.5 mm"), (5000.0, 0.02, "0.02 mm"), (90.0, 1.0, "1 mm")];
+        for (echelle, mm, texte) in cas {
+            let (l, px, t) = barre_d_echelle(echelle);
+            assert!((l - mm).abs() < 1e-12, "{echelle} px/mm : {l} mm");
+            assert_eq!(t, texte);
+            assert!((80.0..200.0).contains(&px), "{echelle} px/mm : {px} px");
+        }
     }
 
     #[test]
@@ -828,5 +898,16 @@ mod rendu {
         let [x, y] = ecran(&vue, [-35.0, -20.0]);
         assert!(pixel(&p, x + 20.0, y)[2] > 150, "cercle a 20 px : {:?}", pixel(&p, x + 20.0, y));
         assert!(proche(pixel(&p, x, y), fond, 2), "son centre : {:?}", pixel(&p, x, y));
+
+        // L'echelle en bas a gauche : 20 mm = 80 px a 4 px/mm, ses tics, son texte.
+        let y = (300.0f32 - 12.0).floor();
+        assert!(pixel(&p, 50.0, y)[0] > 200, "la regle : {:?}", pixel(&p, 50.0, y));
+        assert!(pixel(&p, 92.0, y - 3.0)[0] > 150, "le tic de droite : {:?}", pixel(&p, 92.0, y - 3.0));
+        assert!(proche(pixel(&p, 100.0, y), fond, 4), "la regle s'arrete a 80 px : {:?}", pixel(&p, 100.0, y));
+        let texte = (40..64).flat_map(|x| (266..281).map(move |y| (x, y))).filter(|(x, y)| pixel(&p, *x as f32, *y as f32)[0] > 150).count();
+        assert!(texte > 10, "le texte au-dessus : {texte} pixels clairs");
+        vue.show_scale_bar(false);
+        let p = rendre(&vue);
+        assert!(proche(pixel(&p, 50.0, y), fond, 2), "sans echelle");
     }
 }
