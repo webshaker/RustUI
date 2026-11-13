@@ -25,7 +25,7 @@ use crate::colors::*;
 import { Action, Actions, MenuBar, Msg, Panel, Payload } from "./Panel.rsc";
 import { Effet } from "./effects.rsc";
 import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
-import { Place, Poignees } from "./resize.rsc";
+import { Place, Poignees } from "./Poignees.rsc";
 
 /// Taille minimale d'une place quand on tire une bordure, sans `Panel::set_min_size`.
 const TAILLE_MIN: f32 = 40.0;

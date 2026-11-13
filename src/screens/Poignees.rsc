@@ -27,22 +27,13 @@ pub(crate) struct Place {
     pub(crate) min: f32,
 }
 
-pub(crate) struct Poignees<'a, Theme, Renderer> {
+pub(crate) class Poignees<'a, Theme, Renderer> {
     contenu: Element<'a, Msg, Theme, Renderer>,
     direction: Direction,
     places: Vec<Place>,
     /// Le decoupage, dans le registre du moteur (`Msg::Resize`).
     split: usize,
-}
 
-#[derive(Default)]
-struct Etat {
-    /// La bordure tiree (entre la place `k` et `k + 1`), et l'ecart entre le
-    /// curseur et la bordure au moment ou on l'a attrapee.
-    tiree: Option<(usize, f32)>,
-}
-
-impl<'a, Theme, Renderer> Poignees<'a, Theme, Renderer> {
     pub(crate) fn new(contenu: impl Into<Element<'a, Msg, Theme, Renderer>>, direction: Direction, places: Vec<Place>, split: usize) -> Self {
         Poignees { contenu: contenu.into(), direction, places, split }
     }
@@ -123,110 +114,117 @@ impl<'a, Theme, Renderer> Poignees<'a, Theme, Renderer> {
             .collect();
         Some(parts)
     }
-}
 
-impl<'a, Theme, Renderer> Widget<Msg, Theme, Renderer> for Poignees<'a, Theme, Renderer>
-where
-    Renderer: iced::advanced::Renderer,
-{
-    fn size(&self) -> Size<Length> {
-        self.contenu.as_widget().size()
-    }
+    impl Widget<Msg, Theme, Renderer>
+    where
+        Renderer: iced::advanced::Renderer,
+    {
+        fn size(&self) -> Size<Length> {
+            self.contenu.as_widget().size()
+        }
 
-    fn size_hint(&self) -> Size<Length> {
-        self.contenu.as_widget().size_hint()
-    }
+        fn size_hint(&self) -> Size<Length> {
+            self.contenu.as_widget().size_hint()
+        }
 
-    fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Etat>()
-    }
+        fn tag(&self) -> tree::Tag {
+            tree::Tag::of::<Etat>()
+        }
 
-    fn state(&self) -> tree::State {
-        tree::State::new(Etat::default())
-    }
+        fn state(&self) -> tree::State {
+            tree::State::new(Etat::default())
+        }
 
-    fn children(&self) -> Vec<Tree> {
-        vec![Tree::new(&self.contenu)]
-    }
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(&self.contenu)]
+        }
 
-    fn diff(&self, tree: &mut Tree) {
-        tree.diff_children(std::slice::from_ref(&self.contenu));
-    }
+        fn diff(&self, tree: &mut Tree) {
+            tree.diff_children(std::slice::from_ref(&self.contenu));
+        }
 
-    // La mise en page est celle du contenu, telle quelle : `layout` designe
-    // donc directement la ligne des places.
-    fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-        self.contenu.as_widget().layout(&mut tree.children[0], renderer, limits)
-    }
+        // La mise en page est celle du contenu, telle quelle : `layout` designe
+        // donc directement la ligne des places.
+        fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+            self.contenu.as_widget().layout(&mut tree.children[0], renderer, limits)
+        }
 
-    fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
-        self.contenu.as_widget().operate(&mut tree.children[0], layout, renderer, operation);
-    }
+        fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+            self.contenu.as_widget().operate(&mut tree.children[0], layout, renderer, operation);
+        }
 
-    fn on_event(
-        &mut self,
-        tree: &mut Tree,
-        event: Event,
-        layout: Layout<'_>,
-        cursor: mouse::Cursor,
-        renderer: &Renderer,
-        clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Msg>,
-        viewport: &Rectangle,
-    ) -> event::Status {
-        let tiree = tree.state.downcast_ref::<Etat>().tiree;
-        match (&event, tiree) {
-            (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), None) => {
-                if let (Some(k), Some(p)) = (self.sous(layout, cursor), cursor.position()) {
-                    let bordure = layout.children().nth(2 * k + 1).map(|l| self.segment(l.bounds()).0).unwrap_or(0.0);
-                    tree.state.downcast_mut::<Etat>().tiree = Some((k, self.axe(p) - bordure));
+        fn on_event(
+            &mut self,
+            tree: &mut Tree,
+            event: Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &Renderer,
+            clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Msg>,
+            viewport: &Rectangle,
+        ) -> event::Status {
+            let tiree = tree.state.downcast_ref::<Etat>().tiree;
+            match (&event, tiree) {
+                (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), None) => {
+                    if let (Some(k), Some(p)) = (self.sous(layout, cursor), cursor.position()) {
+                        let bordure = layout.children().nth(2 * k + 1).map(|l| self.segment(l.bounds()).0).unwrap_or(0.0);
+                        tree.state.downcast_mut::<Etat>().tiree = Some((k, self.axe(p) - bordure));
+                        return event::Status::Captured;
+                    }
+                }
+                (Event::Mouse(mouse::Event::CursorMoved { position }), Some((k, ecart))) => {
+                    if let Some(parts) = self.parts(layout, k, self.axe(*position) - ecart) {
+                        shell.publish(Msg::Resize(self.split, parts));
+                    }
                     return event::Status::Captured;
                 }
-            }
-            (Event::Mouse(mouse::Event::CursorMoved { position }), Some((k, ecart))) => {
-                if let Some(parts) = self.parts(layout, k, self.axe(*position) - ecart) {
-                    shell.publish(Msg::Resize(self.split, parts));
+                (Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), Some(_)) => {
+                    tree.state.downcast_mut::<Etat>().tiree = None;
+                    shell.publish(Msg::ResizeEnd(self.split));
+                    return event::Status::Captured;
                 }
-                return event::Status::Captured;
+                _ => {}
             }
-            (Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), Some(_)) => {
-                tree.state.downcast_mut::<Etat>().tiree = None;
-                shell.publish(Msg::ResizeEnd(self.split));
-                return event::Status::Captured;
+            self.contenu.as_widget_mut().on_event(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
+        }
+
+        fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+            self.contenu.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+            // La bordure tiree, ou survolee, s'eclaire.
+            let etat = tree.state.downcast_ref::<Etat>();
+            if let Some(k) = etat.tiree.map(|(k, _)| k).or_else(|| self.sous(layout, cursor))
+                && let Some(sep) = layout.children().nth(2 * k + 1)
+            {
+                let b = sep.bounds();
+                let r = match self.direction {
+                    Direction::Horizontal => Rectangle { x: b.x - 1.0, width: b.width + 2.0, ..b },
+                    Direction::Vertical => Rectangle { y: b.y - 1.0, height: b.height + 2.0, ..b },
+                };
+                renderer.with_layer(*viewport, |renderer| {
+                    renderer.fill_quad(renderer::Quad { bounds: r, ..Default::default() }, SELECTION);
+                });
             }
-            _ => {}
         }
-        self.contenu.as_widget_mut().on_event(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
-    }
 
-    fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
-        self.contenu.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
-        // La bordure tiree, ou survolee, s'eclaire.
-        let etat = tree.state.downcast_ref::<Etat>();
-        if let Some(k) = etat.tiree.map(|(k, _)| k).or_else(|| self.sous(layout, cursor))
-            && let Some(sep) = layout.children().nth(2 * k + 1)
-        {
-            let b = sep.bounds();
-            let r = match self.direction {
-                Direction::Horizontal => Rectangle { x: b.x - 1.0, width: b.width + 2.0, ..b },
-                Direction::Vertical => Rectangle { y: b.y - 1.0, height: b.height + 2.0, ..b },
-            };
-            renderer.with_layer(*viewport, |renderer| {
-                renderer.fill_quad(renderer::Quad { bounds: r, ..Default::default() }, SELECTION);
-            });
+        fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+            if tree.state.downcast_ref::<Etat>().tiree.is_some() || self.sous(layout, cursor).is_some() {
+                return self.curseur();
+            }
+            self.contenu.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+        }
+
+        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
+            self.contenu.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, translation)
         }
     }
+}
 
-    fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
-        if tree.state.downcast_ref::<Etat>().tiree.is_some() || self.sous(layout, cursor).is_some() {
-            return self.curseur();
-        }
-        self.contenu.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
-    }
-
-    fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
-        self.contenu.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, translation)
-    }
+#[derive(Default)]
+struct Etat {
+    /// La bordure tiree (entre la place `k` et `k + 1`), et l'ecart entre le
+    /// curseur et la bordure au moment ou on l'a attrapee.
+    tiree: Option<(usize, f32)>,
 }
 
 impl<'a, Theme: 'a, Renderer: iced::advanced::Renderer + 'a> From<Poignees<'a, Theme, Renderer>> for Element<'a, Msg, Theme, Renderer> {
