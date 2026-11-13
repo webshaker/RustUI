@@ -70,6 +70,9 @@ pub(crate) struct Etat3d {
     survol: Option<(MeshId, usize, Option<u64>)>,
     /// Le dernier clic du milieu, pour le double clic.
     clic_milieu: Option<(Instant, Point)>,
+    /// Le dernier clic a eu lieu hors de la vue (dans l'editeur...) : les
+    /// touches ne sont plus pour elle jusqu'au prochain clic dedans.
+    ailleurs: bool,
 }
 
 /// Au-dela de ce deplacement (pixels), l'appui est un geste, plus un clic.
@@ -149,6 +152,11 @@ pub(crate) class Programme {
         if touches.control() || touches.alt() || touches.logo() {
             return None;
         }
+        // Sans les touches de navigation, seul Maj + Z (tout cadrer) reste.
+        let maj_z = matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("z")) && touches.shift();
+        if !self.vue.cles_navigation && !maj_z {
+            return None;
+        }
         let outil = match key.as_ref() {
             keyboard::Key::Named(Named::Escape) => NavTool::Select,
             keyboard::Key::Character(c) if c.eq_ignore_ascii_case("o") => NavTool::Orbit,
@@ -164,6 +172,16 @@ pub(crate) class Programme {
         };
         // Echap deja en Select : laisse passer, l'application s'en sert.
         (outil != self.vue.outil).then_some(Sortie::Outil(outil))
+    }
+
+    /// Une touche pour l'application (`set_key_events`) : curseur sur la vue,
+    /// pas de clic ailleurs depuis, sans Ctrl, Alt ni Logo (ceux-la restent
+    /// aux raccourcis de la fenetre).
+    fn touche_application(&self, ici: bool, key: keyboard::Key, modifiers: keyboard::Modifiers, pressed: bool) -> Option<Sortie> {
+        if !self.vue.cles_application || !ici || modifiers.control() || modifiers.alt() || modifiers.logo() {
+            return None;
+        }
+        Some(Sortie::Event(View3dEvent::Key { key, modifiers, pressed }))
     }
 
     impl shader::Program<Sortie> {
@@ -187,9 +205,10 @@ pub(crate) class Programme {
                         let position = cursor.position().unwrap_or(g.depart);
                         return (event::Status::Captured, Some(self.glisser(DragPhase::Cancel, &g, position, bounds, etat.touches)));
                     }
+                    let ici = cursor.is_over(bounds) && !etat.ailleurs;
                     if sketchup
                         && etat.glisse.is_none()
-                        && cursor.is_over(bounds)
+                        && ici
                         && let Some(s) = self.touche(&key, modifiers, bounds)
                     {
                         if let Sortie::Camera(c) = s {
@@ -198,8 +217,22 @@ pub(crate) class Programme {
                         }
                         return (event::Status::Captured, Some(s));
                     }
+                    if let Some(s) = self.touche_application(ici, key, modifiers, true) {
+                        return (event::Status::Captured, Some(s));
+                    }
+                }
+                shader::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
+                    let ici = cursor.is_over(bounds) && !etat.ailleurs;
+                    if let Some(s) = self.touche_application(ici, key, modifiers, false) {
+                        return (event::Status::Captured, Some(s));
+                    }
+                }
+                shader::Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(bounds) => {
+                    // Un clic ailleurs (l'editeur...) : les touches ne sont plus pour la vue.
+                    etat.ailleurs = true;
                 }
                 shader::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
+                    etat.ailleurs = false;
                     if etat.glisse.is_none()
                         && let (Some(local), Some(depart)) = (cursor.position_in(bounds), cursor.position())
                     {
@@ -529,5 +562,47 @@ mod tests {
         let (o1, o2) = (vue.camera.oeil(), centre.oeil());
         assert!((o2 - o1).dot(vue.camera.avant()).abs() < 1e-4, "l'oeil glisse dans son plan");
 
+    }
+
+    #[test]
+    fn touches_pour_l_application() {
+        use keyboard::key::Named;
+        let mut vue = scene(Navigation::SketchUp);
+        let mut etat = Etat3d::default();
+        let c = Point::new(200.0, 150.0);
+        let fleche = |vue: &View3d, etat: &mut Etat3d, mods: keyboard::Modifiers, ou: Point| {
+            let key = keyboard::Key::Named(Named::ArrowRight);
+            let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: mods, text: None };
+            envoyer(vue, etat, shader::Event::Keyboard(ev), ou)
+        };
+        let cle = |s: &[Sortie]| {
+            s.iter().find_map(|s| match s {
+                Sortie::Event(View3dEvent::Key { key, pressed, .. }) => Some((key.clone(), *pressed)),
+                _ => None,
+            })
+        };
+        assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c).is_empty(), "non par defaut");
+        vue.set_key_events(true);
+        assert_eq!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)), Some((keyboard::Key::Named(Named::ArrowRight), true)));
+        assert!(fleche(&vue, &mut etat, keyboard::Modifiers::CTRL, c).is_empty(), "Ctrl : aux raccourcis");
+        assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), Point::new(500.0, 500.0)).is_empty(), "curseur hors de la vue");
+        let key = keyboard::Key::Named(Named::ArrowRight);
+        let lache = keyboard::Event::KeyReleased { key: key.clone(), location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty() };
+        assert_eq!(cle(&envoyer(&vue, &mut etat, shader::Event::Keyboard(lache), c)), Some((key, false)));
+        // Un clic ailleurs (l'editeur) rend les touches ; un clic dans la vue les reprend.
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Point::new(500.0, 500.0));
+        assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c).is_empty());
+        geste(&vue, &mut etat, mouse::Button::Left, c, c);
+        assert!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)).is_some());
+        // Pendant un glisser aussi (blocage d'axe).
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: Point::new(230.0, 150.0) }), Point::new(230.0, 150.0));
+        assert!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)).is_some());
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), c);
+        // O : un outil de navigation ; sans les touches de navigation, une touche pour l'application.
+        assert!(matches!(touche(&vue, &mut etat, "o", keyboard::Modifiers::empty()).as_slice(), [Sortie::Outil(NavTool::Orbit)]));
+        vue.set_nav_keys(false);
+        assert!(cle(&touche(&vue, &mut etat, "o", keyboard::Modifiers::empty())).is_some());
+        assert!(camera(&touche(&vue, &mut etat, "Z", keyboard::Modifiers::SHIFT)), "Maj + Z reste");
     }
 }

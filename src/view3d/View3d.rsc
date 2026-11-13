@@ -262,6 +262,9 @@ pub enum View3dEvent {
     /// Le curseur bouge sur la vue sans bouton (`set_pointer_events`). Hors
     /// `around_actions`.
     Pointer { ray: Ray, x: f32, y: f32, hit: Option<Hit> },
+    /// Une touche, curseur sur la vue (`set_key_events`) : enfoncee
+    /// (`pressed`) ou relachee. Hors `around_actions`.
+    Key { key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, pressed: bool },
 }
 
 /// Couleurs par sommet, partagees avec l'affichage.
@@ -320,6 +323,8 @@ pub class View3d {
     pub(crate) fond: [f32; 4],
     pub(crate) survol: bool,
     pub(crate) pointeur: bool,
+    pub(crate) cles_navigation: bool,
+    pub(crate) cles_application: bool,
     pub(crate) navigation: Navigation,
     pub(crate) outil: NavTool,
 
@@ -338,6 +343,8 @@ pub class View3d {
             fond: [0.08, 0.08, 0.08, 1.0],
             survol: true,
             pointeur: false,
+            cles_navigation: true,
+            cles_application: false,
             navigation: Navigation::Default,
             outil: NavTool::Select,
         }
@@ -488,6 +495,22 @@ pub class View3d {
     /// defaut) : pour l'apercu d'un outil au survol.
     pub fn set_pointer_events(&mut self, on: bool) {
         self.pointeur = on;
+    }
+
+    /// Les touches de la navigation SketchUp (O, H, Z, Echap ; oui par
+    /// defaut). Sans elles, Maj + Z (tout cadrer) reste.
+    pub fn set_nav_keys(&mut self, on: bool) {
+        self.cles_navigation = on;
+    }
+
+    /// Envoyer les touches a l'application (`View3dEvent::Key`, non par
+    /// defaut) : celles que la vue ne prend pas, sans Ctrl, Alt ni Logo, quand
+    /// le curseur est sur la vue et que le dernier clic n'a pas eu lieu
+    /// ailleurs. Elles sont alors capturees : les raccourcis de la fenetre ne
+    /// les voient pas. (Un autre widget qui a le focus, l'editeur, les recoit
+    /// quand meme : c'est pourquoi un clic ailleurs les rend.)
+    pub fn set_key_events(&mut self, on: bool) {
+        self.cles_application = on;
     }
 
     /// Le rayon sous le pixel (`x`, `y`) d'une vue `width` x `height`.
