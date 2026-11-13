@@ -343,7 +343,8 @@ pub class Panel<'a, D> {
     /// gestes deplacent (sans passer par `Window::around_actions` : bouger la
     /// camera n'est pas une action a annuler). `on_event` recoit `Picked`
     /// (par `around_actions`, comme un clic de bouton), `Hovered` et
-    /// `CameraChanged` (hors `around_actions`).
+    /// `CameraChanged` (hors `around_actions`) ; en navigation SketchUp, les
+    /// glisser a gauche (`Drag` : seul `End` passe par `around_actions`).
     ///
     /// ```ignore
     /// p.set_padding(0);
@@ -358,7 +359,7 @@ pub class Panel<'a, D> {
         lens: impl Fn(&mut D) -> &mut crate::view3d::View3d + 'static,
         on_event: impl Fn(&mut D, crate::view3d::View3dEvent) + 'static,
     ) {
-        use crate::view3d::{Programme, Sortie, View3dEvent};
+        use crate::view3d::{DragPhase, Programme, Sortie, View3dEvent};
         let on_event = std::rc::Rc::new(on_event);
         let sur_evenement = on_event.clone();
         let direct = enregistrer(
@@ -379,7 +380,8 @@ pub class Panel<'a, D> {
             })),
         );
         let element = Programme::element(view).map(move |s| match s {
-            Sortie::Event(View3dEvent::Picked { .. }) => Msg::Event(action, Payload(Arc::new(s))),
+            // Un clic, la fin d'un glisser : des actions (historique). Le reste : direct.
+            Sortie::Event(View3dEvent::Picked { .. } | View3dEvent::Drag { phase: DragPhase::End, .. }) => Msg::Event(action, Payload(Arc::new(s))),
             _ => Msg::Direct(direct, Payload(Arc::new(s))),
         });
         self.items.push(Item::Element(element));

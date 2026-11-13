@@ -20,7 +20,7 @@ use iced::widget::shader::{self, wgpu};
 use iced::{Element, Length, Point, Rectangle, event, keyboard, mouse};
 
 #[cfg(feature = "view3d")]
-use super::{Camera, Gpu, MeshId, NavTool, Navigation, View3d, View3dEvent};
+use super::{Camera, DragPhase, Gpu, Hit, MeshId, NavTool, Navigation, View3d, View3dEvent};
 #[cfg(feature = "view3d")]
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,8 @@ enum Geste {
     Orbite,
     Deplacement,
     Zoom,
+    /// Le glisser est a l'application (`View3dEvent::Drag`).
+    Application,
     /// Bouton sans geste (droit...) : seulement le clic.
     Clic,
 }
@@ -54,6 +56,10 @@ struct Glisse {
     camera: Camera,
     pivot: Vec3,
     bouge: bool,
+    /// Ce qui etait sous le curseur a l'appui (`Application`).
+    debut: Option<Hit>,
+    /// Echap pendant le glisser : le lacher ne fait plus rien.
+    annule: bool,
 }
 
 #[cfg(feature = "view3d")]
@@ -99,8 +105,16 @@ pub(crate) class Programme {
             Geste::Deplacement => g.camera.deplacer(g.pivot, dx, dy, bounds.height),
             // Vers le haut : on se rapproche du point vise a l'appui.
             Geste::Zoom => g.camera.zoomer(g.pivot, ZOOM_PAR_PIXEL.powf(dy)),
-            Geste::Clic => g.camera,
+            Geste::Clic | Geste::Application => g.camera,
         }
+    }
+
+    /// Un evenement de glisser de l'application, le curseur en `position`
+    /// (dans la fenetre).
+    fn glisser(&self, phase: DragPhase, g: &Glisse, position: Point, bounds: Rectangle, touches: keyboard::Modifiers) -> Sortie {
+        let (x, y) = (position.x - bounds.x, position.y - bounds.y);
+        let ray = self.vue.ray(x, y, bounds.width, bounds.height);
+        Sortie::Event(View3dEvent::Drag { phase, start_hit: g.debut, ray, x, y, modifiers: touches })
     }
 
     /// Le geste d'un bouton, selon la navigation et l'outil.
@@ -118,7 +132,7 @@ pub(crate) class Programme {
                 // Glisser a droite deplace aussi ; un clic droit reste un `Picked` (menu contextuel).
                 mouse::Button::Right => Geste::Deplacement,
                 mouse::Button::Left => match self.vue.outil {
-                    NavTool::Select => Geste::Clic,
+                    NavTool::Select => Geste::Application,
                     NavTool::Orbit => Geste::Orbite,
                     NavTool::Pan => Geste::Deplacement,
                     NavTool::Zoom => Geste::Zoom,
@@ -161,6 +175,18 @@ pub(crate) class Programme {
             match event {
                 shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => etat.touches = m,
                 shader::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                    // Echap pendant un glisser de l'application : abandon.
+                    if let Some(g) = &mut etat.glisse
+                        && g.geste == Geste::Application
+                        && g.bouge
+                        && !g.annule
+                        && key == keyboard::Key::Named(keyboard::key::Named::Escape)
+                    {
+                        g.annule = true;
+                        let g = *g;
+                        let position = cursor.position().unwrap_or(g.depart);
+                        return (event::Status::Captured, Some(self.glisser(DragPhase::Cancel, &g, position, bounds, etat.touches)));
+                    }
                     if sketchup
                         && etat.glisse.is_none()
                         && cursor.is_over(bounds)
@@ -179,33 +205,66 @@ pub(crate) class Programme {
                     {
                         let geste = self.geste(bouton, etat.touches);
                         let pivot = self.vue.point_sous(local.x, local.y, bounds.width, bounds.height);
-                        etat.glisse = Some(Glisse { bouton, geste, depart, camera: self.vue.camera, pivot, bouge: false });
+                        let debut = if geste == Geste::Application { self.vue.pick(local.x, local.y, bounds.width, bounds.height) } else { None };
+                        etat.glisse = Some(Glisse { bouton, geste, depart, camera: self.vue.camera, pivot, bouge: false, debut, annule: false });
                         return (event::Status::Captured, None);
                     }
                 }
                 shader::Event::Mouse(mouse::Event::CursorMoved { position }) => {
                     if let Some(g) = &mut etat.glisse {
-                        if position.distance(g.depart) > SEUIL_CLIC {
+                        let demarre = !g.bouge && position.distance(g.depart) > SEUIL_CLIC;
+                        if demarre {
                             g.bouge = true;
                         }
                         let g = *g;
+                        if g.geste == Geste::Application {
+                            if !g.bouge || g.annule {
+                                return (event::Status::Captured, None);
+                            }
+                            let phase = if demarre { DragPhase::Start } else { DragPhase::Move };
+                            return (event::Status::Captured, Some(self.glisser(phase, &g, position, bounds, etat.touches)));
+                        }
                         if g.bouge && g.geste != Geste::Clic {
                             return (event::Status::Captured, Some(Sortie::Camera(self.camera_du_geste(&g, position, bounds))));
                         }
                         return (event::Status::Captured, None);
                     }
-                    if self.vue.survol {
-                        let hit = cursor.position_in(bounds).and_then(|l| self.vue.pick(l.x, l.y, bounds.width, bounds.height));
-                        let cle = hit.as_ref().map(|h| (h.mesh, h.triangle));
-                        if cle != etat.survol {
-                            etat.survol = cle;
-                            return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::Hovered(hit))));
+                    let Some(local) = cursor.position_in(bounds) else {
+                        // Sorti de la vue : plus rien dessous.
+                        if self.vue.survol && etat.survol.is_some() {
+                            etat.survol = None;
+                            return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::Hovered(None))));
                         }
+                        return (event::Status::Ignored, None);
+                    };
+                    if self.vue.survol || self.vue.pointeur {
+                        let hit = self.vue.pick(local.x, local.y, bounds.width, bounds.height);
+                        let mut sortie = None;
+                        let cle = hit.as_ref().map(|h| (h.mesh, h.triangle));
+                        if self.vue.survol && cle != etat.survol {
+                            etat.survol = cle;
+                            sortie = Some(Sortie::Event(View3dEvent::Hovered(hit)));
+                        }
+                        if self.vue.pointeur {
+                            if let Some(s) = sortie.take() {
+                                shell.publish(s);
+                            }
+                            let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
+                            sortie = Some(Sortie::Event(View3dEvent::Pointer { ray, x: local.x, y: local.y, hit }));
+                        }
+                        return (event::Status::Ignored, sortie);
                     }
                 }
                 shader::Event::Mouse(mouse::Event::ButtonReleased(bouton)) => {
                     if let Some(g) = etat.glisse.filter(|g| g.bouton == bouton) {
                         etat.glisse = None;
+                        if g.geste == Geste::Application && g.bouge {
+                            if g.annule {
+                                return (event::Status::Captured, None);
+                            }
+                            let position = cursor.position().unwrap_or(g.depart);
+                            return (event::Status::Captured, Some(self.glisser(DragPhase::End, &g, position, bounds, etat.touches)));
+                        }
                         if !g.bouge {
                             // Double clic du milieu (SketchUp) : recentre sur le point vise.
                             if sketchup && bouton == mouse::Button::Middle {
@@ -220,7 +279,7 @@ pub(crate) class Programme {
                                 etat.clic_milieu = Some((maintenant, g.depart));
                             }
                             // Avec un outil de navigation, le clic gauche ne designe pas.
-                            if sketchup && bouton == mouse::Button::Left && g.geste != Geste::Clic {
+                            if sketchup && bouton == mouse::Button::Left && !matches!(g.geste, Geste::Clic | Geste::Application) {
                                 return (event::Status::Captured, None);
                             }
                             let local = Point::new(g.depart.x - bounds.x, g.depart.y - bounds.y);
@@ -258,7 +317,7 @@ pub(crate) class Programme {
 
         fn mouse_interaction(&self, etat: &Etat3d, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
             match etat.glisse {
-                Some(g) if g.bouge && g.geste != Geste::Clic => mouse::Interaction::Grabbing,
+                Some(g) if g.bouge && !matches!(g.geste, Geste::Clic | Geste::Application) => mouse::Interaction::Grabbing,
                 Some(_) => mouse::Interaction::default(),
                 // L'outil de navigation se voit au curseur.
                 None if self.vue.navigation == Navigation::SketchUp && cursor.is_over(bounds) => match self.vue.outil {
@@ -348,6 +407,11 @@ mod tests {
         s.iter().any(|s| matches!(s, Sortie::Event(View3dEvent::Picked { .. })))
     }
 
+
+    fn touche_nommee(n: keyboard::key::Named) -> keyboard::Event {
+        let key = keyboard::Key::Named(n);
+        keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None }
+    }
     fn touche(vue: &View3d, etat: &mut Etat3d, c: &str, touches: keyboard::Modifiers) -> Vec<Sortie> {
         let key = keyboard::Key::Character(c.into());
         let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: touches, text: None };
@@ -372,8 +436,40 @@ mod tests {
         let (c, loin) = (Point::new(200.0, 150.0), Point::new(260.0, 150.0));
         // Le gauche est a l'application : il designe, ne tourne pas.
         let s = geste(&vue, &mut etat, mouse::Button::Left, c, loin);
-        assert!(!camera(&s) && !designe(&s), "un glisser gauche ne fait rien");
+        assert!(!camera(&s) && !designe(&s), "un glisser gauche ne bouge pas la camera");
+        let phases: Vec<DragPhase> = s
+            .iter()
+            .filter_map(|s| match s {
+                Sortie::Event(View3dEvent::Drag { phase, .. }) => Some(*phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, [DragPhase::Start, DragPhase::End]);
+        let Some(Sortie::Event(View3dEvent::Drag { start_hit, ray, x, .. })) = s.first() else { panic!() };
+        assert!(start_hit.is_some(), "le carre etait sous le curseur a l'appui");
+        assert_eq!(*x, loin.x - B.x);
+        let attendu = vue.ray(loin.x, loin.y, B.width, B.height);
+        assert_eq!(*ray, attendu, "le rayon sous le curseur maintenant");
         assert!(designe(&geste(&vue, &mut etat, mouse::Button::Left, c, c)));
+        // Echap pendant le glisser : Cancel, puis rien au lacher.
+        let mut s = envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
+        s.extend(envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin));
+        s.extend(envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: c }), c));
+        s.extend(envoyer(&vue, &mut etat, shader::Event::Keyboard(touche_nommee(keyboard::key::Named::Escape)), c));
+        s.extend(envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), c));
+        let phases: Vec<DragPhase> = s
+            .iter()
+            .filter_map(|s| match s {
+                Sortie::Event(View3dEvent::Drag { phase, .. }) => Some(*phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, [DragPhase::Start, DragPhase::Move, DragPhase::Cancel]);
+        // Le survol avec `set_pointer_events` : un rayon a chaque mouvement.
+        vue.set_pointer_events(true);
+        let s = envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
+        assert!(s.iter().any(|s| matches!(s, Sortie::Event(View3dEvent::Pointer { hit: Some(_), .. }))));
+        vue.set_pointer_events(false);
         // Le milieu tourne autour du point vise, Maj + milieu deplace.
         let s = geste(&vue, &mut etat, mouse::Button::Middle, c, loin);
         let Some(Sortie::Camera(orbite)) = s.first() else { panic!("milieu : pas de camera") };

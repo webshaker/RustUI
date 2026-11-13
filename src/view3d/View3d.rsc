@@ -165,6 +165,26 @@ pub enum NavTool {
     /// Glisser vers le haut rapproche.
     Zoom,
 }
+
+/// Un rayon dans la scene : du pixel vers l'avant (`dir` unitaire). En
+/// orthographique, `origin` recule derriere l'oeil (tout est devant).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ray {
+    pub origin: [f32; 3],
+    pub dir: [f32; 3],
+}
+
+/// Les etapes d'un glisser (`View3dEvent::Drag`).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragPhase {
+    Start,
+    Move,
+    End,
+    Cancel,
+}
+
 /// Ce que designe un rayon.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,6 +213,17 @@ pub enum View3dEvent {
     /// Fin d'un geste de camera (orbite, deplacement, zoom), pour qui veut
     /// l'enregistrer. Hors `around_actions`.
     CameraChanged(Camera),
+    /// Glisser a gauche, en navigation `SketchUp` avec l'outil `Select` (un
+    /// outil de l'application : deplacer, tourner...). `Start` une fois le
+    /// curseur parti de plus de 3 pixels (sans bouger : `Picked`), puis `Move`
+    /// a chaque mouvement, `End` au lacher (seul a passer par
+    /// `around_actions`), ou `Cancel` (Echap pendant le geste, puis rien au
+    /// lacher). `start_hit` : ce qui etait sous le curseur a l'appui ; `ray`,
+    /// `x`, `y` : sous le curseur maintenant (pixels dans la vue).
+    Drag { phase: DragPhase, start_hit: Option<Hit>, ray: Ray, x: f32, y: f32, modifiers: iced::keyboard::Modifiers },
+    /// Le curseur bouge sur la vue sans bouton (`set_pointer_events`). Hors
+    /// `around_actions`.
+    Pointer { ray: Ray, x: f32, y: f32, hit: Option<Hit> },
 }
 
 /// Couleurs par sommet, partagees avec l'affichage.
@@ -249,6 +280,7 @@ pub class View3d {
     pub(crate) camera: Camera,
     pub(crate) fond: [f32; 4],
     pub(crate) survol: bool,
+    pub(crate) pointeur: bool,
     pub(crate) navigation: Navigation,
     pub(crate) outil: NavTool,
 
@@ -265,6 +297,7 @@ pub class View3d {
             camera: Camera::new(),
             fond: [0.08, 0.08, 0.08, 1.0],
             survol: true,
+            pointeur: false,
             navigation: Navigation::Default,
             outil: NavTool::Select,
         }
@@ -400,6 +433,18 @@ pub class View3d {
     /// souris lance alors un rayon : a couper pour des millions de triangles).
     pub fn set_hover_events(&mut self, on: bool) {
         self.survol = on;
+    }
+
+    /// Envoyer `View3dEvent::Pointer` a chaque mouvement sans bouton (non par
+    /// defaut) : pour l'apercu d'un outil au survol.
+    pub fn set_pointer_events(&mut self, on: bool) {
+        self.pointeur = on;
+    }
+
+    /// Le rayon sous le pixel (`x`, `y`) d'une vue `width` x `height`.
+    pub fn ray(&self, x: f32, y: f32, width: f32, height: f32) -> Ray {
+        let (o, d) = self.rayon(x, y, width, height);
+        Ray { origin: o.into(), dir: d.into() }
     }
 
     /// La facon de naviguer a la souris (`Navigation::Default` sinon).
