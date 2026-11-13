@@ -203,3 +203,56 @@ fn fs_repere(v: RepereOut) -> @location(0) vec4<f32> {
     }
     return sortie(c, v.color.a);
 }
+
+// Traits par-dessus (cadre, rapporteur, guide) : hors coupe, d'un pixel.
+struct DessusOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+    // xy : direction du trait a l'ecran (pixels physiques) ; z : motif (0
+    // plein, 1 pointille, 2 pointille seulement cache).
+    @location(1) @interpolate(flat) motif: vec4<f32>,
+};
+
+@vertex
+fn vs_dessus(@location(0) pos: vec3<f32>, @location(1) autre: vec3<f32>, @location(2) color: vec4<f32>, @location(3) params: vec4<f32>) -> DessusOut {
+    var w = pos;
+    if frame.flags.z > 0.5 {
+        w = w - frame.forward.xyz * frame.flags.w;
+    } else {
+        w = w + (frame.eye.xyz - w) * 0.002;
+    }
+    let c = frame.view_proj * vec4<f32>(w, 1.0);
+    let k = frame.view_proj * vec4<f32>(autre, 1.0);
+    var dir = vec2<f32>(1.0, 0.0);
+    if c.w > 0.0 && k.w > 0.0 {
+        let d = (k.xy / k.w - c.xy / c.w) * vec2<f32>(frame.size.x, -frame.size.y);
+        if length(d) > 1e-6 {
+            dir = normalize(d);
+        }
+    }
+    var o: DessusOut;
+    o.clip = c;
+    o.color = color;
+    o.motif = vec4<f32>(dir, params.y, 0.0);
+    return o;
+}
+
+fn tiret(v: DessusOut) -> bool {
+    return fract(dot(v.clip.xy, v.motif.xy) / 8.0) >= 0.5;
+}
+
+@fragment
+fn fs_dessus(v: DessusOut) -> @location(0) vec4<f32> {
+    if v.motif.z > 0.5 && v.motif.z < 1.5 && tiret(v) {
+        discard;
+    }
+    return sortie(lineaire(v.color.rgb), v.color.a);
+}
+
+@fragment
+fn fs_dessus_cache(v: DessusOut) -> @location(0) vec4<f32> {
+    if tiret(v) {
+        discard;
+    }
+    return sortie(lineaire(v.color.rgb), v.color.a);
+}

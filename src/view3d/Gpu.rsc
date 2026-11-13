@@ -26,7 +26,7 @@ use iced::widget::shader::wgpu;
 use wgpu::util::DeviceExt;
 
 #[cfg(feature = "view3d")]
-use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MarkerShape, MeshId, Style, View3d};
+use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MarkerShape, MeshId, OverlayLine, OverlayStyle, Style, View3d};
 
 /// Format de la profondeur (une extension y accorde son pipeline).
 #[cfg(feature = "view3d")]
@@ -74,6 +74,18 @@ struct InstanceGpu {
 struct Sommet {
     position: [f32; 3],
     normale: [f32; 3],
+}
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SommetDessus {
+    position: [f32; 3],
+    // L'autre bout du segment (pour la direction a l'ecran du pointille).
+    autre: [f32; 3],
+    couleur: [f32; 4],
+    // y : 1 pointille, 2 pointille seulement la ou il est cache.
+    params: [f32; 4],
 }
 
 #[cfg(feature = "view3d")]
@@ -142,6 +154,8 @@ enum Appel {
     Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
     Traits { premier: u32, sommets: u32, instance: u32 },
     Reperes { sommets: u32 },
+    /// Traits par-dessus, avec le pipeline `dessus[pipeline]`.
+    Dessus { pipeline: usize, premier: u32, sommets: u32 },
 }
 
 /// Ce qu'il faut pour dessiner une vue : uniforme, instances, traits, appels.
@@ -152,6 +166,7 @@ struct Cible {
     instances: Option<wgpu::Buffer>,
     traits: Option<wgpu::Buffer>,
     reperes: Option<wgpu::Buffer>,
+    dessus: Option<wgpu::Buffer>,
     appels: Vec<Appel>,
     /// Ou dessiner, en pixels physiques (x, y, largeur, hauteur).
     viewport: [f32; 4],
@@ -166,6 +181,8 @@ pub(crate) class Gpu {
     translucides: wgpu::RenderPipeline,
     traits: wgpu::RenderPipeline,
     reperes: wgpu::RenderPipeline,
+    // Traits par-dessus : toujours, la part visible, la part cachee (en pointille).
+    dessus: [wgpu::RenderPipeline; 3],
     maillages: HashMap<(u64, MeshId), MaillageGpu>,
     cibles: HashMap<u64, Cible>,
     profondeur: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -205,7 +222,7 @@ pub(crate) class Gpu {
         ];
         let traits_tampons = [tampon(std::mem::size_of::<SommetTrait>(), wgpu::VertexStepMode::Vertex, &TRAIT), instance];
 
-        let pipeline = |nom: &str, vs: &str, fs: &str, tampons: &[wgpu::VertexBufferLayout], topologie: wgpu::PrimitiveTopology, ecrit: bool| {
+        let pipeline = |nom: &str, vs: &str, fs: &str, tampons: &[wgpu::VertexBufferLayout], topologie: wgpu::PrimitiveTopology, ecrit: bool, comparaison: wgpu::CompareFunction| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(nom),
                 layout: Some(&agencement),
@@ -214,7 +231,7 @@ pub(crate) class Gpu {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: ecrit,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_compare: comparaison,
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -227,11 +244,19 @@ pub(crate) class Gpu {
                 multiview: None,
             })
         };
-        let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true);
-        let translucides = pipeline("view3d translucides", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false);
-        let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true);
+        let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true, wgpu::CompareFunction::LessEqual);
+        let translucides = pipeline("view3d translucides", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::LessEqual);
+        let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true, wgpu::CompareFunction::LessEqual);
         let reperes_tampons = [tampon(std::mem::size_of::<SommetRepere>(), wgpu::VertexStepMode::Vertex, &REPERE)];
-        let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false);
+        let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::LessEqual);
+        const DESSUS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4];
+        let dessus_tampons = [tampon(std::mem::size_of::<SommetDessus>(), wgpu::VertexStepMode::Vertex, &DESSUS)];
+        let dessus = |nom: &str, fs: &str, comparaison| pipeline(nom, "vs_dessus", fs, &dessus_tampons, wgpu::PrimitiveTopology::LineList, false, comparaison);
+        let dessus = [
+            dessus("view3d dessus", "fs_dessus", wgpu::CompareFunction::Always),
+            dessus("view3d dessus visible", "fs_dessus", wgpu::CompareFunction::LessEqual),
+            dessus("view3d dessus cache", "fs_dessus_cache", wgpu::CompareFunction::Greater),
+        ];
         Gpu {
             srgb: format.is_srgb(),
             disposition,
@@ -239,6 +264,7 @@ pub(crate) class Gpu {
             translucides,
             traits,
             reperes,
+            dessus,
             maillages: HashMap::new(),
             cibles: HashMap::new(),
             profondeur: None,
@@ -380,6 +406,35 @@ pub(crate) class Gpu {
         appels.extend(traits);
         appels.extend(translucides.into_iter().map(|(_, a)| a));
 
+        // Les traits par-dessus : d'abord ceux qui ne regardent pas la
+        // profondeur, puis ceux qui se dessinent en deux fois (plein la ou ils
+        // se voient, en pointille la ou ils sont caches).
+        let mut dessus: Vec<SommetDessus> = vec![];
+        let segment = |dessus: &mut Vec<SommetDessus>, l: &OverlayLine, motif: f32| {
+            let params = [0.0, motif, 0.0, 0.0];
+            dessus.push(SommetDessus { position: l.a, autre: l.b, couleur: l.color, params });
+            dessus.push(SommetDessus { position: l.b, autre: l.a, couleur: l.color, params });
+        };
+        for l in vue.dessus.iter() {
+            match l.style {
+                OverlayStyle::Solid => segment(&mut dessus, l, 0.0),
+                OverlayStyle::Dashed => segment(&mut dessus, l, 1.0),
+                OverlayStyle::HiddenDashed => {}
+            }
+        }
+        let toujours = dessus.len() as u32;
+        for l in vue.dessus.iter().filter(|l| l.style == OverlayStyle::HiddenDashed) {
+            segment(&mut dessus, l, 2.0);
+        }
+        let n = dessus.len() as u32;
+        if toujours > 0 {
+            appels.push(Appel::Dessus { pipeline: 0, premier: 0, sommets: toujours });
+        }
+        if n > toujours {
+            appels.push(Appel::Dessus { pipeline: 1, premier: toujours, sommets: n - toujours });
+            appels.push(Appel::Dessus { pipeline: 2, premier: toujours, sommets: n - toujours });
+        }
+
         // Les reperes, en dernier (ceux « devant tout » apres les autres) :
         // deux triangles chacun, agrandis a l'ecran par le shader.
         let mut reperes: Vec<SommetRepere> = vec![];
@@ -427,7 +482,7 @@ pub(crate) class Gpu {
                 layout: &self.disposition,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforme.as_entire_binding() }],
             });
-            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, appels: vec![], viewport, vu: image });
+            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], viewport, vu: image });
         }
         let cible = self.cibles.get_mut(&cle).expect("cible creee");
         queue.write_buffer(&cible.uniforme, 0, bytemuck::bytes_of(&u));
@@ -436,6 +491,9 @@ pub(crate) class Gpu {
         });
         cible.traits = (!lignes.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d traits"), contents: bytemuck::cast_slice(&lignes), usage: wgpu::BufferUsages::VERTEX })
+        });
+        cible.dessus = (!dessus.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d dessus"), contents: bytemuck::cast_slice(&dessus), usage: wgpu::BufferUsages::VERTEX })
         });
         cible.reperes = (!reperes.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d reperes"), contents: bytemuck::cast_slice(&reperes), usage: wgpu::BufferUsages::VERTEX })
@@ -500,6 +558,12 @@ pub(crate) class Gpu {
                     let Some(instances) = instances else { continue };
                     passe.set_vertex_buffer(1, instances.slice(..));
                     passe.draw(0..*sommets, *instance..*instance + 1);
+                }
+                Appel::Dessus { pipeline, premier, sommets } => {
+                    let Some(t) = &c.dessus else { continue };
+                    passe.set_pipeline(&self.dessus[*pipeline]);
+                    passe.set_vertex_buffer(0, t.slice(..));
+                    passe.draw(*premier..*premier + *sommets, 0..1);
                 }
                 Appel::Reperes { sommets } => {
                     let Some(r) = &c.reperes else { continue };

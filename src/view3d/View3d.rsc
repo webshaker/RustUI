@@ -98,6 +98,30 @@ pub struct Line {
     pub color: [f32; 4],
 }
 
+/// Le dessin d'un trait par-dessus (`View3d::set_overlay_lines`).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlayStyle {
+    /// Plein, devant tout.
+    #[default]
+    Solid,
+    /// En pointille, devant tout.
+    Dashed,
+    /// Plein la ou il se voit, en pointille la ou le modele le cache.
+    HiddenDashed,
+}
+
+/// Un trait par-dessus le modele : cadre de la selection, rapporteur, guide
+/// d'axe. D'un pixel, hors coupe.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayLine {
+    pub a: [f32; 3],
+    pub b: [f32; 3],
+    pub color: [f32; 4],
+    pub style: OverlayStyle,
+}
+
 /// Plan de coupe : ce qui est du cote de `normal` disparait. La matiere coupee
 /// se voit pleine : l'interieur (faces arriere) est peint en `cap_color`, ou
 /// dans la couleur du maillage assombrie si `None`. Suppose des maillages
@@ -315,6 +339,7 @@ pub class View3d {
     prochain: u64,
     pub(crate) lignes: Arc<Vec<Line>>,
     pub(crate) reperes: Arc<Vec<Marker>>,
+    pub(crate) dessus: Arc<Vec<OverlayLine>>,
     pub(crate) axes: bool,
     pub(crate) style_axes: AxesStyle,
     pub(crate) grille: Option<f32>,
@@ -335,6 +360,7 @@ pub class View3d {
             prochain: 1,
             lignes: Arc::new(vec![]),
             reperes: Arc::new(vec![]),
+            dessus: Arc::new(vec![]),
             axes: false,
             style_axes: AxesStyle::Gizmo,
             grille: None,
@@ -422,6 +448,12 @@ pub class View3d {
     /// La couche de traits libres (boites, constructions...).
     pub fn set_lines(&mut self, lines: Vec<Line>) {
         self.lignes = Arc::new(lines);
+    }
+
+    /// Des traits par-dessus le modele (sans test de profondeur, ou en
+    /// pointille la ou il les cache : `OverlayStyle`), remplacant les precedents.
+    pub fn set_overlay_lines(&mut self, lines: Vec<OverlayLine>) {
+        self.dessus = Arc::new(lines);
     }
 
     /// Les reperes (poignees) a dessiner, remplacant les precedents.
@@ -1129,5 +1161,42 @@ mod tests {
         v.clear();
         let hit = v.pick(ecran(&v, visible.position).0 as f32 + 0.5, ecran(&v, visible.position).1 as f32 + 0.5, l as f32, h as f32).expect("repere seul");
         assert_eq!((hit.mesh, hit.marker), (MeshId(0), Some(1)));
+    }
+
+    #[test]
+    fn traits_par_dessus_pleins_ou_pointilles_la_ou_ils_sont_caches() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance { color: [0.5, 0.5, 0.5, 1.0], edges: false, ..Default::default() });
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.camera.ortho = true;
+        v.set_view(StdView::Front);
+        let (l, h) = (192u32, 96u32);
+        // Front regarde vers +Y : y = 2, derriere le cube ; y = -2, devant.
+        let trait_a = |y: f32, z: f32, style| OverlayLine { a: [-3.0, y, z], b: [3.0, y, z], color: [0.0, 1.0, 0.0, 1.0], style };
+        let ligne = |v: &View3d, z: f32| {
+            let (c, r) = v.sphere();
+            let q = (v.camera.projection(l as f32 / h as f32, c, r) * v.camera.vue()).project_point3(Vec3::new(0.0, 0.0, z));
+            ((1.0 - q.y) * 0.5 * h as f32) as u32
+        };
+        v.set_overlay_lines(vec![trait_a(2.0, 0.0, OverlayStyle::Solid), trait_a(2.0, 0.5, OverlayStyle::HiddenDashed), trait_a(-2.0, -0.5, OverlayStyle::HiddenDashed)]);
+        let image = match v.render(l, h, None) {
+            Ok(i) => i,
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test du rendu saute : {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        image.save_png(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/traits_dessus.png")).unwrap();
+        // Ligne par ligne : les pixels verts, au milieu (devant le cube) et au bord (sur le fond).
+        let vert = |y: u32, xs: std::ops::Range<u32>| (y - 1..=y + 1).map(|y| xs.clone().filter(|&x| image.pixel(x, y)[1] > 150 && image.pixel(x, y)[0] < 100).count()).max().unwrap_or(0);
+        let milieu = (l / 2 - 10)..(l / 2 + 10);
+        let (plein, cache, devant) = (ligne(&v, 0.0), ligne(&v, 0.5), ligne(&v, -0.5));
+        assert_eq!(vert(plein, milieu.clone()), 20, "Solid : devant tout, meme derriere le cube");
+        let n = vert(cache, milieu.clone());
+        assert!((6..=14).contains(&n), "HiddenDashed derriere le cube : en pointille ({n} sur 20)");
+        assert_eq!(vert(cache, 0..8), 8, "HiddenDashed sur le fond : plein");
+        assert_eq!(vert(devant, milieu), 20, "HiddenDashed devant le cube : plein");
     }
 }
