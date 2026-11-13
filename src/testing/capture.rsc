@@ -40,6 +40,16 @@ pub fn layout_of<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32) -> layout:
 /// Dessine `vue` (theme sombre, fond `VIEW_BG`) et l'enregistre en PNG.
 #[cfg(feature = "testing")]
 pub fn capture_png<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32, chemin: &std::path::Path) {
+    let pixels = rendre(vue, largeur, hauteur);
+    if let Some(dossier) = chemin.parent() {
+        std::fs::create_dir_all(dossier).ok();
+    }
+    pixels.save_png(chemin).expect("ecriture de la capture PNG");
+}
+
+/// Dessine `vue` comme `capture_png`, en pixels RGBA.
+#[cfg(feature = "testing")]
+pub(crate) fn rendre<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32) -> tiny_skia::Pixmap {
     let mut renderer = moteur();
     let (arbre, racine) = disposer(vue, &renderer, largeur, hauteur);
     let zone = Rectangle::with_size(Size::new(largeur as f32, hauteur as f32));
@@ -60,8 +70,5 @@ pub fn capture_png<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32, chemin: 
     for pixel in pixels.data_mut().chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    if let Some(dossier) = chemin.parent() {
-        std::fs::create_dir_all(dossier).ok();
-    }
-    pixels.save_png(chemin).expect("ecriture de la capture PNG");
+    pixels
 }

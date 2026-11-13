@@ -65,6 +65,8 @@ wgpu = ["iced/wgpu"]
 testing = ["dep:iced_tiny_skia", "dep:tiny-skia"]
 # Vue 3D (wgpu) : maillages, coupe, vues standard, rendu hors fenetre en PNG.
 view3d = ["wgpu", "dep:glam", "dep:bytemuck", "dep:pollster", "dep:png"]
+# Vue 2D vectorielle (canvas iced) : formes a trous, grille, reperes, traits par-dessus.
+view2d = ["canvas"]
 
 [build-dependencies]
 # Crust (classes .rsc -> Rust standard), au moment de la compilation seulement :

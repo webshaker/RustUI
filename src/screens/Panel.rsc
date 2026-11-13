@@ -74,7 +74,7 @@ pub(crate) enum Action<D> {
     Toggle(SurCase<D>),
     Event(SurEvenement<D>),
     /// Hors `around_actions` (`Msg::Direct`).
-    #[cfg_attr(not(feature = "view3d"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "view3d", feature = "view2d")), allow(dead_code))]
     Direct(SurEvenement<D>),
 }
 
@@ -382,6 +382,48 @@ pub class Panel<'a, D> {
         let element = Programme::element(view).map(move |s| match s {
             // Un clic, la fin d'un glisser : des actions (historique). Le reste : direct.
             Sortie::Event(View3dEvent::Picked { .. } | View3dEvent::Drag { phase: DragPhase::End, .. }) => Msg::Event(action, Payload(Arc::new(s))),
+            _ => Msg::Direct(direct, Payload(Arc::new(s))),
+        });
+        self.items.push(Item::Element(element));
+    }
+
+    /// Une vue 2D vectorielle (option `view2d`) sur toute la place, comme
+    /// `add_view3d` : `lens` dit ou ranger la camera que la molette et les
+    /// glisser a droite ou au milieu deplacent (hors `around_actions`) ;
+    /// `on_event` recoit `Picked`, `DoubleClicked` et la fin d'un `Drag` par
+    /// `around_actions`, le reste directement.
+    ///
+    /// ```ignore
+    /// p.set_padding(0);
+    /// p.add_view2d(&doc.plan, |d: &mut Doc| &mut d.plan, |d, ev| d.outil_2d(ev));
+    /// ```
+    #[cfg(feature = "view2d")]
+    pub fn add_view2d(
+        &mut self,
+        view: &crate::view2d::View2d,
+        lens: impl Fn(&mut D) -> &mut crate::view2d::View2d + 'static,
+        on_event: impl Fn(&mut D, crate::view2d::View2dEvent) + 'static,
+    ) {
+        use crate::view2d::{DragPhase, Programme2d, Sortie2d, View2dEvent};
+        let lens = std::rc::Rc::new(lens);
+        let on_event = std::rc::Rc::new(on_event);
+        let traiter = move |d: &mut D, p: &Payload| {
+            if let Some(s) = p.0.downcast_ref::<Sortie2d>() {
+                if let Some(c) = s.camera {
+                    lens(d).set_camera(c);
+                }
+                if let Some(e) = &s.event {
+                    on_event(d, e.clone());
+                }
+            }
+        };
+        let traiter = std::rc::Rc::new(traiter);
+        let (t1, t2) = (traiter.clone(), traiter);
+        let direct = enregistrer(self.actions, Action::Direct(Box::new(move |d, p| t1(d, p))));
+        let action = enregistrer(self.actions, Action::Event(Box::new(move |d, p| t2(d, p))));
+        let element = Programme2d::element(view).map(move |s: Sortie2d| match s.event {
+            // Un clic, un double clic, la fin d'un glisser : des actions (historique).
+            Some(View2dEvent::Picked { .. } | View2dEvent::DoubleClicked { .. } | View2dEvent::Drag { phase: DragPhase::End, .. }) => Msg::Event(action, Payload(Arc::new(s))),
             _ => Msg::Direct(direct, Payload(Arc::new(s))),
         });
         self.items.push(Item::Element(element));
