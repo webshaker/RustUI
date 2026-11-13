@@ -339,6 +339,10 @@ pub(crate) class Programme {
                             mouse::ScrollDelta::Lines { y, .. } => y,
                             mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
                         };
+                        if self.vue.molette && etat.touches.control() {
+                            let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
+                            return (event::Status::Captured, Some(Sortie::Event(View3dEvent::Wheel { delta: crans, modifiers: etat.touches, ray, x: local.x, y: local.y })));
+                        }
                         let vers = self.vue.point_sous(local.x, local.y, bounds.width, bounds.height);
                         let camera = self.vue.camera.zoomer(vers, 0.85f32.powf(crans));
                         shell.publish(Sortie::Camera(camera));
@@ -625,6 +629,31 @@ mod tests {
         vue.set_nav_keys(false);
         assert!(cle(&touche(&vue, &mut etat, "o", keyboard::Modifiers::empty())).is_some());
         assert!(camera(&touche(&vue, &mut etat, "Z", keyboard::Modifiers::SHIFT)), "Maj + Z reste");
+    }
+
+    #[test]
+    fn ctrl_molette_pour_l_application() {
+        let mut vue = scene(Navigation::Default);
+        let mut etat = Etat3d::default();
+        let c = Point::new(200.0, 150.0);
+        let molette = |vue: &View3d, etat: &mut Etat3d, delta: mouse::ScrollDelta| envoyer(vue, etat, shader::Event::Mouse(mouse::Event::WheelScrolled { delta }), c);
+        let cran = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        let ctrl = |etat: &mut Etat3d, m: keyboard::Modifiers| etat.touches = m;
+        // Par defaut, Ctrl + molette zoome comme la molette seule.
+        ctrl(&mut etat, keyboard::Modifiers::CTRL);
+        assert!(camera(&molette(&vue, &mut etat, cran)));
+        vue.set_wheel_events(true);
+        let s = molette(&vue, &mut etat, mouse::ScrollDelta::Pixels { x: 0.0, y: -20.0 });
+        assert!(!camera(&s), "Ctrl + molette : plus de zoom");
+        let Some(Sortie::Event(View3dEvent::Wheel { delta, modifiers, ray, x, y })) = s.first() else { panic!("{s:?}") };
+        assert_eq!((*delta, *x, *y), (-0.5, c.x, c.y));
+        assert!(modifiers.control());
+        assert_eq!(*ray, vue.ray(c.x, c.y, B.width, B.height));
+        // Sans Ctrl, ou avec Maj seule : le zoom.
+        ctrl(&mut etat, keyboard::Modifiers::empty());
+        assert!(camera(&molette(&vue, &mut etat, cran)));
+        ctrl(&mut etat, keyboard::Modifiers::SHIFT);
+        assert!(camera(&molette(&vue, &mut etat, cran)));
     }
 
     #[test]

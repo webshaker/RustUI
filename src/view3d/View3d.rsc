@@ -306,6 +306,11 @@ pub enum View3dEvent {
     /// Une touche, curseur sur la vue (`set_key_events`) : enfoncee
     /// (`pressed`) ou relachee. Hors `around_actions`.
     Key { key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, pressed: bool },
+    /// Ctrl + molette sur la vue (`set_wheel_events`), a la place du zoom.
+    /// `delta` : en crans, positif vers le haut (une molette de pave tactile
+    /// donne des fractions) ; `ray`, `x`, `y` : sous le curseur. Hors
+    /// `around_actions`.
+    Wheel { delta: f32, modifiers: iced::keyboard::Modifiers, ray: Ray, x: f32, y: f32 },
 }
 
 /// Couleurs par sommet, partagees avec l'affichage.
@@ -367,6 +372,7 @@ pub class View3d {
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
     pub(crate) cles_application: bool,
+    pub(crate) molette: bool,
     /// Augmente a chaque `claim_keys` : le widget reprend alors les touches.
     pub(crate) reprise_cles: u64,
     pub(crate) curseur: Cursor,
@@ -391,6 +397,7 @@ pub class View3d {
             pointeur: false,
             cles_navigation: true,
             cles_application: false,
+            molette: false,
             reprise_cles: 0,
             curseur: Cursor::Default,
             navigation: Navigation::Default,
@@ -565,6 +572,13 @@ pub class View3d {
     /// quand meme : c'est pourquoi un clic ailleurs les rend.)
     pub fn set_key_events(&mut self, on: bool) {
         self.cles_application = on;
+    }
+
+    /// Ctrl + molette pour l'application (`View3dEvent::Wheel`, non par
+    /// defaut) au lieu du zoom : deplacer un plan de coupe... La molette seule
+    /// (ou avec Maj) zoome toujours.
+    pub fn set_wheel_events(&mut self, on: bool) {
+        self.molette = on;
     }
 
     /// Rend les touches a la vue sans clic dedans, comme si on venait d'y
