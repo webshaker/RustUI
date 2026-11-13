@@ -129,16 +129,19 @@ fn a_droite([vertical, horizontal]: [u16; 2]) -> iced::Padding {
 enum Arbre<K> {
     Deplier(String),
     Clic(K),
+    Coche(String),
 }
 
 fn noeud_d_arbre<K>(n: Node<K>) -> Node<Arbre<K>> {
     Node {
+        on_check: n.check.map(|_| Arbre::Coche(n.key.clone())),
         key: n.key,
         label: n.label,
         detail: n.detail,
         on_click: n.on_click.map(Arbre::Clic),
         selected: n.selected,
         progress: n.progress,
+        check: n.check,
         children: n.children.into_iter().map(noeud_d_arbre).collect(),
     }
 }
@@ -320,6 +323,57 @@ pub class Panel<'a, D> {
         self.add_widget(arbre, move |d, a| match a {
             Arbre::Deplier(cle) => on_toggle(d, cle),
             Arbre::Clic(k) => on_click(d, k),
+            Arbre::Coche(_) => {}
+        });
+    }
+
+    /// Un arbre avec des cases a cocher (`Node::checked`, `Node::check`) :
+    /// comme `add_tree`, et `on_check` recoit les cases qui changent, en
+    /// (cle, cochee), a ranger dans le document.
+    ///
+    /// - `propagate` faux : chaque case est independante ; seule la case
+    ///   cliquee change.
+    /// - `propagate` vrai : cocher ou decocher une case fait de meme pour
+    ///   toute sa descendance, et chaque parent affiche l'etat de ses enfants
+    ///   (tous coches, aucun, ou `Check::Mixed`) — quel que soit l'etat que
+    ///   l'application lui donne. Les parents qui changent sont dans la liste
+    ///   (un parent mixte compte comme non coche) ; un clic sur une case
+    ///   mixte la coche, avec ses enfants.
+    ///
+    /// ```ignore
+    /// p.add_check_tree(noeuds, &doc.ouverts, true, |d, cle| d.basculer(cle), |d, k| d.voir(k),
+    ///     |d, changes| for (cle, oui) in changes { d.coches.insert(cle, oui); });
+    /// ```
+    pub fn add_check_tree<K: Clone + Send + Sync + 'static>(
+        &mut self,
+        nodes: Vec<Node<K>>,
+        expanded: &Expanded,
+        propagate: bool,
+        on_toggle: impl Fn(&mut D, String) + 'static,
+        on_click: impl Fn(&mut D, K) + 'static,
+        on_check: impl Fn(&mut D, Vec<(String, bool)>) + 'static,
+    ) {
+        let mut noeuds: Vec<Node<Arbre<K>>> = nodes.into_iter().map(noeud_d_arbre).collect();
+        if propagate {
+            noeuds.iter_mut().for_each(|n| {
+                crate::widgets::tree::deriver_coches(n);
+            });
+        }
+        // La forme de l'arbre et ses cases, sans les messages, pour le calcul au clic.
+        fn forme<K>(n: &Node<Arbre<K>>) -> Node<()> {
+            Node { key: n.key.clone(), label: String::new(), detail: None, on_click: None, selected: false, progress: None, check: n.check, on_check: None, children: n.children.iter().map(forme).collect() }
+        }
+        let cases: Vec<Node<()>> = noeuds.iter().map(forme).collect();
+        let arbre = crate::tree(noeuds, expanded, |cle| Arbre::Deplier(cle.to_string()));
+        self.add_widget(arbre, move |d, a| match a {
+            Arbre::Deplier(cle) => on_toggle(d, cle),
+            Arbre::Clic(k) => on_click(d, k),
+            Arbre::Coche(cle) => {
+                let changes = crate::widgets::tree::changements_coches(&cases, &cle, propagate);
+                if !changes.is_empty() {
+                    on_check(d, changes);
+                }
+            }
         });
     }
 

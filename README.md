@@ -70,7 +70,7 @@ Chaque `add_*` rend l'élément, qui se règle en chaîne (`.color()`,
 | `Panel` : textes | `add_text`, `add_title`, `add_section`, `add_note`, `add_line` (libellé / valeur) |
 | `Panel` : commandes | `add_button` (`.primary()`, `.secondary()`, `.small()`, `.accent(c)`, `.tab()`, `.flat()`, `.link()`, `.swatch(c)`, `.tooltip(t)`), `add_image_button` (option `image`), `add_screen_button`, `add_input`, `add_checkbox`, `add_slider` |
 | `Panel` : groupes | `add_row`, `add_column`, `add_scroll` (`.from_bottom()` pour un journal), `add_separator`, `add_space`, `add_gap`, `add_swatch` |
-| `Panel` : widgets | `add_tree`, `add_canvas` (option `canvas`), `add_curve`, `add_widget` (tout widget qui produit ses propres événements : l'éditeur de code...) |
+| `Panel` : widgets | `add_tree`, `add_check_tree` (cases à cocher, `Node::checked` / `Node::check`, état `Check::Mixed` ; propagation aux enfants au choix), `add_canvas` (option `canvas`), `add_curve`, `add_widget` (tout widget qui produit ses propres événements : l'éditeur de code...) |
 | `Panel` : réglages | `set_width`, `set_height` (taille fixe : la place ne se tire pas), `set_min_size` (minimum quand on tire une bordure, 40 px par défaut), `hide`, `set_scroll`, `set_padding`, `set_spacing`, `set_background`, `set_centered` |
 | effets d'une action | `open_file`, `save_file`, `copy_to_clipboard`, `show_screen`, `quit` |
 | tests (option `testing`) | `testing::Harness` : la fenêtre sans l'ouvrir — `press("Ctrl+Z")`, `data()`, `layout(w, h)`, `capture(w, h, png)` |

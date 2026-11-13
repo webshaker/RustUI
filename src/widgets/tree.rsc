@@ -39,10 +39,20 @@ pub type Expanded = HashSet<String>;
 /// Retrait de chaque niveau, en pixels.
 const RETRAIT: f32 = 14.0;
 
+/// L'etat de la case a cocher d'un noeud.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Unchecked,
+    Checked,
+    /// Une partie des enfants seulement (un trait dans la case).
+    Mixed,
+}
+
 /// Un noeud de l'arbre.
 ///
 /// Se construit en chaine : `Node::new(cle, libelle).detail(..).on_click(..)`.
 /// Les champs restent publics — un widget n'a rien a cacher a qui l'utilise.
+#[derive(Clone)]
 pub class Node<Message> {
     /// Chemin stable, unique dans l'arbre : c'est lui qui porte l'ouverture.
     pub key: String,
@@ -61,6 +71,10 @@ pub class Node<Message> {
     /// qui travaillait depuis dix minutes, dont l'avancement s'affichait tout
     /// en bas de la colonne, loin de l'allee qu'on venait d'importer.
     pub progress: Option<f32>,
+    /// Une case a cocher devant le libelle. `None` : pas de case.
+    pub check: Option<Check>,
+    /// Ce que le clic sur la case envoie (`None` : case inerte).
+    pub on_check: Option<Message>,
     pub children: Vec<Node<Message>>,
 
     pub fn new(key: impl Into<String>, label: impl Into<String>) -> Self {
@@ -71,8 +85,27 @@ pub class Node<Message> {
             on_click: None,
             selected: false,
             progress: None,
+            check: None,
+            on_check: None,
             children: Vec::new(),
         }
+    }
+
+    /// Une case a cocher, cochee ou non.
+    pub fn checked(self, oui: bool) -> Self {
+        self.check(if oui { Check::Checked } else { Check::Unchecked })
+    }
+
+    /// Une case a cocher, dans l'etat donne (`Mixed` compris).
+    pub fn check(mut self, c: Check) -> Self {
+        self.check = Some(c);
+        self
+    }
+
+    /// Ce que le clic sur la case envoie.
+    pub fn on_check(mut self, m: Message) -> Self {
+        self.on_check = Some(m);
+        self
     }
 
     pub fn detail(mut self, d: impl Into<String>) -> Self {
@@ -197,6 +230,9 @@ fn ligne<'a, Message: Clone + 'a>(
     if !chevron_separe {
         contenu = contenu.push(text(chevron).size(11).color(TEXT_SECONDARY).width(12));
     }
+    if let Some(etat) = n.check {
+        contenu = contenu.push(case(etat, n.on_check.clone()));
+    }
     contenu = contenu.push(
         text(n.label.clone())
             .size(12)
@@ -295,6 +331,104 @@ fn ligne<'a, Message: Clone + 'a>(
         .into()
 }
 
+/// La case a cocher : dessinee (la police d'iced n'a pas les glyphes de case,
+/// comme pour les chevrons), son propre bouton pour ne pas declencher la ligne.
+fn case<'a, Message: Clone + 'a>(etat: Check, message: Option<Message>) -> Element<'a, Message> {
+    const COTE: f32 = 12.0;
+    let marque: Element<'a, Message> = match etat {
+        Check::Unchecked => iced::widget::Space::new(0, 0).into(),
+        Check::Checked => container(iced::widget::Space::new(COTE - 6.0, COTE - 6.0))
+            .style(|_| container::Style { background: Some(GREEN.into()), border: Border { radius: 1.5.into(), ..Default::default() }, ..Default::default() })
+            .into(),
+        Check::Mixed => container(iced::widget::Space::new(COTE - 6.0, 2.0)).style(|_| container::Style { background: Some(TEXT.into()), ..Default::default() }).into(),
+    };
+    let boite = container(marque)
+        .width(COTE)
+        .height(COTE)
+        .center_x(COTE)
+        .center_y(COTE)
+        .style(|_| container::Style { border: Border { color: TEXT_SECONDARY, width: 1.0, radius: 2.0.into() }, ..Default::default() });
+    let mut b = button(boite).padding([0, 3]).style(|_theme, statut| button::Style {
+        background: match statut {
+            button::Status::Hovered => Some(Color::from_rgb(0.28, 0.28, 0.28).into()),
+            _ => None,
+        },
+        border: Border { radius: 3.0.into(), ..Default::default() },
+        ..Default::default()
+    });
+    if let Some(m) = message {
+        b = b.on_press(m);
+    }
+    b.into()
+}
+
+/// Avec propagation : l'etat affiche de chaque parent qui a une case vient
+/// de ses enfants qui en ont une (tous coches, aucun, ou `Mixed`).
+pub(crate) fn deriver_coches<M>(n: &mut Node<M>) -> Option<Check> {
+    let enfants: Vec<Check> = n.children.iter_mut().filter_map(deriver_coches).collect();
+    if n.check.is_some() && !enfants.is_empty() {
+        n.check = Some(if enfants.iter().all(|c| *c == Check::Checked) {
+            Check::Checked
+        } else if enfants.iter().all(|c| *c == Check::Unchecked) {
+            Check::Unchecked
+        } else {
+            Check::Mixed
+        });
+    }
+    n.check
+}
+
+/// Les cases qui changent quand on clique celle de `cle` : (cle, cochee).
+/// Sans propagation, elle seule. Avec, toute sa descendance prend la meme
+/// valeur et les parents suivent leurs enfants (un parent `Mixed` est rendu
+/// comme non coche). Un clic sur une case `Mixed` la coche.
+pub(crate) fn changements_coches<M: Clone>(racines: &[Node<M>], cle: &str, propagation: bool) -> Vec<(String, bool)> {
+    fn trouver<'n, M>(noeuds: &'n [Node<M>], cle: &str) -> Option<&'n Node<M>> {
+        noeuds.iter().find_map(|n| if n.key == cle { Some(n) } else { trouver(&n.children, cle) })
+    }
+    fn etats<M>(noeuds: &[Node<M>], sortie: &mut Vec<(String, bool)>) {
+        for n in noeuds {
+            if let Some(c) = n.check {
+                sortie.push((n.key.clone(), c == Check::Checked));
+            }
+            etats(&n.children, sortie);
+        }
+    }
+    fn imposer<M>(noeuds: &mut [Node<M>], cle: &str, valeur: bool, dedans: bool) {
+        for n in noeuds {
+            let ici = dedans || n.key == cle;
+            if ici && n.check.is_some() {
+                n.check = Some(if valeur { Check::Checked } else { Check::Unchecked });
+            }
+            imposer(&mut n.children, cle, valeur, ici);
+        }
+    }
+    let Some(noeud) = trouver(racines, cle) else { return vec![] };
+    let mut avant: Vec<Node<M>> = racines.to_vec();
+    if propagation {
+        avant.iter_mut().for_each(|n| {
+            deriver_coches(n);
+        });
+    }
+    let actuel = if propagation { trouver(&avant, cle).and_then(|n| n.check) } else { noeud.check };
+    let valeur = actuel != Some(Check::Checked);
+    if !propagation {
+        return vec![(cle.to_string(), valeur)];
+    }
+    let mut apres = avant.clone();
+    imposer(&mut apres, cle, valeur, false);
+    apres.iter_mut().for_each(|n| {
+        deriver_coches(n);
+    });
+    let (mut a, mut b) = (vec![], vec![]);
+    etats(&avant, &mut a);
+    etats(&apres, &mut b);
+    // La case cliquee toujours, puis tout ce qui a change.
+    let mut sortie = vec![(cle.to_string(), valeur)];
+    sortie.extend(a.into_iter().zip(b).filter(|(x, y)| x.1 != y.1 && y.0 != cle).map(|(_, y)| y));
+    sortie
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -370,5 +504,98 @@ mod tests {
         let mut lignes = Vec::new();
         empiler(&mut lignes, racine, &ouverts, 0, &deplier);
         assert_eq!(lignes.len(), 2, "« a » ouvert montre « b », pas « c »");
+    }
+}
+
+#[cfg(test)]
+mod coches {
+    use super::*;
+
+    /// fruits ( pommes ( reinette, gala ), poires ), legumes
+    fn arbre(reinette: bool, gala: bool, poires: bool) -> Vec<Node<()>> {
+        vec![
+            Node::new("fruits", "Fruits").checked(false).children(vec![
+                Node::new("pommes", "Pommes").checked(false).children(vec![
+                    Node::new("reinette", "Reinette").checked(reinette),
+                    Node::new("gala", "Gala").checked(gala),
+                ]),
+                Node::new("poires", "Poires").checked(poires),
+            ]),
+            Node::new("legumes", "Legumes").checked(false),
+        ]
+    }
+
+    fn trier(mut v: Vec<(String, bool)>) -> Vec<(String, bool)> {
+        v.sort();
+        v
+    }
+
+    fn paires(v: &[(&str, bool)]) -> Vec<(String, bool)> {
+        trier(v.iter().map(|(k, b)| (k.to_string(), *b)).collect())
+    }
+
+    #[test]
+    fn sans_propagation_seule_la_case_cliquee_change() {
+        let a = arbre(false, false, false);
+        assert_eq!(changements_coches(&a, "pommes", false), paires(&[("pommes", true)]));
+        assert_eq!(changements_coches(&a, "gala", false), paires(&[("gala", true)]));
+        let a = arbre(true, false, false);
+        assert_eq!(changements_coches(&a, "reinette", false), paires(&[("reinette", false)]));
+        assert!(changements_coches(&a, "inconnue", false).is_empty());
+    }
+
+    #[test]
+    fn avec_propagation_les_enfants_suivent_et_les_parents_en_decoulent() {
+        // Les parents affichent l'etat de leurs enfants.
+        let mut a = arbre(true, false, false);
+        a.iter_mut().for_each(|n| {
+            deriver_coches(n);
+        });
+        assert_eq!(a[0].check, Some(Check::Mixed));
+        assert_eq!(a[0].children[0].check, Some(Check::Mixed));
+        assert_eq!(a[1].check, Some(Check::Unchecked));
+
+        // Cocher « fruits » coche tout dessous.
+        let a = arbre(false, false, false);
+        assert_eq!(
+            trier(changements_coches(&a, "fruits", true)),
+            paires(&[("fruits", true), ("gala", true), ("poires", true), ("pommes", true), ("reinette", true)])
+        );
+        // Cocher « gala » quand « reinette » l'est : « pommes » devient coche,
+        // « fruits » reste mixte (rendu non coche, donc inchange).
+        let a = arbre(true, false, false);
+        assert_eq!(trier(changements_coches(&a, "gala", true)), paires(&[("gala", true), ("pommes", true)]));
+        // Et si « poires » l'etait aussi, « fruits » se coche.
+        let a = arbre(true, false, true);
+        assert_eq!(trier(changements_coches(&a, "gala", true)), paires(&[("fruits", true), ("gala", true), ("pommes", true)]));
+        // Un parent mixte se coche au clic, avec ses enfants.
+        let a = arbre(true, false, false);
+        assert_eq!(trier(changements_coches(&a, "pommes", true)), paires(&[("gala", true), ("pommes", true)]));
+        // Decocher un parent tout coche decoche tout dessous.
+        let a = arbre(true, true, true);
+        assert_eq!(
+            trier(changements_coches(&a, "fruits", true)),
+            paires(&[("fruits", false), ("gala", false), ("poires", false), ("pommes", false), ("reinette", false)])
+        );
+        // Un noeud sans case n'est pas touche, ses enfants si.
+        let a = vec![Node::<()>::new("groupe", "Groupe").children(vec![Node::new("x", "x").checked(false), Node::new("y", "y").checked(true)])];
+        assert_eq!(trier(changements_coches(&a, "x", true)), paires(&[("x", true)]));
+    }
+
+    #[test]
+    fn la_case_envoie_son_message_et_la_ligne_le_sien() {
+        #[derive(Debug, Clone, PartialEq)]
+        enum M {
+            Voir,
+            Cocher,
+            Deplier,
+        }
+        let n = Node::new("a", "A").checked(true).on_click(M::Voir).on_check(M::Cocher);
+        assert_eq!(n.check, Some(Check::Checked));
+        let (ligne, _) = messages(&n, false, &|_: &str| M::Deplier);
+        assert_eq!(ligne, Some(M::Voir));
+        assert_eq!(n.on_check, Some(M::Cocher));
+        // La ligne se construit avec sa case.
+        let _ = tree(vec![n, Node::new("b", "B").check(Check::Mixed)], &Expanded::new(), |_| M::Deplier);
     }
 }

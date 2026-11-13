@@ -75,7 +75,7 @@ pub use modal::{cancel_confirm, error, field, title};
 pub use separator::{horizontal_separator, vertical_separator};
 #[cfg(feature = "canvas")]
 pub use widgets::Curve;
-pub use tree::{Expanded, Node};
+pub use tree::{Check, Expanded, Node};
 
 // Lancement d'une application : trait, fenetre, boucle.
 pub use application::{AppResult, AppWindow, Application, exit, new_app};
