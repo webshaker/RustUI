@@ -367,6 +367,8 @@ pub class View3d {
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
     pub(crate) cles_application: bool,
+    /// Augmente a chaque `claim_keys` : le widget reprend alors les touches.
+    pub(crate) reprise_cles: u64,
     pub(crate) curseur: Cursor,
     pub(crate) navigation: Navigation,
     pub(crate) outil: NavTool,
@@ -389,6 +391,7 @@ pub class View3d {
             pointeur: false,
             cles_navigation: true,
             cles_application: false,
+            reprise_cles: 0,
             curseur: Cursor::Default,
             navigation: Navigation::Default,
             outil: NavTool::Select,
@@ -562,6 +565,15 @@ pub class View3d {
     /// quand meme : c'est pourquoi un clic ailleurs les rend.)
     pub fn set_key_events(&mut self, on: bool) {
         self.cles_application = on;
+    }
+
+    /// Rend les touches a la vue sans clic dedans, comme si on venait d'y
+    /// cliquer : elle les reprend quand le curseur est dessus, jusqu'au
+    /// prochain clic ailleurs. A appeler quand un outil est choisi par la barre
+    /// d'outils ou un raccourci (un clic sur un bouton n'est pas un clic dans
+    /// l'editeur : celui-ci n'a plus le focus).
+    pub fn claim_keys(&mut self) {
+        self.reprise_cles += 1;
     }
 
     /// Le curseur sur la vue (celui de l'outil de l'application).

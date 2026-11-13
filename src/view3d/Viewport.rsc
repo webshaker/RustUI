@@ -73,6 +73,8 @@ pub(crate) struct Etat3d {
     /// Le dernier clic a eu lieu hors de la vue (dans l'editeur...) : les
     /// touches ne sont plus pour elle jusqu'au prochain clic dedans.
     ailleurs: bool,
+    /// Le dernier `View3d::claim_keys` vu.
+    reprise_cles: u64,
 }
 
 /// Au-dela de ce deplacement (pixels), l'appui est un geste, plus un clic.
@@ -190,6 +192,10 @@ pub(crate) class Programme {
 
         fn update(&self, etat: &mut Etat3d, event: shader::Event, bounds: Rectangle, cursor: mouse::Cursor, shell: &mut Shell<'_, Sortie>) -> (event::Status, Option<Sortie>) {
             let sketchup = self.vue.navigation == Navigation::SketchUp;
+            if etat.reprise_cles != self.vue.reprise_cles {
+                etat.reprise_cles = self.vue.reprise_cles;
+                etat.ailleurs = false;
+            }
             match event {
                 shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => etat.touches = m,
                 shader::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
@@ -602,6 +608,11 @@ mod tests {
         // Un clic ailleurs (l'editeur) rend les touches ; un clic dans la vue les reprend.
         envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Point::new(500.0, 500.0));
         assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c).is_empty());
+        // La barre d'outils choisit un outil et rend les touches : sans clic dans la vue.
+        vue.claim_keys();
+        assert!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)).is_some(), "claim_keys");
+        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Point::new(500.0, 500.0));
+        assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c).is_empty(), "jusqu'au prochain clic ailleurs");
         geste(&vue, &mut etat, mouse::Button::Left, c, c);
         assert!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)).is_some());
         // Pendant un glisser aussi (blocage d'axe).
