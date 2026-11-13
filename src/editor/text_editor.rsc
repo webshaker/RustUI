@@ -53,7 +53,7 @@ use iced_core::{
     Background, Border, Color, Element, Length, Padding, Pixels, Point,
     Rectangle, Shell, Size, SmolStr, Theme, Vector,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::DerefMut;
 use std::sync::Arc;
@@ -230,6 +230,11 @@ where
     }
 
     /// Sets the [`Wrapping`] strategy of the [`TextEditor`].
+    ///
+    /// Avec `Wrapping::None`, les longues lignes defilent horizontalement : le
+    /// texte suit le curseur, Maj + molette et la molette horizontale le font
+    /// glisser, une barre fine (que l'on peut tirer) apparait en bas quand la
+    /// plus longue ligne deborde. Les numeros de ligne restent en place.
     pub fn wrapping(mut self, wrapping: Wrapping) -> Self {
         self.wrapping = wrapping;
         self
@@ -444,6 +449,14 @@ pub struct State<Highlighter: text::Highlighter> {
     last_click: Option<mouse::Click>,
     drag_click: Option<mouse::click::Kind>,
     partial_scroll: f32,
+    /// Sans retour a la ligne : decalage horizontal du texte, en pixels.
+    defile_h: Cell<f32>,
+    /// Position du curseur au dernier calcul du decalage : il ne suit le
+    /// curseur que quand celui-ci bouge (la molette ne revient pas en arriere).
+    curseur_vu: Cell<Option<(usize, usize)>>,
+    modifiers: keyboard::Modifiers,
+    /// Glisser de la barre horizontale : (x de la souris, decalage) au debut.
+    barre: Option<(f32, f32)>,
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
@@ -516,6 +529,10 @@ where
             last_click: None,
             drag_click: None,
             partial_scroll: 0.0,
+            defile_h: Cell::new(0.0),
+            curseur_vu: Cell::new(None),
+            modifiers: keyboard::Modifiers::default(),
+            barre: None,
             highlighter: RefCell::new(Highlighter::new(
                 &self.highlighter_settings,
             )),
@@ -636,6 +653,69 @@ where
             _ => {}
         }
 
+        if let Event::Keyboard(keyboard::Event::ModifiersChanged(m)) = event {
+            state.modifiers = m;
+        }
+
+        // Sans retour a la ligne : molette horizontale, Maj + molette et barre.
+        let horizontal = self.wrapping == Wrapping::None;
+        let mut dx = 0.0;
+        if horizontal {
+            let text_bounds = layout.bounds().shrink(self.padding);
+            let contenu = {
+                let internal = self.content.0.borrow();
+                let buffer = internal.editor.buffer();
+                dx = defilement_h(state, buffer, internal.editor.cursor_position(), text_bounds.width);
+                largeur_contenu(buffer)
+            };
+            let mut fixer = |state: &mut State<Highlighter>, d: f32| {
+                state.defile_h.set(d.clamp(0.0, (contenu - text_bounds.width).max(0.0)));
+                shell.request_redraw(window::RedrawRequest::NextFrame);
+            };
+            match event {
+                Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(layout.bounds()) => {
+                    let (x, y, pas) = match delta {
+                        mouse::ScrollDelta::Lines { x, y } => (x, y, 60.0),
+                        mouse::ScrollDelta::Pixels { x, y } => (x, y, 1.0),
+                    };
+                    let mouvement = if state.modifiers.shift() && x == 0.0 { y } else { x };
+                    if mouvement != 0.0 {
+                        fixer(state, dx - mouvement * pas);
+                        return event::Status::Captured;
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    if let (Some(p), Some((piste, pouce))) = (cursor.position(), barre_h(text_bounds, contenu, dx))
+                        && piste.contains(p)
+                    {
+                        let debut = if pouce.contains(p) {
+                            dx
+                        } else {
+                            // Hors du pouce : il vient sous la souris.
+                            let d = (p.x - piste.x - pouce.width * 0.5) / (piste.width - pouce.width).max(1.0)
+                                * (contenu - piste.width);
+                            fixer(state, d);
+                            state.defile_h.get()
+                        };
+                        state.barre = Some((p.x, debut));
+                        return event::Status::Captured;
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    if let (Some((x0, d0)), Some((piste, pouce))) = (state.barre, barre_h(text_bounds, contenu, dx)) {
+                        let d = d0 + (position.x - x0) * (contenu - piste.width) / (piste.width - pouce.width).max(1.0);
+                        fixer(state, d);
+                        return event::Status::Captured;
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.barre.is_some() => {
+                    state.barre = None;
+                    return event::Status::Captured;
+                }
+                _ => {}
+            }
+        }
+
         let Some(update) = Update::from_event(
             event,
             state,
@@ -643,15 +723,17 @@ where
             self.padding,
             cursor,
             self.key_binding.as_deref(),
+            horizontal,
         ) else {
             return event::Status::Ignored;
         };
+        let decale = |p: Point| p + Vector::new(dx, 0.0);
 
         match update {
             Update::Click(click) => {
                 let action = match click.kind() {
                     mouse::click::Kind::Single => {
-                        Action::Click(click.position())
+                        Action::Click(decale(click.position()))
                     }
                     mouse::click::Kind::Double => Action::SelectWord,
                     mouse::click::Kind::Triple => Action::SelectLine,
@@ -664,7 +746,7 @@ where
                 shell.publish(on_edit(action));
             }
             Update::Drag(position) => {
-                shell.publish(on_edit(Action::Drag(position)));
+                shell.publish(on_edit(Action::Drag(decale(position))));
             }
             Update::Release => {
                 state.drag_click = None;
@@ -837,6 +919,12 @@ where
         );
 
         let text_bounds = bounds.shrink(self.padding);
+        let horizontal = self.wrapping == Wrapping::None;
+        let dx = if horizontal {
+            defilement_h(state, internal.editor.buffer(), internal.editor.cursor_position(), text_bounds.width)
+        } else {
+            0.0
+        };
 
         // Numeros des lignes source, alignes sur le meme buffer que le texte.
         // Un repli visuel ne cree pas un nouveau numero.
@@ -889,13 +977,13 @@ where
         } else {
             renderer.fill_editor(
                 &internal.editor,
-                text_bounds.position(),
+                text_bounds.position() - Vector::new(dx, 0.0),
                 style.value,
                 text_bounds,
             );
         }
 
-        let translation = text_bounds.position() - Point::ORIGIN;
+        let translation = text_bounds.position() - Point::ORIGIN - Vector::new(dx, 0.0);
 
         if let Some(focus) = state.focus.as_ref() {
             match internal.editor.cursor() {
@@ -940,6 +1028,18 @@ where
                 }
                 Cursor::Caret(_) => {}
             }
+        }
+
+        // Barre horizontale fine, quand la plus longue ligne deborde.
+        if horizontal
+            && let Some((piste, pouce)) = barre_h(text_bounds, largeur_contenu(internal.editor.buffer()), dx)
+        {
+            let arrondi = Border { radius: 3.0.into(), ..Border::default() };
+            let mut c = style.value;
+            c.a *= 0.12;
+            renderer.fill_quad(renderer::Quad { bounds: piste, border: arrondi, ..Default::default() }, c);
+            c.a = style.value.a * if state.barre.is_some() { 0.55 } else { 0.35 };
+            renderer.fill_quad(renderer::Quad { bounds: pouce, border: arrondi, ..Default::default() }, c);
         }
     }
 
@@ -1131,6 +1231,7 @@ impl<Message> Update<Message> {
         padding: Padding,
         cursor: mouse::Cursor,
         key_binding: Option<&dyn Fn(KeyPress) -> Option<Binding<Message>>>,
+        horizontal: bool,
     ) -> Option<Self> {
         let binding = |binding| Some(Update::Binding(binding));
 
@@ -1159,8 +1260,17 @@ impl<Message> Update<Message> {
                 }
                 mouse::Event::CursorMoved { .. } => match state.drag_click {
                     Some(mouse::click::Kind::Single) => {
-                        let cursor_position = cursor.position_in(bounds)?
-                            - Vector::new(padding.left, padding.top);
+                        let cursor_position = if horizontal {
+                            // Au-dela des bords gauche et droit, la selection
+                            // continue et le texte defile pour la suivre.
+                            let p = cursor.position()?;
+                            if p.y < bounds.y || p.y > bounds.y + bounds.height {
+                                return None;
+                            }
+                            Point::new(p.x - bounds.x, p.y - bounds.y)
+                        } else {
+                            cursor.position_in(bounds)?
+                        } - Vector::new(padding.left, padding.top);
 
                         Some(Update::Drag(cursor_position))
                     }
@@ -1325,6 +1435,63 @@ pub fn default(theme: &Theme, status: Status) -> Style {
     }
 }
 
+/// Marge a droite de la plus longue ligne, pour y voir le curseur.
+const MARGE_H: f32 = 8.0;
+
+/// Largeur du texte sans retour a la ligne : la plus longue ligne deja mise en
+/// page (celles qu'on a vues), plus la marge.
+fn largeur_contenu(buffer: &iced_graphics::text::cosmic_text::Buffer) -> f32 {
+    buffer.lines.iter().filter_map(|l| l.layout_opt().as_ref()).flatten().map(|l| l.w).fold(0.0, f32::max) + MARGE_H
+}
+
+/// Abscisse du curseur (`ligne`, `index`) dans le texte, si sa ligne est mise en page.
+fn caret_x(buffer: &iced_graphics::text::cosmic_text::Buffer, (ligne, index): (usize, usize)) -> Option<f32> {
+    let lignes = buffer.lines.get(ligne)?.layout_opt().as_ref()?;
+    for l in lignes {
+        if let Some(g) = l.glyphs.iter().find(|g| g.end > index) {
+            return Some(if g.start >= index { g.x } else { g.x + g.w });
+        }
+    }
+    Some(lignes.last().map_or(0.0, |l| l.w))
+}
+
+/// Le decalage horizontal pour une zone de texte de `largeur` : il suit le
+/// curseur quand celui-ci a bouge depuis la derniere fois, et reste dans le texte.
+fn defilement_h<H: text::Highlighter>(
+    state: &State<H>,
+    buffer: &iced_graphics::text::cosmic_text::Buffer,
+    curseur: (usize, usize),
+    largeur: f32,
+) -> f32 {
+    let mut d = state.defile_h.get();
+    if state.curseur_vu.get() != Some(curseur) {
+        state.curseur_vu.set(Some(curseur));
+        if let Some(x) = caret_x(buffer, curseur) {
+            if x < d {
+                d = x;
+            } else if x + MARGE_H > d + largeur {
+                d = x + MARGE_H - largeur;
+            }
+        }
+    }
+    let d = d.clamp(0.0, (largeur_contenu(buffer) - largeur).max(0.0));
+    state.defile_h.set(d);
+    d
+}
+
+/// La barre horizontale (piste, pouce) en bas de la zone de texte, quand le
+/// texte (`contenu` pixels de large) deborde ; le texte est decale de `dx`.
+fn barre_h(zone: Rectangle, contenu: f32, dx: f32) -> Option<(Rectangle, Rectangle)> {
+    const EPAISSEUR: f32 = 6.0;
+    if contenu <= zone.width + 0.5 || zone.width < 4.0 * EPAISSEUR {
+        return None;
+    }
+    let piste = Rectangle::new(Point::new(zone.x, zone.y + zone.height - EPAISSEUR), Size::new(zone.width, EPAISSEUR));
+    let l = (zone.width * zone.width / contenu).max(2.0 * EPAISSEUR);
+    let x = piste.x + (piste.width - l) * (dx / (contenu - zone.width)).clamp(0.0, 1.0);
+    Some((piste, Rectangle::new(Point::new(x, piste.y), Size::new(l, EPAISSEUR))))
+}
+
 /// Geometrie issue des lignes visibles du moteur, y compris les lignes repliees.
 fn stopped_regions(editor: &iced_graphics::text::Editor, line: usize, bounds: Rectangle) -> Vec<Rectangle> {
     editor.buffer().layout_runs().filter(|run| run.line_i == line).filter_map(|run| {
@@ -1372,5 +1539,78 @@ mod tests {
         content.test_layout(600.0, 300.0);
         assert_eq!(content.test_stopped_regions(0).len(), 1);
         assert!(content.test_stopped_regions(99).is_empty());
+    }
+
+    #[test]
+    fn sans_retour_a_la_ligne_le_texte_defile_et_suit_le_curseur() {
+        let mise_en_page = |c: &Content| {
+            c.0.borrow_mut().editor.update(
+                Size::new(100.0, 300.0), iced::Font::MONOSPACE, Pixels(13.0),
+                LineHeight::default(), Wrapping::None, &mut highlighter::PlainText::new(&()),
+            );
+        };
+        let etat = State::<highlighter::PlainText> {
+            focus: None, last_click: None, drag_click: None, partial_scroll: 0.0,
+            defile_h: Cell::new(0.0), curseur_vu: Cell::new(None),
+            modifiers: keyboard::Modifiers::default(), barre: None,
+            highlighter: RefCell::new(highlighter::PlainText::new(&())),
+            highlighter_settings: (), highlighter_format_address: 0,
+        };
+        let decalage = |c: &Content| {
+            let i = c.0.borrow();
+            defilement_h(&etat, i.editor.buffer(), i.editor.cursor_position(), 100.0)
+        };
+        let caret = |c: &Content| match c.0.borrow().editor.cursor() {
+            Cursor::Caret(p) => p.x,
+            Cursor::Selection(_) => panic!("pas de selection attendue"),
+        };
+
+        let mut content = Content::with_text("gpio_set_level(PIN_LED, 1); /* longue ligne de code */\nfin");
+        mise_en_page(&content);
+        // Une seule ligne visuelle : pas de repli.
+        assert_eq!(content.0.borrow().editor.buffer().layout_runs().count(), 2);
+        let contenu = largeur_contenu(content.0.borrow().editor.buffer());
+        assert!(contenu > 300.0, "{contenu}");
+        assert_eq!(decalage(&content), 0.0);
+
+        // Fin de ligne : le texte defile juste assez pour voir le curseur.
+        content.perform(Action::Move(Motion::End));
+        mise_en_page(&content);
+        let x = caret(&content);
+        assert_eq!(caret_x(content.0.borrow().editor.buffer(), (0, content.cursor_position().1)), Some(x));
+        let d = decalage(&content);
+        assert!((d - (x + MARGE_H - 100.0)).abs() < 0.01 && d > 0.0, "{d} {x}");
+        assert!((d - (contenu - 100.0)).abs() < 0.01, "au bout, rien de plus a droite");
+
+        // La molette deplace le texte ; le curseur, immobile, ne le ramene pas.
+        etat.defile_h.set(20.0);
+        assert_eq!(decalage(&content), 20.0);
+        // Hors bornes : ramene dans le texte.
+        etat.defile_h.set(-50.0);
+        assert_eq!(decalage(&content), 0.0);
+        etat.defile_h.set(1e6);
+        assert!((decalage(&content) - (contenu - 100.0)).abs() < 0.01);
+
+        // Retour en debut de ligne : le curseur revient en vue a gauche.
+        content.perform(Action::Move(Motion::Home));
+        mise_en_page(&content);
+        assert_eq!(decalage(&content), 0.0);
+
+        // Un clic a l'ecran a x = 10 avec le decalage tombe a 10 + d dans le texte.
+        etat.defile_h.set(d);
+        content.perform(Action::Click(Point::new(10.0 + d, 5.0)));
+        mise_en_page(&content);
+        let x = caret(&content);
+        assert!((x - (10.0 + d)).abs() < 8.0, "{x} {d}");
+
+        // La barre : visible quand ca deborde, pouce a gauche puis a droite.
+        let zone = Rectangle::new(Point::new(50.0, 0.0), Size::new(100.0, 300.0));
+        let (piste, pouce) = barre_h(zone, contenu, 0.0).unwrap();
+        assert_eq!((piste.x, piste.width, piste.y + piste.height), (50.0, 100.0, 300.0));
+        assert_eq!(pouce.x, 50.0);
+        assert!(pouce.width < 100.0);
+        let (_, pouce) = barre_h(zone, contenu, contenu - 100.0).unwrap();
+        assert!((pouce.x + pouce.width - 150.0).abs() < 0.01);
+        assert!(barre_h(zone, 90.0, 0.0).is_none());
     }
 }
