@@ -38,6 +38,11 @@ pub enum Msg {
     Key(iced::keyboard::Key, iced::keyboard::Modifiers),
     Fichier(u64, Option<std::path::PathBuf>),
     Timer(usize),
+    /// Une bordure de `Splitter` tiree : le decoupage (registre du moteur), et
+    /// la nouvelle part de chaque place concernee (rang de la place, part).
+    Resize(usize, Vec<(usize, u16)>),
+    /// La bordure tiree est lachee.
+    ResizeEnd(usize),
     Fermeture,
     Ancien(Payload),
     Rien,
@@ -142,13 +147,14 @@ pub class Panel<'a, D> {
     pub(crate) espacement: Option<u16>,
     pub(crate) largeur: Option<f32>,
     pub(crate) hauteur: Option<f32>,
+    pub(crate) taille_min: Option<f32>,
     pub(crate) cache: bool,
     pub(crate) defile: bool,
     pub(crate) fond: Option<Color>,
     pub(crate) centre: bool,
 
     pub(crate) fn new(actions: &'a Actions<D>, horizontal: bool) -> Self {
-        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, cache: false, defile: false, fond: None, centre: false }
+        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false }
     }
 
     fn texte(&mut self, t: Text) -> &mut Text {
@@ -365,6 +371,13 @@ pub class Panel<'a, D> {
     /// Hauteur fixe du panneau, en pixels.
     pub fn set_height(&mut self, pixels: f32) {
         self.hauteur = Some(pixels);
+    }
+
+    /// Taille minimale du panneau dans un `Splitter`, en pixels, quand on tire
+    /// une bordure a la souris (40 par defaut) : sa largeur dans un decoupage
+    /// horizontal, sa hauteur dans un decoupage vertical.
+    pub fn set_min_size(&mut self, pixels: f32) {
+        self.taille_min = Some(pixels);
     }
 
     /// Le panneau n'est pas affiche (sa place revient aux autres).

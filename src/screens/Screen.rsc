@@ -20,6 +20,8 @@ pub enum Direction {
 
 /// Fonction de remplissage d'un panneau : l'ecran affiche, le panneau, les donnees.
 pub(crate) type Fill<D> = Rc<dyn for<'a> Fn(&str, &mut Panel<'a, D>, &'a D)>;
+/// Appele quand on lache une bordure tiree, avec les nouvelles parts.
+pub(crate) type SurRedim<D> = Rc<dyn Fn(&mut D, &[u16])>;
 /// Fonction de remplissage d'une barre de menus.
 pub(crate) type FillMenu<D> = Rc<dyn Fn(&str, &mut MenuBar<'_, D>, &D)>;
 
@@ -31,8 +33,17 @@ pub(crate) enum Node<D> {
 
 pub(crate) struct SplitDef<D> {
     pub(crate) direction: Direction,
+    /// Part de chaque place ; changee quand on tire une bordure a la souris.
     pub(crate) weights: Vec<u16>,
     pub(crate) children: Vec<Node<D>>,
+    /// Appele quand on lache une bordure tiree, avec les nouvelles parts.
+    pub(crate) sur_redim: Option<SurRedim<D>>,
+}
+
+impl<D> SplitDef<D> {
+    pub(crate) fn new(direction: Direction, weights: Vec<u16>) -> Rc<RefCell<Self>> {
+        Rc::new(RefCell::new(SplitDef { direction, weights, children: vec![], sur_redim: None }))
+    }
 }
 
 pub(crate) struct ScreenDef<D> {
@@ -83,13 +94,20 @@ pub class Screen<D> {
 
     /// Un decoupage du contenu ; `weights` : part de chaque place (ex. `[1, 2, 1]`).
     pub fn add_splitter(&self, direction: Direction, weights: impl Into<Vec<u16>>) -> Splitter<D> {
-        let split = Rc::new(RefCell::new(SplitDef { direction, weights: weights.into(), children: vec![] }));
+        let split = SplitDef::new(direction, weights.into());
         self.def.borrow_mut().content.push(Node::Split(split.clone()));
         Splitter { def: split }
     }
 }
 
 /// Un decoupage : ses places se remplissent dans l'ordre.
+///
+/// La bordure entre deux places voisines se tire a la souris : seules ces deux
+/// places changent de taille, chacune gardant au moins sa taille minimale
+/// (`Panel::set_min_size`, 40 px par defaut). Une place de taille fixe
+/// (`Panel::set_width` / `set_height`) ne se tire pas. RustUI garde les parts
+/// tant que la fenetre vit ; pour les retrouver au lancement suivant :
+/// `on_resize` pour les noter, `set_weights` pour les remettre.
 pub class Splitter<D> {
     pub(crate) def: Rc<RefCell<SplitDef<D>>>,
 
@@ -100,8 +118,26 @@ pub class Splitter<D> {
 
     /// La place suivante est elle-meme decoupee.
     pub fn add_splitter(&self, direction: Direction, weights: impl Into<Vec<u16>>) -> Splitter<D> {
-        let split = Rc::new(RefCell::new(SplitDef { direction, weights: weights.into(), children: vec![] }));
+        let split = SplitDef::new(direction, weights.into());
         self.def.borrow_mut().children.push(Node::Split(split.clone()));
         Splitter { def: split }
+    }
+
+    /// Les parts actuelles de chaque place (apres un redimensionnement a la
+    /// souris, elles sont en pixels).
+    pub fn weights(&self) -> Vec<u16> {
+        self.def.borrow().weights.clone()
+    }
+
+    /// Remet des parts (par exemple celles notees par `on_resize`).
+    pub fn set_weights(&self, weights: impl Into<Vec<u16>>) {
+        self.def.borrow_mut().weights = weights.into();
+    }
+
+    /// Appele quand on lache une bordure tiree, avec les nouvelles parts (pour
+    /// les enregistrer). Ce n'est pas une action : il ne passe pas par
+    /// `Window::around_actions` (pas d'entree d'annulation).
+    pub fn on_resize(&self, f: impl Fn(&mut D, &[u16]) + 'static) {
+        self.def.borrow_mut().sur_redim = Some(Rc::new(f));
     }
 }

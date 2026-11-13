@@ -24,7 +24,11 @@ use iced::{Element, Length, Subscription, Task, Theme};
 use crate::colors::*;
 import { Action, Actions, MenuBar, Msg, Panel, Payload } from "./Panel.rsc";
 import { Effet } from "./effects.rsc";
-import { Direction, Fill, Node, Screen, ScreenDef } from "./Screen.rsc";
+import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
+import { Place, Poignees } from "./resize.rsc";
+
+/// Taille minimale d'une place quand on tire une bordure, sans `Panel::set_min_size`.
+const TAILLE_MIN: f32 = 40.0;
 
 /// Une touche de raccourci, lue depuis un texte comme « Ctrl+S » ou « F5 ».
 #[derive(Debug, Clone, PartialEq)]
@@ -310,6 +314,9 @@ pub(crate) struct Moteur<D> {
     menu_ouvert: Option<usize>,
     sous_menu: Option<usize>,
     actions: Actions<D>,
+    /// Les decoupages de l'affichage en cours (refaits a chaque affichage),
+    /// designes par leur rang dans `Msg::Resize`.
+    decoupages: RefCell<Vec<Rc<RefCell<SplitDef<D>>>>>,
     /// Suites des dialogues de fichier en cours (`Box<dyn Fn(&mut D, PathBuf)>`).
     suites: std::collections::HashMap<u64, Box<dyn std::any::Any>>,
     prochaine_suite: u64,
@@ -317,7 +324,7 @@ pub(crate) struct Moteur<D> {
 
 impl<D: 'static> Moteur<D> {
     pub(crate) fn new(fenetre: Window<D>, doc: D) -> Self {
-        Moteur { fenetre, doc, menu_ouvert: None, sous_menu: None, actions: RefCell::new(vec![]), suites: Default::default(), prochaine_suite: 0 }
+        Moteur { fenetre, doc, menu_ouvert: None, sous_menu: None, actions: RefCell::new(vec![]), decoupages: RefCell::new(vec![]), suites: Default::default(), prochaine_suite: 0 }
     }
 
     fn titre(&self) -> String {
@@ -411,6 +418,32 @@ impl<D: 'static> Moteur<D> {
                     executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d));
                 }
             }
+            Msg::Resize(k, parts) => {
+                if let Some(s) = self.decoupages.borrow().get(k) {
+                    let mut s = s.borrow_mut();
+                    let n = s.children.len();
+                    if s.weights.len() < n {
+                        s.weights.resize(n, 1);
+                    }
+                    for (enfant, part) in parts {
+                        if let Some(w) = s.weights.get_mut(enfant) {
+                            *w = part;
+                        }
+                    }
+                }
+            }
+            Msg::ResizeEnd(k) => {
+                let s = self.decoupages.borrow().get(k).cloned();
+                if let Some(s) = s {
+                    let (f, parts) = {
+                        let s = s.borrow();
+                        (s.sur_redim.clone(), s.weights.clone())
+                    };
+                    if let Some(f) = f {
+                        f(&mut self.doc, &parts);
+                    }
+                }
+            }
             Msg::Fermeture => {
                 if let Some(f) = &self.fenetre.sur_fermeture {
                     executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d));
@@ -459,6 +492,7 @@ impl<D: 'static> Moteur<D> {
     pub(crate) fn vue(&self) -> Element<'_, Msg> {
         // Les actions de l'affichage precedent ne servent plus.
         self.actions.borrow_mut().clear();
+        self.decoupages.borrow_mut().clear();
         let (id, ecran) = &self.fenetre.ecrans[self.ecran()];
         let (id, ecran): (&str, _) = (id, ecran.borrow());
         let mut menus = vec![];
@@ -476,7 +510,7 @@ impl<D: 'static> Moteur<D> {
             f(id, &mut p, &self.doc);
             page = page.push(p.into_element(PANEL_BG)).push(crate::horizontal_separator());
         }
-        let contenu: Vec<Element<'_, Msg>> = ecran.content.iter().filter_map(|n| self.place(n, id)).map(|(e, _, _)| e).collect();
+        let contenu: Vec<Element<'_, Msg>> = ecran.content.iter().filter_map(|n| self.place(n, id)).map(|(e, ..)| e).collect();
         page = page.push(column(contenu).height(Length::Fill));
         if let Some(f) = &ecran.statusbar {
             let mut p = Panel::new(&self.actions, true);
@@ -497,8 +531,10 @@ impl<D: 'static> Moteur<D> {
     }
 
     /// Une place de l'ecran : un panneau rempli, ou un decoupage ; avec la
-    /// largeur et la hauteur fixes demandees par le panneau. `None` : cache.
-    fn place(&self, n: &Node<D>, id: &str) -> Option<(Element<'_, Msg>, Option<f32>, Option<f32>)> {
+    /// largeur et la hauteur fixes, et la taille minimale, demandees par le
+    /// panneau. `None` : cache.
+    #[allow(clippy::type_complexity)]
+    fn place(&self, n: &Node<D>, id: &str) -> Option<(Element<'_, Msg>, Option<f32>, Option<f32>, Option<f32>)> {
         match n {
             Node::Panel(f) => {
                 let mut p = Panel::new(&self.actions, false);
@@ -506,14 +542,25 @@ impl<D: 'static> Moteur<D> {
                 if p.cache {
                     return None;
                 }
-                let (largeur, hauteur) = (p.largeur, p.hauteur);
-                Some((p.into_element(PANEL_BG), largeur, hauteur))
+                let (largeur, hauteur, min) = (p.largeur, p.hauteur, p.taille_min);
+                Some((p.into_element(PANEL_BG), largeur, hauteur, min))
             }
-            Node::Split(s) => {
-                let s = s.borrow();
+            Node::Split(rc) => {
+                let rang = {
+                    let mut d = self.decoupages.borrow_mut();
+                    d.push(rc.clone());
+                    d.len() - 1
+                };
+                let s = rc.borrow();
                 let mut parts: Vec<Element<'_, Msg>> = vec![];
+                let mut places: Vec<Place> = vec![];
                 for (k, enfant) in s.children.iter().enumerate() {
-                    let Some((e, largeur, hauteur)) = self.place(enfant, id) else { continue };
+                    let Some((e, largeur, hauteur, min)) = self.place(enfant, id) else { continue };
+                    let fixe = match s.direction {
+                        Direction::Horizontal => largeur.is_some(),
+                        Direction::Vertical => hauteur.is_some(),
+                    };
+                    places.push(Place { enfant: k, part: !fixe, min: min.unwrap_or(TAILLE_MIN) });
                     if !parts.is_empty() {
                         parts.push(match s.direction {
                             Direction::Horizontal => crate::vertical_separator(),
@@ -529,11 +576,11 @@ impl<D: 'static> Moteur<D> {
                 if parts.is_empty() {
                     return None;
                 }
-                let e = match s.direction {
+                let e: Element<'_, Msg> = match s.direction {
                     Direction::Horizontal => iced::widget::row(parts).height(Length::Fill).into(),
                     Direction::Vertical => iced::widget::column(parts).width(Length::Fill).into(),
                 };
-                Some((e, None, None))
+                Some((Poignees::new(e, s.direction, places, rang).into(), None, None, None))
             }
         }
     }
@@ -717,7 +764,7 @@ mod tests {
         assert_eq!(m.doc.compteur, 4);
         let ecran = m.fenetre.ecrans[0].1.clone();
         let ecran = ecran.borrow();
-        let (_, largeur, _) = m.place(&ecran.content[0], "a").unwrap();
+        let (_, largeur, ..) = m.place(&ecran.content[0], "a").unwrap();
         assert_eq!(largeur, None, "seul le second panneau reste : pas de largeur fixe");
     }
 
@@ -736,5 +783,88 @@ mod tests {
         let _ = m.vue();
         let _ = m.mise_a_jour(Msg::Action(0));
         assert_eq!(m.doc.compteur, 1);
+    }
+
+    /// Tire la bordure d'un decoupage a la souris : appuyer en `de`, aller en
+    /// `a`, lacher ; rend les messages emis par l'interface.
+    #[cfg(feature = "testing")]
+    fn tirer(m: &Moteur<Doc>, de: iced::Point, a: iced::Point) -> Vec<Msg> {
+        use iced::advanced::{Shell, clipboard, layout, widget::Tree};
+        use iced::{Event, Rectangle, Size, mouse};
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0)));
+        let mut vue = m.vue();
+        let mut arbre = Tree::new(&vue);
+        let taille = Size::new(800.0, 600.0);
+        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let zone = Rectangle::with_size(taille);
+        let mut messages = vec![];
+        let evenements = [
+            (de, mouse::Event::ButtonPressed(mouse::Button::Left)),
+            (a, mouse::Event::CursorMoved { position: a }),
+            (a, mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ];
+        for (p, e) in evenements {
+            let mut shell = Shell::new(&mut messages);
+            let _ = vue.as_widget_mut().on_event(
+                &mut arbre,
+                Event::Mouse(e),
+                layout::Layout::new(&racine),
+                mouse::Cursor::Available(p),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &zone,
+            );
+        }
+        messages
+    }
+
+    /// La bordure entre deux panneaux se tire : seules les deux voisines
+    /// changent, chacune garde sa taille minimale ; `on_resize` au lacher.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn la_bordure_d_un_splitter_se_tire() {
+        use iced::Point;
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let s = w.add_screen("a").add_splitter(Direction::Horizontal, [1, 1, 2]);
+        s.add_panel(|_, _: &mut Panel<Doc>, _| {});
+        s.add_panel(|_, p: &mut Panel<Doc>, _| p.set_min_size(100.0));
+        // La troisieme place est elle-meme decoupee (de haut en bas).
+        let bas = s.add_splitter(Direction::Vertical, [1, 1]);
+        bas.add_panel(|_, _: &mut Panel<Doc>, _| {});
+        bas.add_panel(|_, _: &mut Panel<Doc>, _| {});
+        s.on_resize(|d: &mut Doc, parts| d.titre = format!("{parts:?}"));
+        let mut m = Moteur::new(w, Doc::default());
+
+        // Places de 200, 200 et 400 px (moins les separateurs) : bordure vers x = 200.
+        let messages = tirer(&m, Point::new(200.0, 300.0), Point::new(300.0, 300.0));
+        assert!(matches!(messages.last(), Some(Msg::ResizeEnd(_))), "{messages:?}");
+        for msg in messages {
+            let _ = m.mise_a_jour(msg);
+        }
+        let parts = s.weights();
+        assert!((299..=301).contains(&parts[0]), "{parts:?}");
+        assert!((98..=100).contains(&parts[1]), "la voisine de droite perd ce que gagne la gauche : {parts:?}");
+        assert!((397..=400).contains(&parts[2]), "la troisieme ne bouge pas : {parts:?}");
+        assert_eq!(m.doc.titre, format!("{parts:?}"), "on_resize recoit les parts au lacher");
+
+        // Trop loin : la place du milieu garde ses 100 px minimum.
+        let messages = tirer(&m, Point::new(300.0, 300.0), Point::new(390.0, 300.0));
+        for msg in messages {
+            let _ = m.mise_a_jour(msg);
+        }
+        let parts = s.weights();
+        assert!((98..=100).contains(&parts[1]), "taille minimale : {parts:?}");
+
+        // Le decoupage imbrique se tire aussi (bordure vers y = 300, a droite).
+        let messages = tirer(&m, Point::new(600.0, 300.0), Point::new(600.0, 150.0));
+        for msg in messages {
+            let _ = m.mise_a_jour(msg);
+        }
+        let parts = bas.weights();
+        assert!((149..=151).contains(&parts[0]) && parts[1] > 440, "{parts:?}");
+
+        // Loin d'une bordure, rien ne se tire.
+        assert!(tirer(&m, Point::new(100.0, 300.0), Point::new(150.0, 300.0)).is_empty());
     }
 }
