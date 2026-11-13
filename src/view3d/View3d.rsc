@@ -1223,4 +1223,45 @@ mod tests {
         assert_eq!(vert(cache, 0..8), 8, "HiddenDashed sur le fond : plein");
         assert_eq!(vert(devant, milieu), 20, "HiddenDashed devant le cube : plein");
     }
+
+    #[test]
+    fn un_fantome_pose_sur_un_solide_ne_se_bat_pas_avec_lui() {
+        let mut v = View3d::new();
+        let solide = v.add_mesh(cube());
+        v.set_instance(solide, Instance { color: [0.5, 0.5, 0.5, 1.0], edges: false, ..Default::default() });
+        let fantome = v.add_mesh(cube());
+        v.set_instance(fantome, Instance { color: [1.0, 0.1, 0.1, 1.0], style: Style::Ghost(0.55), edges: false, ..Default::default() });
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        // Iso, de tres pres (l'oeil a un rayon du cube), et rasant.
+        for (nom, distance, pitch) in [("fantome_iso", 1.0, None), ("fantome_pres", 0.25, None), ("fantome_rasant", 1.0, Some(3.0))] {
+            v.set_view(StdView::Iso);
+            if let Some(p) = pitch {
+                v.camera.pitch = p;
+            }
+            v.camera.distance *= distance;
+            let image = match v.render(200, 150, None) {
+                Ok(i) => i,
+                Err(e) if e.contains("adaptateur") => {
+                    eprintln!("pas de GPU, test du rendu saute : {e}");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            image.save_png(dossier.join(format!("{nom}.png"))).unwrap();
+            // Tout pixel du cube est teinte de rouge : pas une tache grise.
+            let mut cube = 0;
+            for y in 0..image.height {
+                for x in 0..image.width {
+                    let [r, g, b, _] = image.pixel(x, y);
+                    if (r, g, b) == (0, 0, 0) {
+                        continue;
+                    }
+                    cube += 1;
+                    assert!(r as i32 > g as i32 + 15, "{nom} : pixel ({x}, {y}) sans le fantome : {:?}", [r, g, b]);
+                }
+            }
+            assert!(cube > 1000, "{nom} : le cube se voit");
+        }
+    }
 }

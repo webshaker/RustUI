@@ -1,4 +1,5 @@
 // Vue 3D de RustUI : faces (opaques puis translucides) et traits.
+// Profondeur en Z inverse : 1 tout pres, 0 au loin (comparaison GreaterEqual).
 //
 // Le groupe 0 (une seule uniforme, `Frame`) est le contrat d'une future
 // extension : son WGSL pourra declarer la meme structure.
@@ -63,8 +64,7 @@ struct FaceOut {
     @location(3) params: vec4<f32>,
 };
 
-@vertex
-fn vs_face(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>, inst: Instance) -> FaceOut {
+fn face(pos: vec3<f32>, normal: vec3<f32>, color: vec4<f32>, inst: Instance) -> FaceOut {
     let m = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
     let n = mat3x3<f32>(inst.n0.xyz, inst.n1.xyz, inst.n2.xyz);
     let w = m * vec4<f32>(pos, 1.0);
@@ -74,6 +74,26 @@ fn vs_face(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locatio
     o.normal = n * normal;
     o.color = color * inst.tint;
     o.params = inst.params;
+    return o;
+}
+
+@vertex
+fn vs_face(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>, inst: Instance) -> FaceOut {
+    return face(pos, normal, color, inst);
+}
+
+// Faces translucides (Ghost) : un peu vers l'oeil, pour gagner contre la face
+// opaque sur laquelle elles sont posees (moins que les traits, qui restent devant).
+@vertex
+fn vs_face_translucide(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>, inst: Instance) -> FaceOut {
+    var o = face(pos, normal, color, inst);
+    var w = o.world;
+    if frame.flags.z > 0.5 {
+        w = w - frame.forward.xyz * frame.flags.w * 0.5;
+    } else {
+        w = w + (frame.eye.xyz - w) * 0.001;
+    }
+    o.clip = frame.view_proj * vec4<f32>(w, 1.0);
     return o;
 }
 
@@ -110,8 +130,9 @@ struct TraitOut {
     @location(3) @interpolate(flat) motif: vec4<f32>,
 };
 
-// Axes infinis (params.w) : 1 au fond, 2 devant tout.
-const FOND: f32 = 0.999999;
+// Axes infinis (params.w) : 1 au fond, 2 devant tout. Z inverse : 1 tout
+// pres, 0 au loin.
+const FOND: f32 = 0.000001;
 
 @vertex
 fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: Instance) -> TraitOut {
@@ -127,7 +148,7 @@ fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: In
     var o: TraitOut;
     o.clip = frame.view_proj * vec4<f32>(w, 1.0);
     if inst.params.w > 1.5 {
-        o.clip.z = 0.0;
+        o.clip.z = o.clip.w;
     } else if inst.params.w > 0.5 {
         o.clip.z = o.clip.w * FOND;
     }
@@ -176,7 +197,7 @@ fn vs_repere(@location(0) centre: vec3<f32>, @location(1) coin: vec2<f32>, @loca
     let demi = params.x * frame.size.z / frame.size.xy;
     c = vec4<f32>(c.xy + coin * demi * c.w, c.z, c.w);
     if params.z > 0.5 {
-        c.z = 0.0;
+        c.z = c.w;
     }
     var o: RepereOut;
     o.clip = c;

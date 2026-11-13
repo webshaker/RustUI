@@ -5,7 +5,8 @@
 //! couche libre, axes, grille), puis faces translucides de la plus lointaine a
 //! la plus proche (sans ecrire la profondeur). Une future extension (voxels de
 //! ThermoSim) se placera entre les opaques et les translucides, avec le groupe
-//! 0 du shader et `DEPTH_FORMAT`.
+//! 0 du shader et `DEPTH_FORMAT` ; la profondeur est en Z inverse (1 tout
+//! pres, 0 au loin, effacee a 0, comparaison `GreaterEqual`).
 //!
 //! Pieges deja payes par ThermoSim, evites ici : le format de la cible vient
 //! d'iced (jamais ecrit en dur) ; la couleur est chargee (`LoadOp::Load`) ; le
@@ -28,7 +29,8 @@ use wgpu::util::DeviceExt;
 #[cfg(feature = "view3d")]
 use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MarkerShape, MeshId, OverlayLine, OverlayStyle, Style, View3d};
 
-/// Format de la profondeur (une extension y accorde son pipeline).
+/// Format de la profondeur (une extension y accorde son pipeline). Z inverse :
+/// 1 tout pres, 0 au loin ; comparer avec `GreaterEqual`.
 #[cfg(feature = "view3d")]
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -222,7 +224,7 @@ pub(crate) class Gpu {
         ];
         let traits_tampons = [tampon(std::mem::size_of::<SommetTrait>(), wgpu::VertexStepMode::Vertex, &TRAIT), instance];
 
-        let pipeline = |nom: &str, vs: &str, fs: &str, tampons: &[wgpu::VertexBufferLayout], topologie: wgpu::PrimitiveTopology, ecrit: bool, comparaison: wgpu::CompareFunction| {
+        let pipeline = |nom: &str, vs: &str, fs: &str, tampons: &[wgpu::VertexBufferLayout], topologie: wgpu::PrimitiveTopology, ecrit: bool, comparaison: wgpu::CompareFunction, biais: wgpu::DepthBiasState| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(nom),
                 layout: Some(&agencement),
@@ -233,7 +235,7 @@ pub(crate) class Gpu {
                     depth_write_enabled: ecrit,
                     depth_compare: comparaison,
                     stencil: Default::default(),
-                    bias: Default::default(),
+                    bias: biais,
                 }),
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
@@ -244,18 +246,23 @@ pub(crate) class Gpu {
                 multiview: None,
             })
         };
-        let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true, wgpu::CompareFunction::LessEqual);
-        let translucides = pipeline("view3d translucides", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::LessEqual);
-        let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true, wgpu::CompareFunction::LessEqual);
+        let sans_biais = wgpu::DepthBiasState::default();
+        let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true, wgpu::CompareFunction::GreaterEqual, sans_biais);
+        // Les translucides (Ghost) gagnent contre l'opaque sur lequel ils sont poses :
+        // avances vers l'oeil (vs_face_translucide), plus un biais selon la pente
+        // (angles rasants ; positif : Z inverse).
+        let devant = wgpu::DepthBiasState { constant: 0, slope_scale: 1.0, clamp: 0.0 };
+        let translucides = pipeline("view3d translucides", "vs_face_translucide", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, devant);
+        let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true, wgpu::CompareFunction::GreaterEqual, sans_biais);
         let reperes_tampons = [tampon(std::mem::size_of::<SommetRepere>(), wgpu::VertexStepMode::Vertex, &REPERE)];
-        let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::LessEqual);
+        let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, sans_biais);
         const DESSUS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4];
         let dessus_tampons = [tampon(std::mem::size_of::<SommetDessus>(), wgpu::VertexStepMode::Vertex, &DESSUS)];
-        let dessus = |nom: &str, fs: &str, comparaison| pipeline(nom, "vs_dessus", fs, &dessus_tampons, wgpu::PrimitiveTopology::LineList, false, comparaison);
+        let dessus = |nom: &str, fs: &str, comparaison| pipeline(nom, "vs_dessus", fs, &dessus_tampons, wgpu::PrimitiveTopology::LineList, false, comparaison, sans_biais);
         let dessus = [
             dessus("view3d dessus", "fs_dessus", wgpu::CompareFunction::Always),
-            dessus("view3d dessus visible", "fs_dessus", wgpu::CompareFunction::LessEqual),
-            dessus("view3d dessus cache", "fs_dessus_cache", wgpu::CompareFunction::Greater),
+            dessus("view3d dessus visible", "fs_dessus", wgpu::CompareFunction::GreaterEqual),
+            dessus("view3d dessus cache", "fs_dessus_cache", wgpu::CompareFunction::Less),
         ];
         Gpu {
             srgb: format.is_srgb(),
@@ -523,7 +530,7 @@ pub(crate) class Gpu {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: profondeur,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
                 stencil_ops: None,
             }),
             timestamp_writes: None,
