@@ -26,7 +26,7 @@ use iced::widget::shader::wgpu;
 use wgpu::util::DeviceExt;
 
 #[cfg(feature = "view3d")]
-use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MeshId, Style, View3d};
+use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MarkerShape, MeshId, Style, View3d};
 
 /// Format de la profondeur (une extension y accorde son pipeline).
 #[cfg(feature = "view3d")]
@@ -54,6 +54,8 @@ struct Uniforme {
     section: [f32; 4],
     cap: [f32; 4],
     flags: [f32; 4],
+    // La place en pixels physiques (largeur, hauteur), et l'echelle (pixels physiques par pixel logique).
+    taille: [f32; 4],
 }
 
 #[cfg(feature = "view3d")]
@@ -72,6 +74,18 @@ struct InstanceGpu {
 struct Sommet {
     position: [f32; 3],
     normale: [f32; 3],
+}
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SommetRepere {
+    centre: [f32; 3],
+    // Le coin du carre (-1 ou 1).
+    coin: [f32; 2],
+    couleur: [f32; 4],
+    // Taille (pixels logiques), rond, devant tout.
+    params: [f32; 4],
 }
 
 #[cfg(feature = "view3d")]
@@ -127,6 +141,7 @@ enum Appel {
     Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, instance: u32 },
     Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
     Traits { premier: u32, sommets: u32, instance: u32 },
+    Reperes { sommets: u32 },
 }
 
 /// Ce qu'il faut pour dessiner une vue : uniforme, instances, traits, appels.
@@ -136,6 +151,7 @@ struct Cible {
     groupe: wgpu::BindGroup,
     instances: Option<wgpu::Buffer>,
     traits: Option<wgpu::Buffer>,
+    reperes: Option<wgpu::Buffer>,
     appels: Vec<Appel>,
     /// Ou dessiner, en pixels physiques (x, y, largeur, hauteur).
     viewport: [f32; 4],
@@ -149,6 +165,7 @@ pub(crate) class Gpu {
     faces: wgpu::RenderPipeline,
     translucides: wgpu::RenderPipeline,
     traits: wgpu::RenderPipeline,
+    reperes: wgpu::RenderPipeline,
     maillages: HashMap<(u64, MeshId), MaillageGpu>,
     cibles: HashMap<u64, Cible>,
     profondeur: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -170,6 +187,7 @@ pub(crate) class Gpu {
         const SOMMET: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3];
         const COULEUR: [wgpu::VertexAttribute; 1] = wgpu::vertex_attr_array![2 => Float32x4];
         const TRAIT: [wgpu::VertexAttribute; 2] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x4];
+        const REPERE: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32x4, 3 => Float32x4];
         const INSTANCE: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4
@@ -212,12 +230,15 @@ pub(crate) class Gpu {
         let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true);
         let translucides = pipeline("view3d translucides", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false);
         let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true);
+        let reperes_tampons = [tampon(std::mem::size_of::<SommetRepere>(), wgpu::VertexStepMode::Vertex, &REPERE)];
+        let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false);
         Gpu {
             srgb: format.is_srgb(),
             disposition,
             faces,
             translucides,
             traits,
+            reperes,
             maillages: HashMap::new(),
             cibles: HashMap::new(),
             profondeur: None,
@@ -251,7 +272,7 @@ pub(crate) class Gpu {
 
     /// Charge ce qui a change et prepare les appels de la vue `cle`.
     /// `viewport` : sa place dans la cible, en pixels physiques.
-    pub(crate) fn preparer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, viewport: [f32; 4]) {
+    pub(crate) fn preparer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, viewport: [f32; 4], echelle: f32) {
         self.image += 1;
         let image = self.image;
         let aspect = viewport[2] / viewport[3].max(1.0);
@@ -359,6 +380,21 @@ pub(crate) class Gpu {
         appels.extend(traits);
         appels.extend(translucides.into_iter().map(|(_, a)| a));
 
+        // Les reperes, en dernier (ceux « devant tout » apres les autres) :
+        // deux triangles chacun, agrandis a l'ecran par le shader.
+        let mut reperes: Vec<SommetRepere> = vec![];
+        for dessus in [false, true] {
+            for m in vue.reperes.iter().filter(|m| m.on_top == dessus) {
+                let params = [m.size_px.max(1.0), if m.shape == MarkerShape::Circle { 1.0 } else { 0.0 }, if m.on_top { 1.0 } else { 0.0 }, 0.0];
+                for coin in [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+                    reperes.push(SommetRepere { centre: m.position, coin, couleur: m.color, params });
+                }
+            }
+        }
+        if !reperes.is_empty() {
+            appels.push(Appel::Reperes { sommets: reperes.len() as u32 });
+        }
+
         // L'uniforme.
         let (section, cap, coupe) = match vue.coupe {
             Some(p) => {
@@ -376,6 +412,7 @@ pub(crate) class Gpu {
             section,
             cap,
             flags: [coupe, if self.srgb { 1.0 } else { 0.0 }, if camera.ortho { 1.0 } else { 0.0 }, 0.004 * camera.demi_hauteur()],
+            taille: [viewport[2].max(1.0), viewport[3].max(1.0), echelle, 0.0],
         };
 
         if !self.cibles.contains_key(&cle) {
@@ -390,7 +427,7 @@ pub(crate) class Gpu {
                 layout: &self.disposition,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforme.as_entire_binding() }],
             });
-            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, appels: vec![], viewport, vu: image });
+            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, appels: vec![], viewport, vu: image });
         }
         let cible = self.cibles.get_mut(&cle).expect("cible creee");
         queue.write_buffer(&cible.uniforme, 0, bytemuck::bytes_of(&u));
@@ -399,6 +436,9 @@ pub(crate) class Gpu {
         });
         cible.traits = (!lignes.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d traits"), contents: bytemuck::cast_slice(&lignes), usage: wgpu::BufferUsages::VERTEX })
+        });
+        cible.reperes = (!reperes.is_empty()).then(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d reperes"), contents: bytemuck::cast_slice(&reperes), usage: wgpu::BufferUsages::VERTEX })
         });
         cible.appels = appels;
         cible.viewport = viewport;
@@ -438,7 +478,7 @@ pub(crate) class Gpu {
     }
 
     fn dessiner<'p>(&'p self, passe: &mut wgpu::RenderPass<'p>, c: &'p Cible) {
-        let Some(instances) = &c.instances else { return };
+        let instances = c.instances.as_ref();
         passe.set_bind_group(0, &c.groupe, &[]);
         for appel in &c.appels {
             match appel {
@@ -448,6 +488,7 @@ pub(crate) class Gpu {
                     passe.set_pipeline(if *passe_translucide { &self.translucides } else { &self.faces });
                     passe.set_vertex_buffer(0, mc.sommets.slice(..));
                     passe.set_vertex_buffer(1, mc.couleurs.slice(..));
+                    let Some(instances) = instances else { continue };
                     passe.set_vertex_buffer(2, instances.slice(..));
                     passe.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
@@ -456,13 +497,21 @@ pub(crate) class Gpu {
                     let Some(a) = self.maillages.get(maillage).and_then(|g| g.aretes.as_ref()) else { continue };
                     passe.set_pipeline(&self.traits);
                     passe.set_vertex_buffer(0, a.tampon.slice(..));
+                    let Some(instances) = instances else { continue };
                     passe.set_vertex_buffer(1, instances.slice(..));
                     passe.draw(0..*sommets, *instance..*instance + 1);
+                }
+                Appel::Reperes { sommets } => {
+                    let Some(r) = &c.reperes else { continue };
+                    passe.set_pipeline(&self.reperes);
+                    passe.set_vertex_buffer(0, r.slice(..));
+                    passe.draw(0..*sommets, 0..1);
                 }
                 Appel::Traits { premier, sommets, instance } => {
                     let Some(t) = &c.traits else { continue };
                     passe.set_pipeline(&self.traits);
                     passe.set_vertex_buffer(0, t.slice(..));
+                    let Some(instances) = instances else { continue };
                     passe.set_vertex_buffer(1, instances.slice(..));
                     passe.draw(*premier..*premier + *sommets, *instance..*instance + 1);
                 }
@@ -507,7 +556,7 @@ pub(crate) class Gpu {
         let cible = texture.create_view(&Default::default());
         gpu.profondeur(device, largeur, hauteur);
         let cle = u64::MAX - vue.id;
-        gpu.preparer(device, queue, vue, cle, [0.0, 0.0, largeur as f32, hauteur as f32]);
+        gpu.preparer(device, queue, vue, cle, [0.0, 0.0, largeur as f32, hauteur as f32], 1.0);
         let lin = |c: f32| c.clamp(0.0, 1.0).powf(2.2) as f64;
         let fond = wgpu::Color { r: lin(vue.fond[0]), g: lin(vue.fond[1]), b: lin(vue.fond[2]), a: vue.fond[3] as f64 };
 

@@ -19,6 +19,8 @@ struct Frame {
     cap: vec4<f32>,
     // x : coupe active ; y : cible sRGB ; z : orthographique ; w : recul des traits (ortho).
     flags: vec4<f32>,
+    // xy : la place en pixels physiques ; z : pixels physiques par pixel logique.
+    size: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -150,4 +152,54 @@ fn fs_trait(v: TraitOut) -> @location(0) vec4<f32> {
         discard;
     }
     return sortie(lineaire(v.color.rgb), v.color.a * v.params.z);
+}
+
+// Reperes (poignees) : un carre ou un rond de taille fixe a l'ecran.
+struct RepereOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) coin: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    // x : taille (pixels logiques) ; y : rond ; z : devant tout.
+    @location(2) @interpolate(flat) params: vec4<f32>,
+};
+
+@vertex
+fn vs_repere(@location(0) centre: vec3<f32>, @location(1) coin: vec2<f32>, @location(2) color: vec4<f32>, @location(3) params: vec4<f32>) -> RepereOut {
+    // Comme les traits : un peu vers l'oeil, pour passer devant la face qui le porte.
+    var w = centre;
+    if frame.flags.z > 0.5 {
+        w = w - frame.forward.xyz * frame.flags.w;
+    } else {
+        w = w + (frame.eye.xyz - w) * 0.002;
+    }
+    var c = frame.view_proj * vec4<f32>(w, 1.0);
+    let demi = params.x * frame.size.z / frame.size.xy;
+    c = vec4<f32>(c.xy + coin * demi * c.w, c.z, c.w);
+    if params.z > 0.5 {
+        c.z = 0.0;
+    }
+    var o: RepereOut;
+    o.clip = c;
+    o.coin = coin;
+    o.color = color;
+    o.params = params;
+    return o;
+}
+
+@fragment
+fn fs_repere(v: RepereOut) -> @location(0) vec4<f32> {
+    var d = max(abs(v.coin.x), abs(v.coin.y));
+    if v.params.y > 0.5 {
+        d = length(v.coin);
+    }
+    if d > 1.0 {
+        discard;
+    }
+    // Un liseré sombre d'un pixel, pour se voir sur toutes les faces.
+    let bord = 1.0 - 2.0 / max(v.params.x * frame.size.z, 2.0);
+    var c = lineaire(v.color.rgb);
+    if d > bord {
+        c = c * 0.2;
+    }
+    return sortie(c, v.color.a);
 }

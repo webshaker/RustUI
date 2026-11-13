@@ -185,6 +185,39 @@ pub enum DragPhase {
     Cancel,
 }
 
+/// La forme d'un repere.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MarkerShape {
+    #[default]
+    Square,
+    Circle,
+}
+
+/// Un repere (une poignee) : un carre ou un rond plein, de taille fixe a
+/// l'ecran a tout zoom, avec un liseré sombre. Designe avant les maillages
+/// (`Hit::marker`), a quelques pixels pres.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Marker {
+    pub position: [f32; 3],
+    /// Cote (ou diametre), en pixels.
+    pub size_px: f32,
+    pub color: [f32; 4],
+    pub shape: MarkerShape,
+    /// Rendu dans `Hit::marker`.
+    pub tag: u64,
+    /// Devant tout ; sinon cache par le modele (et pas designe la ou il est cache).
+    pub on_top: bool,
+}
+
+#[cfg(feature = "view3d")]
+impl Default for Marker {
+    fn default() -> Self {
+        Marker { position: [0.0; 3], size_px: 8.0, color: [1.0, 1.0, 1.0, 1.0], shape: MarkerShape::Square, tag: 0, on_top: false }
+    }
+}
+
 /// Ce que designe un rayon.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -199,6 +232,11 @@ pub struct Hit {
     pub normal: [f32; 3],
     /// Distance le long du rayon.
     pub distance: f32,
+    /// L'etiquette du repere designe (`set_markers`), designe avant les
+    /// maillages : `point` est alors le repere ; `mesh`, `tag`, `triangle`,
+    /// `normal` : le maillage sous le curseur s'il y en a un, sinon
+    /// `MeshId(0)` (qui ne designe aucun maillage), 0, `usize::MAX`, vers l'oeil.
+    pub marker: Option<u64>,
 }
 
 /// Ce qui arrive dans une vue affichee (`Panel::add_view3d`).
@@ -273,6 +311,7 @@ pub class View3d {
     pub(crate) maillages: BTreeMap<MeshId, Maillage>,
     prochain: u64,
     pub(crate) lignes: Arc<Vec<Line>>,
+    pub(crate) reperes: Arc<Vec<Marker>>,
     pub(crate) axes: bool,
     pub(crate) style_axes: AxesStyle,
     pub(crate) grille: Option<f32>,
@@ -290,6 +329,7 @@ pub class View3d {
             maillages: BTreeMap::new(),
             prochain: 1,
             lignes: Arc::new(vec![]),
+            reperes: Arc::new(vec![]),
             axes: false,
             style_axes: AxesStyle::Gizmo,
             grille: None,
@@ -375,6 +415,15 @@ pub class View3d {
     /// La couche de traits libres (boites, constructions...).
     pub fn set_lines(&mut self, lines: Vec<Line>) {
         self.lignes = Arc::new(lines);
+    }
+
+    /// Les reperes (poignees) a dessiner, remplacant les precedents.
+    pub fn set_markers(&mut self, markers: Vec<Marker>) {
+        self.reperes = Arc::new(markers);
+    }
+
+    pub fn markers(&self) -> &[Marker] {
+        &self.reperes
     }
 
     /// Les axes X (rouge), Y (vert), Z (bleu) a l'origine (voir `set_axes_style`).
@@ -476,7 +525,61 @@ pub class View3d {
     /// vue par la camera (le meme calcul que la souris).
     pub fn pick(&self, x: f32, y: f32, width: f32, height: f32) -> Option<Hit> {
         let (o, d) = self.rayon(x, y, width, height);
-        self.lancer(o, d)
+        let maillage = self.lancer(o, d);
+        let Some(repere) = self.repere_sous(x, y, width, height, o, d, maillage.map(|h| h.distance)) else { return maillage };
+        let distance = (Vec3::from(repere.position) - o).dot(d);
+        Some(match maillage {
+            Some(h) => Hit { point: repere.position, distance, marker: Some(repere.tag), ..h },
+            None => Hit {
+                mesh: MeshId(0),
+                tag: 0,
+                triangle: usize::MAX,
+                point: repere.position,
+                normal: (-d).into(),
+                distance,
+                marker: Some(repere.tag),
+            },
+        })
+    }
+
+    /// Le repere sous le pixel (`x`, `y`), a `TOLERANCE` pixels pres : le plus
+    /// proche du curseur. Un repere qui n'est pas « devant tout » ne compte pas
+    /// la ou le maillage touche (a la distance `devant`) le cache.
+    #[allow(clippy::too_many_arguments)]
+    fn repere_sous(&self, x: f32, y: f32, l: f32, h: f32, o: Vec3, d: Vec3, devant: Option<f32>) -> Option<Marker> {
+        const TOLERANCE: f32 = 3.0;
+        if self.reperes.is_empty() {
+            return None;
+        }
+        let (centre, rayon) = self.sphere();
+        let vue_proj = self.camera.projection(l.max(1.0) / h.max(1.0), centre, rayon) * self.camera.vue();
+        let mut meilleur: Option<(f32, Marker)> = None;
+        for m in self.reperes.iter() {
+            let p = Vec3::from(m.position);
+            let c = vue_proj * p.extend(1.0);
+            if c.w <= 0.0 {
+                continue;
+            }
+            let (sx, sy) = ((c.x / c.w + 1.0) * 0.5 * l, (1.0 - c.y / c.w) * 0.5 * h);
+            let (dx, dy) = ((sx - x).abs(), (sy - y).abs());
+            let demi = m.size_px * 0.5 + TOLERANCE;
+            let ecart = if m.shape == MarkerShape::Circle { (dx * dx + dy * dy).sqrt() } else { dx.max(dy) };
+            if ecart > demi {
+                continue;
+            }
+            if !m.on_top
+                && let Some(t) = devant
+            {
+                let t_repere = (p - o).dot(d);
+                if t < t_repere - (0.01 * t_repere.abs() + 1e-4 * rayon) {
+                    continue;
+                }
+            }
+            if meilleur.is_none_or(|(e, _)| ecart < e) {
+                meilleur = Some((ecart, *m));
+            }
+        }
+        meilleur.map(|(_, m)| m)
     }
 
     /// Dessine la scene hors fenetre, `width` x `height` pixels. `view` :
@@ -688,7 +791,7 @@ pub class View3d {
                     continue;
                 }
                 let normale = (normales * (b - a).cross(c - a)).normalize_or_zero();
-                meilleur = Some(Hit { mesh: *id, tag: m.etiquette, triangle: t, point: p.into(), normal: normale.into(), distance: s });
+                meilleur = Some(Hit { mesh: *id, tag: m.etiquette, triangle: t, point: p.into(), normal: normale.into(), distance: s, marker: None });
             }
         }
         meilleur
@@ -946,5 +1049,62 @@ mod tests {
                 assert!(r == g && g == b, "{nom} : l'origine est cachee par le cube : {:?}", [r, g, b]);
             }
         }
+    }
+
+    #[test]
+    fn reperes_de_taille_fixe_caches_ou_devant_tout() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance { color: [0.5, 0.5, 0.5, 1.0], edges: false, ..Default::default() });
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.set_view(StdView::Iso);
+        let (l, h) = (160u32, 120u32);
+        let ecran = |v: &View3d, p: [f32; 3]| {
+            let (c, r) = v.sphere();
+            let q = (v.camera.projection(l as f32 / h as f32, c, r) * v.camera.vue()).project_point3(Vec3::from(p));
+            (((q.x + 1.0) * 0.5 * l as f32) as u32, ((1.0 - q.y) * 0.5 * h as f32) as u32)
+        };
+        let rouge = [1.0, 0.0, 0.0, 1.0];
+        let visible = Marker { position: [1.0, 1.0, 1.0], size_px: 10.0, color: rouge, tag: 1, ..Default::default() };
+        // Le coin du fond, derriere le cube.
+        let cache = Marker { position: [-1.0, 1.0, -1.0], size_px: 10.0, color: rouge, tag: 2, shape: MarkerShape::Circle, ..Default::default() };
+        v.set_markers(vec![visible, cache]);
+        let image = match v.render(l, h, None) {
+            Ok(i) => i,
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test du rendu saute : {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        image.save_png(dossier.join("reperes.png")).unwrap();
+        let rougeur = |i: &Image| (0..i.height).flat_map(|y| (0..i.width).map(move |x| (x, y))).filter(|&(x, y)| i.pixel(x, y)[0] > 200 && i.pixel(x, y)[1] < 60).count();
+        let (x, y) = ecran(&v, visible.position);
+        assert_eq!(image.pixel(x, y)[0], 255, "le repere visible est dessine");
+        let (cx, cy) = ecran(&v, cache.position);
+        assert!(image.pixel(cx, cy)[0] < 200, "le repere cache ne se voit pas");
+        let surface = rougeur(&image);
+        assert!((40..=100).contains(&surface), "10 x 10 pixels, dont le liseré sombre : {surface}");
+        // La designation : le repere d'abord, a quelques pixels pres ; pas celui qui est cache.
+        let hit = v.pick(x as f32 + 0.5 + 6.0, y as f32 + 0.5, l as f32, h as f32).expect("repere");
+        assert_eq!((hit.marker, hit.point), (Some(1), visible.position));
+        assert_eq!(v.pick(cx as f32 + 0.5, cy as f32 + 0.5, l as f32, h as f32).and_then(|h| h.marker), None);
+
+        // Devant tout : il se voit et se designe a travers le cube.
+        v.set_markers(vec![Marker { on_top: true, ..cache }]);
+        let image = v.render(l, h, None).unwrap();
+        assert!(image.pixel(cx, cy)[0] > 200, "devant tout");
+        assert_eq!(v.pick(cx as f32 + 0.5, cy as f32 + 0.5, l as f32, h as f32).and_then(|h| h.marker), Some(2));
+        // De plus loin, la meme taille a l'ecran.
+        v.set_markers(vec![visible]);
+        v.camera.distance *= 3.0;
+        let image = v.render(l, h, None).unwrap();
+        let loin = rougeur(&image);
+        assert!(loin.abs_diff(surface) <= 10, "taille fixe a tout zoom : {loin} et {surface}");
+        // Sans maillage dessous.
+        v.clear();
+        let hit = v.pick(ecran(&v, visible.position).0 as f32 + 0.5, ecran(&v, visible.position).1 as f32 + 0.5, l as f32, h as f32).expect("repere seul");
+        assert_eq!((hit.mesh, hit.marker), (MeshId(0), Some(1)));
     }
 }

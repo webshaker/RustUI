@@ -67,7 +67,7 @@ struct Glisse {
 pub(crate) struct Etat3d {
     glisse: Option<Glisse>,
     touches: keyboard::Modifiers,
-    survol: Option<(MeshId, usize)>,
+    survol: Option<(MeshId, usize, Option<u64>)>,
     /// Le dernier clic du milieu, pour le double clic.
     clic_milieu: Option<(Instant, Point)>,
 }
@@ -240,7 +240,7 @@ pub(crate) class Programme {
                     if self.vue.survol || self.vue.pointeur {
                         let hit = self.vue.pick(local.x, local.y, bounds.width, bounds.height);
                         let mut sortie = None;
-                        let cle = hit.as_ref().map(|h| (h.mesh, h.triangle));
+                        let cle = hit.as_ref().map(|h| (h.mesh, h.triangle, h.marker));
                         if self.vue.survol && cle != etat.survol {
                             etat.survol = cle;
                             sortie = Some(Sortie::Event(View3dEvent::Hovered(hit)));
@@ -350,7 +350,7 @@ pub(crate) class Primitif {
             let taille = viewport.physical_size();
             gpu.profondeur(device, taille.width, taille.height);
             let s = viewport.scale_factor() as f32;
-            gpu.preparer(device, queue, &self.vue, self.vue.id, [bounds.x * s, bounds.y * s, bounds.width * s, bounds.height * s]);
+            gpu.preparer(device, queue, &self.vue, self.vue.id, [bounds.x * s, bounds.y * s, bounds.width * s, bounds.height * s], s);
         }
 
         fn render(&self, encoder: &mut wgpu::CommandEncoder, storage: &shader::Storage, target: &wgpu::TextureView, clip_bounds: &Rectangle<u32>) {
