@@ -910,4 +910,24 @@ mod rendu {
         let p = rendre(&vue);
         assert!(proche(pixel(&p, 50.0, y), fond, 2), "sans echelle");
     }
+
+    /// Le cas de Bool3D : un cadrage en attente, puis des formes larges,
+    /// remplies et cernees. Tout est dessine, d'un bout a l'autre.
+    #[test]
+    fn cadrage_en_attente_puis_formes() {
+        let mut vue = View2d::new();
+        vue.fit_box([-50.0, -50.0], [50.0, 50.0]);
+        let ovale: Vec<[f64; 2]> = (0..96).map(|k| {
+            let a = k as f64 / 96.0 * std::f64::consts::TAU;
+            [20.0 + 25.0 * a.cos(), 15.0 + 15.0 * a.sin()]
+        }).collect();
+        vue.set_shapes(vec![Shape { id: 1, contours: vec![ovale], fill: [1.0, 0.0, 0.0, 1.0], stroke: [1.0, 1.0, 0.0, 1.0], stroke_width: 2.5, ..Default::default() }]);
+        let p = rendre(&vue);
+        for x in [-2.0, 10.0, 20.0, 30.0, 42.0] {
+            let [sx, sy] = vue.to_screen([x, 15.0], 400.0, 300.0);
+            assert!(proche(pixel(&p, sx, sy), [255, 0, 0, 255], 2), "x = {x} mm : {:?}", pixel(&p, sx, sy));
+        }
+        let [sx, sy] = vue.to_screen([45.0, 15.0], 400.0, 300.0);
+        assert!(pixel(&p, sx, sy)[1] > 200, "le contour au bout droit : {:?}", pixel(&p, sx, sy));
+    }
 }
