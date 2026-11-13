@@ -305,10 +305,15 @@ pub(crate) class Programme2d {
                 etat.cle_contenu.set(Some(cle));
                 etat.contenu.clear();
             }
-            let fond = etat.fond.draw(renderer, bounds.size(), |f| self.dessiner_fond(f, camera));
-            let contenu = etat.contenu.draw(renderer, bounds.size(), |f| self.dessiner_formes(f, camera));
-            let mut dessus = Frame::new(renderer, bounds.size());
-            self.dessiner_dessus(&mut dessus, camera);
+            // Le moteur logiciel d'iced (captures, tests) prend la zone de
+            // decoupe d'un dessin (0, 0, taille) sans la decaler a la place de la
+            // vue : un cadre allant de l'origine de la fenetre au coin bas droit
+            // de la vue la couvre quand meme. Le calque de `element` rogne.
+            let cadre = Size::new(bounds.x.max(0.0) + l, bounds.y.max(0.0) + h);
+            let fond = etat.fond.draw(renderer, cadre, |f| self.dessiner_fond(f, camera, l, h));
+            let contenu = etat.contenu.draw(renderer, cadre, |f| self.dessiner_formes(f, camera, l, h));
+            let mut dessus = Frame::new(renderer, cadre);
+            self.dessiner_dessus(&mut dessus, camera, l, h);
             vec![fond, contenu, dessus.into_geometry()]
         }
 
@@ -330,9 +335,8 @@ pub(crate) class Programme2d {
     }
 
     /// Le fond, la grille et les axes.
-    fn dessiner_fond(&self, f: &mut Frame, camera: Camera2d) {
-        let (l, h) = (f.width(), f.height());
-        f.fill_rectangle(Point::ORIGIN, f.size(), couleur(self.vue.fond));
+    fn dessiner_fond(&self, f: &mut Frame, camera: Camera2d, l: f32, h: f32) {
+        f.fill_rectangle(Point::ORIGIN, Size::new(l, h), couleur(self.vue.fond));
         let encre = |a: f32| self.encre(a);
         let haut_gauche = camera.to_world(0.0, 0.0, l, h);
         let bas_droite = camera.to_world(l, h, l, h);
@@ -389,8 +393,7 @@ pub(crate) class Programme2d {
     }
 
     /// Les formes, dans l'ordre.
-    fn dessiner_formes(&self, f: &mut Frame, camera: Camera2d) {
-        let (l, h) = (f.width(), f.height());
+    fn dessiner_formes(&self, f: &mut Frame, camera: Camera2d, l: f32, h: f32) {
         let ecran = |p: [f64; 2]| {
             let s = camera.to_screen(p, l, h);
             Point::new(s[0] as f32, s[1] as f32)
@@ -419,8 +422,7 @@ pub(crate) class Programme2d {
     }
 
     /// Les traits, les arcs, puis les reperes.
-    fn dessiner_dessus(&self, f: &mut Frame, camera: Camera2d) {
-        let (l, h) = (f.width(), f.height());
+    fn dessiner_dessus(&self, f: &mut Frame, camera: Camera2d, l: f32, h: f32) {
         let ecran = |p: [f64; 2]| {
             let s = camera.to_screen(p, l, h);
             Point::new(s[0] as f32, s[1] as f32)
@@ -477,7 +479,7 @@ pub(crate) class Programme2d {
             f.stroke(&chemin, Stroke::default().with_color(bord).with_width(1.0));
         }
         if self.vue.barre {
-            self.dessiner_echelle(f, camera);
+            self.dessiner_echelle(f, camera, h);
         }
     }
 
@@ -489,10 +491,10 @@ pub(crate) class Programme2d {
 
     /// L'echelle graphique en bas a gauche, cernee d'un halo de la couleur du
     /// fond pour se lire par-dessus les formes.
-    fn dessiner_echelle(&self, f: &mut Frame, camera: Camera2d) {
+    fn dessiner_echelle(&self, f: &mut Frame, camera: Camera2d, h: f32) {
         const MARGE: f32 = 12.0;
         let (_, px, texte) = barre_d_echelle(camera.scale);
-        let (x0, y) = (MARGE + 0.5, (f.height() - MARGE).floor() + 0.5);
+        let (x0, y) = (MARGE + 0.5, (h - MARGE).floor() + 0.5);
         let x1 = x0 + px.round();
         let regle = [(Point::new(x0, y), Point::new(x1, y)), (Point::new(x0, y - 5.0), Point::new(x0, y)), (Point::new(x1, y - 5.0), Point::new(x1, y))];
         let [r, g, b, _] = self.vue.fond;
@@ -929,5 +931,63 @@ mod rendu {
         }
         let [sx, sy] = vue.to_screen([45.0, 15.0], 400.0, 300.0);
         assert!(pixel(&p, sx, sy)[1] > 200, "le contour au bout droit : {:?}", pixel(&p, sx, sy));
+    }
+
+    /// La vue ne commence pas au bord de la fenetre (un panneau a sa gauche,
+    /// comme dans Bool3D) : formes et traits dessines jusqu'a son bord droit.
+    #[test]
+    fn vue_decalee_dans_la_fenetre() {
+        let mut vue = View2d::new();
+        vue.set_camera(Camera2d { center: [0.0, 0.0], scale: 4.0 });
+        vue.set_shapes(vec![Shape { id: 1, contours: vec![vec![[-40.0, -20.0], [90.0, -20.0], [90.0, 20.0], [-40.0, 20.0]]], fill: [1.0, 0.0, 0.0, 1.0], stroke: [1.0, 1.0, 0.0, 1.0], stroke_width: 2.5, ..Default::default() }]);
+        vue.set_overlay_lines(vec![OverlayLine { points: vec![[-40.0, 30.0], [90.0, 30.0]], color: [0.0, 1.0, 0.0, 1.0], width: 3.0, style: OverlayStyle::Dashed, ..Default::default() }]);
+        let (decalage, l, h) = (320.0f32, 800.0f32, 300.0f32);
+        let fenetre: Element<'_, Sortie2d> = iced::widget::row![iced::widget::Space::with_width(decalage), Programme2d::element(&vue)].into();
+        let p = crate::testing::capture::rendre(&fenetre, (decalage + l) as u32, h as u32);
+        if let Ok(d) = std::env::var("RUSTUI_CAPTURE") {
+            p.save_png(std::path::Path::new(&d).join("vue2d_decalee.png")).ok();
+        }
+        for x in [-30.0, 0.0, 50.0, 80.0] {
+            let [sx, sy] = vue.to_screen([x, 0.0], l, h);
+            assert!(proche(pixel(&p, decalage + sx, sy), [255, 0, 0, 255], 2), "forme a x = {x} mm : {:?}", pixel(&p, decalage + sx, sy));
+        }
+        let verts = (0..l as u32).filter(|x| { let [_, sy] = vue.to_screen([0.0, 30.0], l, h); pixel(&p, decalage + *x as f32 + 0.5, sy)[1] > 200 && pixel(&p, decalage + *x as f32 + 0.5, sy)[0] < 100 }).max();
+        let [fin, _] = vue.to_screen([90.0, 30.0], l, h);
+        assert!(verts.is_some_and(|x| x as f32 > fin - 12.0), "le pointille va jusqu'a {fin} : dernier pixel vert {verts:?}");
+    }
+
+    /// Comme dans Bool3D : une fenetre, un decoupage arbre | vue | code.
+    #[test]
+    fn vue_dans_un_decoupage_de_fenetre() {
+        use crate::{Direction, Window};
+        struct Doc {
+            plan: View2d,
+        }
+        let mut w: Window<Doc> = Window::new("essai", 1600.0, 950.0);
+        let ecran = w.add_screen("plan");
+        let decoupe = ecran.add_splitter(Direction::Horizontal, [2, 5, 3]);
+        decoupe.add_panel(|_, p, _| { p.add_text("arbre"); });
+        decoupe.add_panel(|_, p, d: &Doc| {
+            p.set_padding(0);
+            p.add_view2d(&d.plan, |d: &mut Doc| &mut d.plan, |_, _| {});
+        });
+        decoupe.add_panel(|_, p, _| { p.add_text("code"); });
+        let mut plan = View2d::new();
+        plan.fit_box([-50.0, -50.0], [50.0, 50.0]);
+        plan.set_shapes(vec![Shape { id: 1, contours: vec![vec![[-5.0, 0.0], [45.0, 0.0], [45.0, 30.0], [-5.0, 30.0]]], fill: [1.0, 0.0, 0.0, 1.0], stroke: [1.0, 1.0, 0.0, 1.0], stroke_width: 2.5, ..Default::default() }]);
+        plan.set_overlay_lines(vec![OverlayLine { points: vec![[0.0, 35.0], [40.0, 35.0]], color: [0.0, 1.0, 0.0, 1.0], width: 3.0, ..Default::default() }]);
+        let moteur = crate::screens::Moteur::new(w, Doc { plan });
+        let p = crate::testing::capture::rendre(&moteur.vue(), 1600, 950);
+        if let Ok(d) = std::env::var("RUSTUI_CAPTURE") {
+            p.save_png(std::path::Path::new(&d).join("vue2d_fenetre.png")).ok();
+        }
+        // La vue : sa place dans la fenetre, d'apres ses pixels rouges.
+        let rouges: Vec<u32> = (0..1600).filter(|x| (0..950).any(|y| proche(pixel(&p, *x as f32, y as f32), [255, 0, 0, 255], 2))).collect();
+        let (gauche, droite) = (*rouges.first().expect("forme dessinee"), *rouges.last().unwrap());
+        // 50 mm de large, plus de 400 px a cette echelle : pas coupee.
+        assert!(droite - gauche > 300, "forme de {gauche} a {droite}");
+        // Le trait par-dessus et l'axe X, jusqu'au bord droit de la vue.
+        let axe = (0..950).find(|y| pixel(&p, 1100.0, *y as f32)[0] > 150 && pixel(&p, 1100.0, *y as f32)[1] < 100);
+        assert!(axe.is_some(), "l'axe X rouge pres du bord droit : {:?}", (470..480).map(|y| pixel(&p, 1100.0, y as f32)).collect::<Vec<_>>());
     }
 }
