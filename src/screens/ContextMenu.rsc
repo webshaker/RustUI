@@ -1,0 +1,149 @@
+//! Le menu du clic droit d'une fenetre decrite par ecrans
+//! (`Window::add_context_menu`) : ses entrees, dont certaines cochees.
+//!
+//! ```ignore
+//! window.add_context_menu(
+//!     |d: &Doc| d.menu_objet,
+//!     |m: &mut ContextMenu<Doc>, d: &Doc| {
+//!         m.checked("Lisser", d.lisse, |d: &mut Doc| d.parametres = Some(Parametres::Lisser));
+//!         m.separator();
+//!         m.item("Supprimer", |d: &mut Doc| d.supprimer());
+//!         m.disabled("Exporter");
+//!     },
+//!     |d: &mut Doc| d.menu_objet = false,
+//! );
+//! ```
+
+use std::borrow::Cow;
+
+use iced::widget::{Space, button, container, row, text};
+use iced::{Border, Color, Element, Length, Point, Size};
+
+use crate::colors::*;
+import { Action, Actions, Msg, enregistrer } from "./Panel.rsc";
+
+/// Hauteur d'une entree : padding 7 + texte 13 + padding 7, plus l'espacement.
+const HAUTEUR_ITEM: f32 = 31.0;
+/// Hauteur d'un separateur : le trait et ses marges.
+const HAUTEUR_SEPARATEUR: f32 = 9.0;
+/// Cote de la case d'une entree cochable.
+const COTE: f32 = 12.0;
+
+/// Une ligne du menu.
+pub(crate) enum Entree {
+    /// `message` : `None` pour une entree grisee ; `coche` : `None` sans case.
+    Item { label: Cow<'static, str>, message: Option<Msg>, coche: Option<bool> },
+    Separateur,
+}
+
+/// Les entrees d'un menu contextuel, ajoutees dans l'ordre par la fonction
+/// de remplissage de `Window::add_context_menu`. Cliquer une entree lance
+/// son action (par `around_actions`), puis ferme le menu (`on_close`).
+pub class ContextMenu<'a, D> {
+    pub(crate) entrees: Vec<Entree>,
+    pub(crate) actions: &'a Actions<D>,
+    /// Le menu, dans la liste de la fenetre (`Msg::ContextItem`).
+    pub(crate) menu: usize,
+
+    pub(crate) fn new(actions: &'a Actions<D>, menu: usize) -> Self {
+        ContextMenu { entrees: vec![], actions, menu }
+    }
+
+    fn ajouter(&mut self, label: impl Into<Cow<'static, str>>, coche: Option<bool>, action: impl Fn(&mut D) + 'static) -> &mut Self {
+        let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
+        self.entrees.push(Entree::Item { label: label.into(), message: Some(Msg::ContextItem(self.menu, i)), coche });
+        self
+    }
+
+    /// Une entree ; `action` modifie les donnees.
+    pub fn item(&mut self, label: impl Into<Cow<'static, str>>, action: impl Fn(&mut D) + 'static) -> &mut Self {
+        self.ajouter(label, None, action)
+    }
+
+    /// Une entree avec une case, cochee si `checked` (par exemple un
+    /// traitement deja actif). Les entrees sans case s'alignent sur elle.
+    pub fn checked(&mut self, label: impl Into<Cow<'static, str>>, checked: bool, action: impl Fn(&mut D) + 'static) -> &mut Self {
+        self.ajouter(label, Some(checked), action)
+    }
+
+    /// Une entree grisee, sans action.
+    pub fn disabled(&mut self, label: impl Into<Cow<'static, str>>) -> &mut Self {
+        self.entrees.push(Entree::Item { label: label.into(), message: None, coche: None });
+        self
+    }
+
+    /// Un trait entre deux groupes d'entrees.
+    pub fn separator(&mut self) -> &mut Self {
+        self.entrees.push(Entree::Separateur);
+        self
+    }
+
+    /// Le calque du menu, pose en `position` dans une fenetre de `taille`.
+    pub(crate) fn element(self, position: Point, taille: Size) -> Element<'a, Msg> {
+        let cases = self.entrees.iter().any(|e| matches!(e, Entree::Item { coche: Some(_), .. }));
+        let mut hauteur = 0.0;
+        let lignes: Vec<Element<'a, Msg>> = self
+            .entrees
+            .into_iter()
+            .map(|e| match e {
+                Entree::Separateur => {
+                    hauteur += HAUTEUR_SEPARATEUR;
+                    container(container(Space::new(0, 0)).width(Length::Fill).height(1).style(|_| container::Style { background: Some(BORDER.into()), ..Default::default() }))
+                        .padding([4, 8])
+                        .into()
+                }
+                Entree::Item { label, message, coche } => {
+                    hauteur += HAUTEUR_ITEM;
+                    ligne(label, message, coche, cases)
+                }
+            })
+            .collect();
+        crate::context_menu::poser(position, taille, lignes, hauteur, Msg::ContextClose(self.menu), Some(Msg::Rien))
+    }
+}
+
+/// Une entree : la case (si une entree du menu en a une), puis le libelle.
+fn ligne<'a>(label: Cow<'static, str>, message: Option<Msg>, coche: Option<bool>, cases: bool) -> Element<'a, Msg> {
+    let actif = message.is_some();
+    let couleur = if actif { Color::WHITE } else { TEXT_MUTED };
+    let mut contenu = row![].spacing(8).align_y(iced::alignment::Vertical::Center);
+    if cases {
+        contenu = contenu.push(case(coche));
+    }
+    contenu = contenu.push(text(label.into_owned()).size(13).color(couleur));
+    let mut b = button(contenu).width(Length::Fill).padding([7, 16]).style(move |_theme, statut| button::Style {
+        background: Some(match statut {
+            button::Status::Hovered if actif => MENU_BG_HOVER,
+            _ => MENU_BG,
+        }
+        .into()),
+        text_color: couleur,
+        border: Border::default(),
+        ..Default::default()
+    });
+    if let Some(m) = message {
+        b = b.on_press(m);
+    }
+    b.into()
+}
+
+/// La case : vide, pleine (cochee), ou rien qu'une place reservee.
+fn case<'a>(coche: Option<bool>) -> Element<'a, Msg> {
+    let Some(coche) = coche else {
+        return Space::new(COTE, COTE).into();
+    };
+    let marque: Element<'a, Msg> = if coche {
+        container(Space::new(COTE - 6.0, COTE - 6.0))
+            .style(|_| container::Style { background: Some(GREEN.into()), border: Border { radius: 1.5.into(), ..Default::default() }, ..Default::default() })
+            .into()
+    } else {
+        Space::new(0, 0).into()
+    };
+    container(marque)
+        .width(COTE)
+        .height(COTE)
+        .center_x(COTE)
+        .center_y(COTE)
+        .style(|_| container::Style { border: Border { color: TEXT_SECONDARY, width: 1.0, radius: 2.0.into() }, ..Default::default() })
+        .into()
+}

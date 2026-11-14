@@ -41,6 +41,10 @@ pub enum Msg {
     Key(iced::keyboard::Key, iced::keyboard::Modifiers),
     Fichier(u64, Option<std::path::PathBuf>),
     Timer(usize),
+    /// Une entree du menu contextuel `0` : l'action `1`, puis la fermeture.
+    ContextItem(usize, usize),
+    /// Clic hors du menu contextuel `0` : sa fermeture.
+    ContextClose(usize),
     /// Une bordure de `Splitter` tiree : le decoupage (registre du moteur), et
     /// la nouvelle part de chaque place concernee (rang de la place, part).
     Resize(usize, Vec<(usize, u16)>),

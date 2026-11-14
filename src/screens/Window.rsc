@@ -26,6 +26,8 @@ import { Action, Actions, MenuBar, Msg, Panel, Payload } from "./Panel.rsc";
 import { Effet } from "./effects.rsc";
 import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
 import { Place, Poignees } from "./Poignees.rsc";
+import { ContextMenu } from "./ContextMenu.rsc";
+import { Pisteur } from "./Pisteur.rsc";
 
 /// Taille minimale d'une place quand on tire une bordure, sans `Panel::set_min_size`.
 const TAILLE_MIN: f32 = 40.0;
@@ -131,6 +133,9 @@ type Rappel<D> = Box<dyn Fn(&mut D)>;
 /// Enveloppe de toutes les actions (historique d'annulation, recalculs...).
 type Enveloppe<D> = Box<dyn Fn(&mut D, &mut dyn FnMut(&mut D))>;
 type Modales<D> = Vec<(Condition<D>, Fill<D>, f32)>;
+/// Les menus contextuels : quand, quoi y mettre, la fermeture.
+type RemplirContexte<D> = Box<dyn for<'a> Fn(&mut ContextMenu<'a, D>, &'a D)>;
+type MenusContextuels<D> = Vec<(Condition<D>, RemplirContexte<D>, Rappel<D>)>;
 type Minuteries<D> = Vec<(u64, Condition<D>, Box<dyn Fn(&mut D)>)>;
 /// Passerelle vers une interface a `Message` (le temps d'une migration).
 type Passerelle<D> = Box<dyn Fn(&mut D, Payload) -> Task<Msg>>;
@@ -150,6 +155,7 @@ pub class Window<D> {
     pub(crate) ecran_selon: Option<EcranSelon<D>>,
     pub(crate) raccourcis: Raccourcis<D>,
     pub(crate) modales: Modales<D>,
+    pub(crate) contextes: MenusContextuels<D>,
     pub(crate) minuteries: Minuteries<D>,
     pub(crate) sur_fermeture: Option<Rappel<D>>,
     pub(crate) passerelle: Option<Passerelle<D>>,
@@ -161,7 +167,7 @@ pub class Window<D> {
     pub fn new(title: impl Into<String>, width: f32, height: f32) -> Self {
         Self {
             titre: title.into(), titre_selon: None, largeur: width, hauteur: height, ecrans: vec![], affiche: 0, ecran_selon: None, raccourcis: vec![],
-            modales: vec![], minuteries: vec![], sur_fermeture: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None,
+            modales: vec![], contextes: vec![], minuteries: vec![], sur_fermeture: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None,
         }
     }
 
@@ -177,6 +183,17 @@ pub class Window<D> {
     /// modale remet la condition a faux pour la fermer.
     pub fn add_modal(&mut self, when: impl Fn(&D) -> bool + 'static, width: f32, fill: impl for<'a> Fn(&str, &mut Panel<'a, D>, &'a D) + 'static) {
         self.modales.push((Box::new(when), Rc::new(fill), width));
+    }
+
+    /// Un menu contextuel, ouvert tant que `when` est vrai, la ou etait la
+    /// souris quand `when` est devenu vrai (le clic droit qui a mis les
+    /// donnees a jour), rabattu dans la fenetre. `fill` y met ses entrees
+    /// (`item`, `checked`, `separator`, `disabled`). Cliquer une entree lance
+    /// son action (par `around_actions`), puis `on_close` ; un clic hors du
+    /// menu ou Escape appelle `on_close` seul (hors `around_actions`), qui
+    /// remet `when` a faux.
+    pub fn add_context_menu(&mut self, when: impl Fn(&D) -> bool + 'static, fill: impl for<'a> Fn(&mut ContextMenu<'a, D>, &'a D) + 'static, on_close: impl Fn(&mut D) + 'static) {
+        self.contextes.push((Box::new(when), Box::new(fill), Box::new(on_close)));
     }
 
     /// La croix de la fenetre appelle `action` au lieu de fermer ; elle
@@ -320,11 +337,37 @@ pub(crate) struct Moteur<D> {
     /// Suites des dialogues de fichier en cours (`Box<dyn Fn(&mut D, PathBuf)>`).
     suites: std::collections::HashMap<u64, Box<dyn std::any::Any>>,
     prochaine_suite: u64,
+    /// Ou est la souris, et la taille de la fenetre (retenues par `Pisteur`).
+    souris: Rc<std::cell::Cell<iced::Point>>,
+    taille: Rc<std::cell::Cell<iced::Size>>,
+    /// Ou s'est ouvert chaque menu contextuel (`None` : ferme).
+    ouverts: RefCell<Vec<Option<iced::Point>>>,
 }
 
 impl<D: 'static> Moteur<D> {
     pub(crate) fn new(fenetre: Window<D>, doc: D) -> Self {
-        Moteur { fenetre, doc, menu_ouvert: None, sous_menu: None, actions: RefCell::new(vec![]), decoupages: RefCell::new(vec![]), suites: Default::default(), prochaine_suite: 0 }
+        let taille = Rc::new(std::cell::Cell::new(iced::Size::new(fenetre.largeur, fenetre.hauteur)));
+        Moteur { fenetre, doc, menu_ouvert: None, sous_menu: None, actions: RefCell::new(vec![]), decoupages: RefCell::new(vec![]), suites: Default::default(), prochaine_suite: 0, souris: Default::default(), taille, ouverts: RefCell::new(vec![]) }
+    }
+
+    /// Ou est ouvert chaque menu contextuel : a la souris quand sa condition
+    /// devient vraie, puis la, tant qu'elle le reste.
+    fn contextes(&self) -> Vec<Option<iced::Point>> {
+        let mut ouverts = self.ouverts.borrow_mut();
+        ouverts.resize(self.fenetre.contextes.len(), None);
+        for ((quand, _, _), ou) in self.fenetre.contextes.iter().zip(ouverts.iter_mut()) {
+            *ou = quand(&self.doc).then(|| ou.unwrap_or_else(|| self.souris.get()));
+        }
+        ouverts.clone()
+    }
+
+    /// Ferme le menu contextuel `k` s'il est ouvert (`on_close`).
+    fn fermer_contexte(&mut self, k: usize) {
+        if let Some((quand, _, fermer)) = self.fenetre.contextes.get(k)
+            && quand(&self.doc)
+        {
+            fermer(&mut self.doc);
+        }
     }
 
     fn titre(&self) -> String {
@@ -349,6 +392,8 @@ impl<D: 'static> Moteur<D> {
 
     pub(crate) fn mise_a_jour(&mut self, m: Msg) -> Task<Msg> {
         let tache = self.traiter(m);
+        // Un menu contextuel qui vient de s'ouvrir retient la souris.
+        self.contextes();
         // Ce que les actions ont demande en plus (fichier, ecran, quitter...).
         Task::batch([tache, self.effets()])
     }
@@ -367,6 +412,13 @@ impl<D: 'static> Moteur<D> {
                 self.menu_ouvert = None;
                 self.sous_menu = None;
             }
+            Msg::ContextItem(k, i) => {
+                if let Some(Action::Simple(f)) = self.actions.borrow().get(i) {
+                    executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d));
+                }
+                self.fermer_contexte(k);
+            }
+            Msg::ContextClose(k) => self.fermer_contexte(k),
             Msg::Text(i, t) => {
                 if let Some(Action::Text(f)) = self.actions.borrow().get(i) {
                     executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d, t));
@@ -397,8 +449,11 @@ impl<D: 'static> Moteur<D> {
             }
             Msg::Key(touche, mods) => {
                 let echap = touche == Key::Named(Named::Escape);
+                let contexte = self.fenetre.contextes.iter().rposition(|(quand, _, _)| quand(&self.doc));
                 if echap && self.menu_ouvert.is_some() {
                     self.menu_ouvert = None;
+                } else if echap && let Some(k) = contexte {
+                    self.fermer_contexte(k);
                 } else if echap || !self.modale() {
                     // Les raccourcis de l'ecran, puis ceux de la fenetre.
                     let ecran = self.fenetre.ecrans[self.ecran()].1.clone();
@@ -532,7 +587,15 @@ impl<D: 'static> Moteur<D> {
                 couches = couches.push(crate::modal(p.into_content(), *largeur, Msg::Rien));
             }
         }
-        couches.into()
+        // Les menus contextuels, par-dessus tout.
+        for (k, ou) in self.contextes().into_iter().enumerate() {
+            if let Some(ou) = ou {
+                let mut m = ContextMenu::new(&self.actions, k);
+                (self.fenetre.contextes[k].1)(&mut m, &self.doc);
+                couches = couches.push(m.element(ou, self.taille.get()));
+            }
+        }
+        Pisteur::new(couches, self.souris.clone(), self.taille.clone()).into()
     }
 
     /// Une place de l'ecran : un panneau rempli, ou un decoupage ; avec la
@@ -905,5 +968,130 @@ mod tests {
         let clic = Sortie::Event(View3dEvent::Picked { hit: None, button: iced::mouse::Button::Left, modifiers: Modifiers::empty() });
         let _ = m.mise_a_jour(Msg::Event(1, Payload(std::sync::Arc::new(clic))));
         assert_eq!((m.doc.clics, m.doc.actions), (1, 1));
+    }
+
+    #[derive(Default)]
+    struct DocMenu {
+        ouvert: bool,
+        lisse: bool,
+        supprime: bool,
+        echap: u32,
+        fermetures: u32,
+        actions: u32,
+    }
+
+    /// Un moteur a menu contextuel, et les messages qu'emettent les
+    /// evenements souris envoyes a son affichage (800 x 600).
+    #[cfg(feature = "testing")]
+    fn souris(m: &Moteur<DocMenu>, evenements: &[(iced::Point, iced::mouse::Event)]) -> Vec<Msg> {
+        use iced::advanced::{Shell, clipboard, layout, widget::Tree};
+        use iced::{Event, Rectangle, Size, mouse};
+        let renderer = crate::testing::capture::moteur();
+        let mut vue = m.vue();
+        let mut arbre = Tree::new(&vue);
+        let taille = Size::new(800.0, 600.0);
+        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let mut messages = vec![];
+        for (p, e) in evenements {
+            let mut shell = Shell::new(&mut messages);
+            let _ = vue.as_widget_mut().on_event(&mut arbre, Event::Mouse(*e), layout::Layout::new(&racine), mouse::Cursor::Available(*p), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+        }
+        messages
+    }
+
+    /// Le menu s'ouvre la ou etait la souris, rabattu dans la fenetre ; une
+    /// entree lance son action (par `around_actions`) puis ferme ; un clic
+    /// dehors ou Escape ferme seulement.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn menu_contextuel_a_la_souris_avec_cases() {
+        use iced::Point;
+        use iced::mouse::{Button, Event as Souris};
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        w.add_screen("accueil").add_panel(|_, p: &mut Panel<DocMenu>, _| { p.add_text("vide"); });
+        w.add_shortcut("Escape", |d: &mut DocMenu| d.echap += 1);
+        w.around_actions(|d: &mut DocMenu, f| {
+            d.actions += 1;
+            f(d)
+        });
+        w.add_context_menu(
+            |d: &DocMenu| d.ouvert,
+            |m: &mut ContextMenu<DocMenu>, d: &DocMenu| {
+                m.checked("Lisser", d.lisse, |d: &mut DocMenu| d.lisse = !d.lisse).separator();
+                m.item("Supprimer", |d: &mut DocMenu| d.supprime = true);
+                m.disabled("Exporter");
+            },
+            |d: &mut DocMenu| {
+                d.ouvert = false;
+                d.fermetures += 1;
+            },
+        );
+        let mut m = Moteur::new(w, DocMenu::default());
+        let traiter = |m: &mut Moteur<DocMenu>, messages: Vec<Msg>| {
+            for msg in messages {
+                let _ = m.mise_a_jour(msg);
+            }
+        };
+        let ouvrir = |m: &mut Moteur<DocMenu>, p: Point| {
+            // La souris passe en `p`, puis l'application ouvre le menu (son clic droit).
+            let s = souris(m, &[(p, Souris::CursorMoved { position: p })]);
+            assert!(s.is_empty(), "{s:?}");
+            m.doc.ouvert = true;
+            let _ = m.mise_a_jour(Msg::Rien);
+        };
+
+        // Au coin bas-droit : rabattu (250 de large ; 3 entrees de 31 + un
+        // separateur de 9 + les marges 8 : 110 de haut).
+        ouvrir(&mut m, Point::new(790.0, 590.0));
+        // RUSTUI_CAPTURE=dossier : le menu en PNG, pour le regarder.
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            crate::testing::capture::rendre(&m.vue(), 800, 600).save_png(std::path::Path::new(&d).join("menu_contextuel.png")).unwrap();
+        }
+        assert_eq!(m.ouverts.borrow()[0], Some(Point::new(790.0, 590.0)));
+        let (x, y) = (800.0 - 250.0 - 4.0, 600.0 - 110.0 - 4.0);
+        // La souris bouge : le menu reste ou il s'est ouvert.
+        let s = souris(&m, &[(Point::new(100.0, 100.0), Souris::CursorMoved { position: Point::new(100.0, 100.0) })]);
+        assert!(s.is_empty());
+        assert_eq!(m.contextes()[0], Some(Point::new(790.0, 590.0)));
+
+        // La premiere entree (cochable) : action par around_actions, puis fermeture.
+        let premiere = Point::new(x + 60.0, y + 4.0 + 15.0);
+        let s = souris(&m, &[(premiere, Souris::ButtonPressed(Button::Left)), (premiere, Souris::ButtonReleased(Button::Left))]);
+        assert!(matches!(s.as_slice(), [Msg::ContextItem(0, _)]), "{s:?}");
+        traiter(&mut m, s);
+        assert!(m.doc.lisse && !m.doc.ouvert);
+        assert_eq!((m.doc.actions, m.doc.fermetures), (1, 1));
+        assert_eq!(m.contextes()[0], None);
+
+        // Rouvert ailleurs : a la nouvelle place. L'entree grisee ne fait rien.
+        ouvrir(&mut m, Point::new(100.0, 50.0));
+        let grisee = Point::new(160.0, 50.0 + 4.0 + 31.0 + 9.0 + 31.0 + 15.0);
+        // Le separateur non plus.
+        let trait_ = Point::new(160.0, 50.0 + 4.0 + 31.0 + 4.0);
+        let s = souris(&m, &[(trait_, Souris::ButtonPressed(Button::Left))]);
+        assert!(matches!(s.as_slice(), [Msg::Rien]), "{s:?}");
+        let s = souris(&m, &[(grisee, Souris::ButtonPressed(Button::Left)), (grisee, Souris::ButtonReleased(Button::Left))]);
+        assert!(matches!(s.as_slice(), [Msg::Rien]), "ni action ni fermeture : {s:?}");
+        let deuxieme = Point::new(160.0, 50.0 + 4.0 + 31.0 + 9.0 + 15.0);
+        let s = souris(&m, &[(deuxieme, Souris::ButtonPressed(Button::Left)), (deuxieme, Souris::ButtonReleased(Button::Left))]);
+        traiter(&mut m, s);
+        assert!(m.doc.supprime && !m.doc.ouvert);
+        assert_eq!((m.doc.actions, m.doc.fermetures), (2, 2));
+
+        // Un clic dehors : la fermeture seule, hors around_actions.
+        ouvrir(&mut m, Point::new(100.0, 50.0));
+        let dehors = Point::new(600.0, 400.0);
+        let s = souris(&m, &[(dehors, Souris::ButtonPressed(Button::Left))]);
+        assert!(matches!(s.as_slice(), [Msg::ContextClose(0)]), "{s:?}");
+        traiter(&mut m, s);
+        assert_eq!((m.doc.ouvert, m.doc.actions, m.doc.fermetures), (false, 2, 3));
+
+        // Escape ferme le menu, sans le raccourci Escape de la fenetre ; menu ferme : le raccourci.
+        ouvrir(&mut m, Point::new(100.0, 50.0));
+        let echap = || Msg::Key(Key::Named(Named::Escape), Modifiers::empty());
+        let _ = m.mise_a_jour(echap());
+        assert_eq!((m.doc.ouvert, m.doc.fermetures, m.doc.echap), (false, 4, 0));
+        let _ = m.mise_a_jour(echap());
+        assert_eq!(m.doc.echap, 1);
     }
 }

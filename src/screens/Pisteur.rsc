@@ -1,0 +1,89 @@
+//! Enveloppe toute la fenetre et retient, sans envoyer de message, ou est la
+//! souris et la taille de la fenetre : le menu contextuel s'ouvre la ou etait
+//! la souris quand sa condition est devenue vraie.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Operation, Tree};
+use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, event, mouse};
+
+import { Msg } from "./Panel.rsc";
+
+pub(crate) class Pisteur<'a, Theme, Renderer> {
+    contenu: Element<'a, Msg, Theme, Renderer>,
+    souris: Rc<Cell<Point>>,
+    taille: Rc<Cell<Size>>,
+
+    pub(crate) fn new(contenu: impl Into<Element<'a, Msg, Theme, Renderer>>, souris: Rc<Cell<Point>>, taille: Rc<Cell<Size>>) -> Self {
+        Pisteur { contenu: contenu.into(), souris, taille }
+    }
+
+    impl Widget<Msg, Theme, Renderer>
+    where
+        Renderer: iced::advanced::Renderer,
+    {
+        fn size(&self) -> Size<Length> {
+            self.contenu.as_widget().size()
+        }
+
+        fn size_hint(&self) -> Size<Length> {
+            self.contenu.as_widget().size_hint()
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            vec![Tree::new(&self.contenu)]
+        }
+
+        fn diff(&self, tree: &mut Tree) {
+            tree.diff_children(std::slice::from_ref(&self.contenu));
+        }
+
+        fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+            let noeud = self.contenu.as_widget().layout(&mut tree.children[0], renderer, limits);
+            self.taille.set(noeud.size());
+            noeud
+        }
+
+        fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+            self.contenu.as_widget().operate(&mut tree.children[0], layout, renderer, operation);
+        }
+
+        fn on_event(
+            &mut self,
+            tree: &mut Tree,
+            event: Event,
+            layout: Layout<'_>,
+            cursor: mouse::Cursor,
+            renderer: &Renderer,
+            clipboard: &mut dyn Clipboard,
+            shell: &mut Shell<'_, Msg>,
+            viewport: &Rectangle,
+        ) -> event::Status {
+            if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
+                self.souris.set(position);
+            }
+            self.contenu.as_widget_mut().on_event(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
+        }
+
+        fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
+            self.contenu.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        }
+
+        fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
+            self.contenu.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+        }
+
+        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
+            self.contenu.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, translation)
+        }
+    }
+}
+
+impl<'a, Theme: 'a, Renderer: iced::advanced::Renderer + 'a> From<Pisteur<'a, Theme, Renderer>> for Element<'a, Msg, Theme, Renderer> {
+    fn from(p: Pisteur<'a, Theme, Renderer>) -> Self {
+        Element::new(p)
+    }
+}

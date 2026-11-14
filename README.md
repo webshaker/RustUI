@@ -64,7 +64,7 @@ Chaque `add_*` rend l'élément, qui se règle en chaîne (`.color()`,
 
 | | |
 |---|---|
-| `Window` | `add_screen`, `show`, `set_icon` (RGBA), `set_icon_file` (option `image`), `screen_from` (l'écran affiché suit les données), `title_from`, `add_shortcut`, `add_modal`, `add_timer` (option `tokio`), `around_actions` (toute action passe par là : historique d'annulation, recalculs), `on_close`, `run` |
+| `Window` | `add_screen`, `show`, `set_icon` (RGBA), `set_icon_file` (option `image`), `screen_from` (l'écran affiché suit les données), `title_from`, `add_shortcut`, `add_modal`, `add_context_menu` (clic droit : ouvert à la souris tant qu'une condition est vraie ; `ContextMenu` : `item`, `checked`, `separator`, `disabled` ; `on_close` au clic dehors ou Escape), `add_timer` (option `tokio`), `around_actions` (toute action passe par là : historique d'annulation, recalculs), `on_close`, `run` |
 | `Screen` | `add_menu`, `add_toolbar`, `add_statusbar`, `add_panel`, `add_splitter`, `add_shortcut` |
 | `Splitter` | `add_panel`, `add_splitter` ; les bordures se tirent à la souris (seules les deux voisines changent) — `weights`, `set_weights`, `on_resize` (noter les parts au lâcher, pour les retrouver au lancement suivant) |
 | `Panel` : textes | `add_text`, `add_title`, `add_section`, `add_note`, `add_line` (libellé / valeur) |

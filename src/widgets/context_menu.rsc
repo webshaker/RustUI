@@ -35,14 +35,30 @@ pub fn context_menu<'a, Message: Clone + 'a>(
     items: Vec<MenuItem<Message>>,
     fermer: Message,
 ) -> Element<'a, Message> {
-    let hauteur = 8.0 + items.len() as f32 * HAUTEUR_ITEM;
+    let hauteur = items.len() as f32 * HAUTEUR_ITEM;
+    let boutons: Vec<Element<'a, Message>> =
+        items.iter().map(|item| item_button(item, [7, 16])).collect();
+    poser(position, taille_fenetre, boutons, hauteur, fermer, None)
+}
+
+/// La boite des `lignes` (hauteur totale `hauteur`, sans les marges) posee
+/// en `position`, rabattue dans la fenetre, et le fond qui ferme. Partage avec
+/// le menu contextuel des ecrans (`Window::add_context_menu`).
+pub(crate) fn poser<'a, Message: Clone + 'a>(
+    position: Point,
+    taille_fenetre: iced::Size,
+    lignes: Vec<Element<'a, Message>>,
+    hauteur: f32,
+    fermer: Message,
+    // Un clic dans la boite hors des entrees actives (grisee, separateur,
+    // marge) : ce message, au lieu de fermer. `None` : il ferme.
+    rien: Option<Message>,
+) -> Element<'a, Message> {
+    let hauteur = 8.0 + hauteur;
     let x = position.x.min((taille_fenetre.width - LARGEUR - 4.0).max(0.0)).max(0.0);
     let y = position.y.min((taille_fenetre.height - hauteur - 4.0).max(0.0)).max(0.0);
 
-    let boutons: Vec<Element<'a, Message>> =
-        items.iter().map(|item| item_button(item, [7, 16])).collect();
-
-    let boite = container(column(boutons).padding(4))
+    let boite = container(column(lignes).padding(4))
         .width(LARGEUR)
         .style(|_| Style {
             background: Some(MENU_BG.into()),
@@ -54,6 +70,10 @@ pub fn context_menu<'a, Message: Clone + 'a>(
             ..Default::default()
         });
 
+    let boite: Element<'a, Message> = match rien {
+        Some(rien) => mouse_area(boite).on_press(rien.clone()).on_right_press(rien).into(),
+        None => boite.into(),
+    };
     let positionne = container(boite).padding(Padding {
         top: y,
         left: x,
