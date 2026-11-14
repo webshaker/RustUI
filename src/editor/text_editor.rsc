@@ -1045,13 +1045,28 @@ where
 
     fn mouse_interaction(
         &self,
-        _state: &widget::Tree,
+        tree: &widget::Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
+
+        // Sur la barre horizontale, ou en la glissant : la fleche.
+        if self.wrapping == Wrapping::None {
+            let state = tree.state.downcast_ref::<State<Highlighter>>();
+            if state.barre.is_some() {
+                return mouse::Interaction::default();
+            }
+            let text_bounds = layout.bounds().shrink(self.padding);
+            let contenu = largeur_contenu(self.content.0.borrow().editor.buffer());
+            if let (Some(p), Some((piste, _))) = (cursor.position(), barre_h(text_bounds, contenu, state.defile_h.get()))
+                && piste.contains(p)
+            {
+                return mouse::Interaction::default();
+            }
+        }
 
         if cursor.is_over(layout.bounds()) {
             if is_disabled {
@@ -1612,5 +1627,36 @@ mod tests {
         let (_, pouce) = barre_h(zone, contenu, contenu - 100.0).unwrap();
         assert!((pouce.x + pouce.width - 150.0).abs() < 0.01);
         assert!(barre_h(zone, 90.0, 0.0).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod curseur_souris {
+    use super::*;
+    use iced::Element;
+
+    #[test]
+    fn la_fleche_sur_la_barre_horizontale() {
+        let content = Content::with_text("gpio_set_level(PIN_LED, 1); /* une ligne bien plus longue que la zone visible */\nfin");
+        let editeur: Element<'_, ()> = TextEditor::new(&content).on_action(|_| ()).wrapping(Wrapping::None).height(100).into();
+        let renderer = crate::testing::capture::moteur();
+        let (mut arbre, racine) = crate::testing::capture::disposer(&editeur, &renderer, 200, 100);
+        let curseur = |arbre: &widget::Tree, x: f32, y: f32| {
+            editeur.as_widget().mouse_interaction(arbre, Layout::new(&racine), mouse::Cursor::Available(Point::new(x, y)), &Rectangle::with_size(Size::new(200.0, 100.0)), &renderer)
+        };
+        // La barre : les 6 derniers pixels au-dessus du bas de la zone de texte (marge 5).
+        assert_eq!(curseur(&arbre, 100.0, 30.0), mouse::Interaction::Text);
+        assert_eq!(curseur(&arbre, 100.0, 92.0), mouse::Interaction::default(), "sur la piste");
+        assert_eq!(curseur(&arbre, 20.0, 92.0), mouse::Interaction::default(), "sur le pouce");
+        // Pendant le glisser du pouce, meme hors de la barre.
+        arbre.state.downcast_mut::<State<highlighter::PlainText>>().barre = Some((20.0, 0.0));
+        assert_eq!(curseur(&arbre, 100.0, 30.0), mouse::Interaction::default());
+        arbre.state.downcast_mut::<State<highlighter::PlainText>>().barre = None;
+        // Une ligne courte : pas de barre, le caret partout.
+        let court = Content::with_text("court");
+        let editeur: Element<'_, ()> = TextEditor::new(&court).on_action(|_| ()).wrapping(Wrapping::None).height(100).into();
+        let (arbre, racine) = crate::testing::capture::disposer(&editeur, &renderer, 200, 100);
+        let i = editeur.as_widget().mouse_interaction(&arbre, Layout::new(&racine), mouse::Cursor::Available(Point::new(100.0, 92.0)), &Rectangle::with_size(Size::new(200.0, 100.0)), &renderer);
+        assert_eq!(i, mouse::Interaction::Text);
     }
 }

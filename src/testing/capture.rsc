@@ -19,12 +19,12 @@ use iced::advanced::widget::Tree;
 use iced::{Color, Element, Font, Pixels, Rectangle, Renderer, Size, Theme, mouse};
 
 #[cfg(feature = "testing")]
-fn moteur() -> Renderer {
+pub(crate) fn moteur() -> Renderer {
     Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0)))
 }
 
 #[cfg(feature = "testing")]
-fn disposer<M>(vue: &Element<'_, M>, renderer: &Renderer, largeur: u32, hauteur: u32) -> (Tree, layout::Node) {
+pub(crate) fn disposer<M>(vue: &Element<'_, M>, renderer: &Renderer, largeur: u32, hauteur: u32) -> (Tree, layout::Node) {
     let mut arbre = Tree::new(vue);
     let taille = Size::new(largeur as f32, hauteur as f32);
     let racine = vue.as_widget().layout(&mut arbre, renderer, &layout::Limits::new(Size::ZERO, taille));
