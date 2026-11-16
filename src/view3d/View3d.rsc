@@ -109,10 +109,12 @@ pub enum OverlayStyle {
     Dashed,
     /// Plein la ou il se voit, en pointille la ou le modele le cache.
     HiddenDashed,
+    /// Plein la ou il se voit, rien la ou le modele le cache (z-buffer).
+    Visible,
 }
 
 /// Un trait par-dessus le modele : cadre de la selection, rapporteur, guide
-/// d'axe. D'un pixel, hors coupe.
+/// d'axe. Hors coupe.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OverlayLine {
@@ -120,6 +122,18 @@ pub struct OverlayLine {
     pub b: [f32; 3],
     pub color: [f32; 4],
     pub style: OverlayStyle,
+    /// Epaisseur en pixels, constante a l'ecran quel que soit le zoom (1 par
+    /// defaut). Au-dela de 1, le trait est un ruban de deux triangles, qui
+    /// deborde d'une demi-epaisseur a chaque bout (les traits qui se suivent
+    /// se rejoignent aux coins).
+    pub width: f32,
+}
+
+#[cfg(feature = "view3d")]
+impl Default for OverlayLine {
+    fn default() -> Self {
+        OverlayLine { a: [0.0; 3], b: [0.0; 3], color: [1.0, 1.0, 1.0, 1.0], style: OverlayStyle::Solid, width: 1.0 }
+    }
 }
 
 /// Plan de coupe : ce qui est du cote de `normal` disparait. La matiere coupee
@@ -1227,7 +1241,7 @@ mod tests {
         v.set_view(StdView::Front);
         let (l, h) = (192u32, 96u32);
         // Front regarde vers +Y : y = 2, derriere le cube ; y = -2, devant.
-        let trait_a = |y: f32, z: f32, style| OverlayLine { a: [-3.0, y, z], b: [3.0, y, z], color: [0.0, 1.0, 0.0, 1.0], style };
+        let trait_a = |y: f32, z: f32, style| OverlayLine { a: [-3.0, y, z], b: [3.0, y, z], color: [0.0, 1.0, 0.0, 1.0], style, ..Default::default() };
         let ligne = |v: &View3d, z: f32| {
             let (c, r) = v.sphere();
             let q = (v.camera.projection(l as f32 / h as f32, c, r) * v.camera.vue()).project_point3(Vec3::new(0.0, 0.0, z));
@@ -1252,6 +1266,75 @@ mod tests {
         assert!((6..=14).contains(&n), "HiddenDashed derriere le cube : en pointille ({n} sur 20)");
         assert_eq!(vert(cache, 0..8), 8, "HiddenDashed sur le fond : plein");
         assert_eq!(vert(devant, milieu), 20, "HiddenDashed devant le cube : plein");
+    }
+
+    #[test]
+    fn traits_par_dessus_epais_d_epaisseur_constante_a_l_ecran() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance { color: [0.5, 0.5, 0.5, 1.0], edges: false, ..Default::default() });
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.camera.ortho = true;
+        v.set_view(StdView::Front);
+        let (l, h) = (192u32, 96u32);
+        let vert = [0.0, 1.0, 0.0, 1.0];
+        let rendre = |v: &View3d, nom: &str| match v.render(l, h, None) {
+            Ok(i) => {
+                i.save_png(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("target/view3d-tests/{nom}.png"))).unwrap();
+                Some(i)
+            }
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test du rendu saute : {e}");
+                None
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let ecran = |v: &View3d, p: [f32; 3]| {
+            let (c, r) = v.sphere();
+            let q = (v.camera.projection(l as f32 / h as f32, c, r) * v.camera.vue()).project_point3(Vec3::from(p));
+            (((q.x + 1.0) * 0.5 * l as f32) as u32, ((1.0 - q.y) * 0.5 * h as f32) as u32)
+        };
+        let est_vert = |i: &Image, x: u32, y: u32| i.pixel(x, y)[1] > 150 && i.pixel(x, y)[0] < 100;
+        // Epaisseur : les pixels verts d'une colonne, ou d'une ligne, autour d'un point.
+        let colonne = |i: &Image, x: u32, y: u32| (y.saturating_sub(10)..(y + 10).min(h)).filter(|&y| est_vert(i, x, y)).count();
+        let rangee = |i: &Image, x: u32, y: u32| (x.saturating_sub(10)..(x + 10).min(l)).filter(|&x| est_vert(i, x, y)).count();
+
+        // Y = 2 : derriere le cube. Un trait horizontal de 5 px et un vertical de 3 px.
+        let horizontal = OverlayLine { a: [-3.0, 2.0, 0.0], b: [3.0, 2.0, 0.0], color: vert, width: 5.0, ..Default::default() };
+        let vertical = OverlayLine { a: [1.6, 2.0, -0.8], b: [1.6, 2.0, 0.8], color: vert, width: 3.0, ..Default::default() };
+        v.set_overlay_lines(vec![horizontal, vertical]);
+        let Some(i) = rendre(&v, "traits_epais") else { return };
+        let (cx, cy) = ecran(&v, [0.0, 2.0, 0.0]);
+        let n = colonne(&i, cx, cy);
+        assert!((4..=6).contains(&n), "Solid de 5 px, devant le cube : {n}");
+        let (vx, vy) = ecran(&v, [1.6, 2.0, 0.5]);
+        let n = rangee(&i, vx, vy);
+        assert!((2..=4).contains(&n), "trait vertical de 3 px : {n}");
+        // Le bout deborde d'une demi-epaisseur : le trait vertical va plus haut que son bout.
+        let (_, haut) = ecran(&v, [1.6, 2.0, 0.8]);
+        assert!(est_vert(&i, vx, haut - 1), "bout prolonge");
+
+        // Plus loin : la meme epaisseur a l'ecran.
+        let mut loin = v.clone();
+        loin.camera.distance *= 3.0;
+        let Some(i) = rendre(&loin, "traits_epais_loin") else { return };
+        let (cx, cy) = ecran(&loin, [0.0, 2.0, 0.0]);
+        let n = colonne(&i, cx, cy);
+        assert!((4..=6).contains(&n), "5 px a tout zoom : {n}");
+
+        // Visible : rien derriere le cube, plein sur le fond ; HiddenDashed devant : plein.
+        let visible = OverlayLine { a: [-3.0, 2.0, 0.5], b: [3.0, 2.0, 0.5], color: vert, width: 4.0, style: OverlayStyle::Visible };
+        let devant = OverlayLine { a: [-3.0, -2.0, -0.5], b: [3.0, -2.0, -0.5], color: vert, width: 4.0, style: OverlayStyle::HiddenDashed };
+        v.set_overlay_lines(vec![visible, devant]);
+        let Some(i) = rendre(&v, "traits_epais_visibles") else { return };
+        let (cx, cy) = ecran(&v, [0.0, 2.0, 0.5]);
+        assert_eq!(colonne(&i, cx, cy), 0, "Visible derriere le cube : cache");
+        let (bx, by) = ecran(&v, [-2.8, 2.0, 0.5]);
+        let n = colonne(&i, bx, by);
+        assert!((3..=5).contains(&n), "Visible sur le fond : {n}");
+        let (dx, dy) = ecran(&v, [0.0, -2.0, -0.5]);
+        let n = colonne(&i, dx, dy);
+        assert!((3..=5).contains(&n), "HiddenDashed devant le cube : {n}");
     }
 
     #[test]

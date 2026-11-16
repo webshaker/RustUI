@@ -236,6 +236,10 @@ struct DessusOut {
 
 @vertex
 fn vs_dessus(@location(0) pos: vec3<f32>, @location(1) autre: vec3<f32>, @location(2) color: vec4<f32>, @location(3) params: vec4<f32>) -> DessusOut {
+    return dessus_sommet(pos, autre, color, params);
+}
+
+fn dessus_sommet(pos: vec3<f32>, autre: vec3<f32>, color: vec4<f32>, params: vec4<f32>) -> DessusOut {
     var w = pos;
     if frame.flags.z > 0.5 {
         w = w - frame.forward.xyz * frame.flags.w;
@@ -255,6 +259,25 @@ fn vs_dessus(@location(0) pos: vec3<f32>, @location(1) autre: vec3<f32>, @locati
     o.clip = c;
     o.color = color;
     o.motif = vec4<f32>(dir, params.y, 0.0);
+    return o;
+}
+
+// Trait epais : deux triangles par segment. Chaque sommet s'ecarte du trait
+// d'une demi-epaisseur (params.z, pixels logiques) du cote params.x (-1 ou
+// 1), et recule d'autant au-dela de son bout (les traits qui se suivent se
+// rejoignent sans trou aux coins). Epaisseur constante a l'ecran.
+@vertex
+fn vs_dessus_epais(@location(0) pos: vec3<f32>, @location(1) autre: vec3<f32>, @location(2) color: vec4<f32>, @location(3) params: vec4<f32>) -> DessusOut {
+    var o = dessus_sommet(pos, autre, color, params);
+    if o.clip.w > 0.0 {
+        // Direction a l'ecran en pixels physiques, Y vers le bas.
+        let dir = o.motif.xy;
+        let demi = params.z * frame.size.z * 0.5;
+        let ecart = (vec2<f32>(-dir.y, dir.x) * params.x - dir) * demi;
+        // Pixels (Y vers le bas) vers coordonnees normalisees (Y vers le haut).
+        let ndc = vec2<f32>(ecart.x, -ecart.y) * 2.0 / frame.size.xy;
+        o.clip = vec4<f32>(o.clip.xy + ndc * o.clip.w, o.clip.z, o.clip.w);
+    }
     return o;
 }
 

@@ -184,7 +184,7 @@ pub(crate) class Gpu {
     traits: wgpu::RenderPipeline,
     reperes: wgpu::RenderPipeline,
     // Traits par-dessus : toujours, la part visible, la part cachee (en pointille).
-    dessus: [wgpu::RenderPipeline; 3],
+    dessus: [wgpu::RenderPipeline; 6],
     maillages: HashMap<(u64, MeshId), MaillageGpu>,
     cibles: HashMap<u64, Cible>,
     profondeur: Option<(wgpu::Texture, wgpu::TextureView)>,
@@ -258,11 +258,16 @@ pub(crate) class Gpu {
         let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, sans_biais);
         const DESSUS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4];
         let dessus_tampons = [tampon(std::mem::size_of::<SommetDessus>(), wgpu::VertexStepMode::Vertex, &DESSUS)];
-        let dessus = |nom: &str, fs: &str, comparaison| pipeline(nom, "vs_dessus", fs, &dessus_tampons, wgpu::PrimitiveTopology::LineList, false, comparaison, sans_biais);
+        // 0 a 2 : traits fins (LineList) ; 3 a 5 : epais (deux triangles par segment).
+        let dessus = |nom: &str, vs: &str, fs: &str, topologie, comparaison| pipeline(nom, vs, fs, &dessus_tampons, topologie, false, comparaison, sans_biais);
+        let (ligne, triangles) = (wgpu::PrimitiveTopology::LineList, wgpu::PrimitiveTopology::TriangleList);
         let dessus = [
-            dessus("view3d dessus", "fs_dessus", wgpu::CompareFunction::Always),
-            dessus("view3d dessus visible", "fs_dessus", wgpu::CompareFunction::GreaterEqual),
-            dessus("view3d dessus cache", "fs_dessus_cache", wgpu::CompareFunction::Less),
+            dessus("view3d dessus", "vs_dessus", "fs_dessus", ligne, wgpu::CompareFunction::Always),
+            dessus("view3d dessus visible", "vs_dessus", "fs_dessus", ligne, wgpu::CompareFunction::GreaterEqual),
+            dessus("view3d dessus cache", "vs_dessus", "fs_dessus_cache", ligne, wgpu::CompareFunction::Less),
+            dessus("view3d dessus epais", "vs_dessus_epais", "fs_dessus", triangles, wgpu::CompareFunction::Always),
+            dessus("view3d dessus epais visible", "vs_dessus_epais", "fs_dessus", triangles, wgpu::CompareFunction::GreaterEqual),
+            dessus("view3d dessus epais cache", "vs_dessus_epais", "fs_dessus_cache", triangles, wgpu::CompareFunction::Less),
         ];
         Gpu {
             srgb: format.is_srgb(),
@@ -413,33 +418,55 @@ pub(crate) class Gpu {
         appels.extend(traits);
         appels.extend(translucides.into_iter().map(|(_, a)| a));
 
-        // Les traits par-dessus : d'abord ceux qui ne regardent pas la
-        // profondeur, puis ceux qui se dessinent en deux fois (plein la ou ils
-        // se voient, en pointille la ou ils sont caches).
+        // Les traits par-dessus, fins (LineList) puis epais (deux triangles
+        // par segment, elargis a l'ecran par le shader) : d'abord ceux qui ne
+        // regardent pas la profondeur, puis ceux qui se dessinent en deux fois
+        // (plein la ou ils se voient, en pointille la ou ils sont caches), puis
+        // ceux qui ne se dessinent que la ou ils se voient.
         let mut dessus: Vec<SommetDessus> = vec![];
-        let segment = |dessus: &mut Vec<SommetDessus>, l: &OverlayLine, motif: f32| {
-            let params = [0.0, motif, 0.0, 0.0];
-            dessus.push(SommetDessus { position: l.a, autre: l.b, couleur: l.color, params });
-            dessus.push(SommetDessus { position: l.b, autre: l.a, couleur: l.color, params });
-        };
-        for l in vue.dessus.iter() {
-            match l.style {
-                OverlayStyle::Solid => segment(&mut dessus, l, 0.0),
-                OverlayStyle::Dashed => segment(&mut dessus, l, 1.0),
-                OverlayStyle::HiddenDashed => {}
+        let ajouter = |dessus: &mut Vec<SommetDessus>, l: &OverlayLine, motif: f32| {
+            let s = |position, autre, cote: f32| SommetDessus { position, autre, couleur: l.color, params: [cote, motif, l.width, 0.0] };
+            if l.width > 1.0 {
+                // Le cote (-1 ou 1) ecarte le sommet de part et d'autre du trait ;
+                // au bout b la direction est inversee : son cote 1 est le -1 de a.
+                let (a1, a2, b1, b2) = (s(l.a, l.b, -1.0), s(l.a, l.b, 1.0), s(l.b, l.a, 1.0), s(l.b, l.a, -1.0));
+                dessus.extend([a1, a2, b1, a2, b2, b1]);
+            } else {
+                dessus.extend([s(l.a, l.b, 0.0), s(l.b, l.a, 0.0)]);
             }
-        }
-        let toujours = dessus.len() as u32;
-        for l in vue.dessus.iter().filter(|l| l.style == OverlayStyle::HiddenDashed) {
-            segment(&mut dessus, l, 2.0);
-        }
-        let n = dessus.len() as u32;
-        if toujours > 0 {
-            appels.push(Appel::Dessus { pipeline: 0, premier: 0, sommets: toujours });
-        }
-        if n > toujours {
-            appels.push(Appel::Dessus { pipeline: 1, premier: toujours, sommets: n - toujours });
-            appels.push(Appel::Dessus { pipeline: 2, premier: toujours, sommets: n - toujours });
+        };
+        for epais in [false, true] {
+            // Les pipelines 0, 1, 2 (traits fins) ou 3, 4, 5 (epais).
+            let p = if epais { 3 } else { 0 };
+            let lignes = || vue.dessus.iter().filter(move |l| (l.width > 1.0) == epais);
+            let debut = dessus.len() as u32;
+            for l in lignes() {
+                match l.style {
+                    OverlayStyle::Solid => ajouter(&mut dessus, l, 0.0),
+                    OverlayStyle::Dashed => ajouter(&mut dessus, l, 1.0),
+                    OverlayStyle::HiddenDashed | OverlayStyle::Visible => {}
+                }
+            }
+            let toujours = dessus.len() as u32;
+            for l in lignes().filter(|l| l.style == OverlayStyle::HiddenDashed) {
+                ajouter(&mut dessus, l, 2.0);
+            }
+            let n = dessus.len() as u32;
+            // Les traits seulement visibles : la passe « visible », sans la « cachee ».
+            for l in lignes().filter(|l| l.style == OverlayStyle::Visible) {
+                ajouter(&mut dessus, l, 0.0);
+            }
+            let visibles = dessus.len() as u32;
+            if toujours > debut {
+                appels.push(Appel::Dessus { pipeline: p, premier: debut, sommets: toujours - debut });
+            }
+            if n > toujours {
+                appels.push(Appel::Dessus { pipeline: p + 1, premier: toujours, sommets: n - toujours });
+                appels.push(Appel::Dessus { pipeline: p + 2, premier: toujours, sommets: n - toujours });
+            }
+            if visibles > n {
+                appels.push(Appel::Dessus { pipeline: p + 1, premier: n, sommets: visibles - n });
+            }
         }
 
         // Les reperes, en dernier (ceux « devant tout » apres les autres) :
