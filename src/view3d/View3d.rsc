@@ -807,16 +807,18 @@ pub class View3d {
         b
     }
 
-    /// La sphere qui contient la scene (maillages et traits) : pour la profondeur.
+    /// La sphere qui contient la scene (maillages, traits, grille) : pour la
+    /// profondeur (la grille n'est pas coupee par les plans de la camera).
     pub(crate) fn sphere(&self) -> (Vec3, f32) {
-        let mut b = self.boite();
-        for l in self.lignes.iter() {
-            for p in [Vec3::from(l.a), Vec3::from(l.b)] {
-                b = Some(match b {
-                    Some((a, z)) => (a.min(p), z.max(p)),
-                    None => (p, p),
-                });
-            }
+        let boite = self.boite();
+        let mut b = boite;
+        let grille = self.grille_xy(boite).map(|(_, x, y)| [Vec3::new(x[0], y[0], 0.0), Vec3::new(x[1], y[1], 0.0)]);
+        let traits = self.lignes.iter().flat_map(|l| [Vec3::from(l.a), Vec3::from(l.b)]);
+        for p in traits.chain(grille.into_iter().flatten()) {
+            b = Some(match b {
+                Some((a, z)) => (a.min(p), z.max(p)),
+                None => (p, p),
+            });
         }
         match b {
             Some((a, z)) => ((a + z) * 0.5, ((z - a).length() * 0.5).max(1e-3)),
@@ -837,28 +839,44 @@ pub class View3d {
                 traits.push(Line { a: [0.0; 3], b, color: c });
             }
         }
-        if let Some(pas) = self.grille {
-            let (a, z) = boite.unwrap_or((Vec3::splat(-5.0 * pas), Vec3::splat(5.0 * pas)));
-            // Pas plus de 200 traits par sens : le pas grandit au besoin.
-            let mut pas = pas;
-            while ((z.x - a.x).max(z.y - a.y) + 2.0 * pas) / pas > 200.0 {
-                pas *= 2.0;
-            }
-            let (x0, x1) = (((a.x / pas).floor() - 1.0) * pas, ((z.x / pas).ceil() + 1.0) * pas);
-            let (y0, y1) = (((a.y / pas).floor() - 1.0) * pas, ((z.y / pas).ceil() + 1.0) * pas);
+        if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy(boite) {
+            // Les axes infinis passent sur les lignes x = 0 et y = 0 : elles les cacheraient.
+            let sur_un_axe = |v: f32| self.axes && self.style_axes == AxesStyle::SketchUp && v.abs() < pas * 0.5;
             let c = [0.4, 0.4, 0.45, 0.5];
             let mut x = x0;
             while x <= x1 + pas * 0.5 {
-                traits.push(Line { a: [x, y0, 0.0], b: [x, y1, 0.0], color: c });
+                if !sur_un_axe(x) {
+                    traits.push(Line { a: [x, y0, 0.0], b: [x, y1, 0.0], color: c });
+                }
                 x += pas;
             }
             let mut y = y0;
             while y <= y1 + pas * 0.5 {
-                traits.push(Line { a: [x0, y, 0.0], b: [x1, y, 0.0], color: c });
+                if !sur_un_axe(y) {
+                    traits.push(Line { a: [x0, y, 0.0], b: [x1, y, 0.0], color: c });
+                }
                 y += pas;
             }
         }
         traits
+    }
+
+    /// La grille (dans le plan z = 0) : son pas et ses bornes en x et en y.
+    /// Au moins 5 pas autour de l'origine, etendue a la boite des maillages ;
+    /// pas plus de 200 traits par sens (le pas grandit au besoin).
+    pub(crate) fn grille_xy(&self, boite: Option<(Vec3, Vec3)>) -> Option<(f32, [f32; 2], [f32; 2])> {
+        let mut pas = self.grille?;
+        let m = Vec3::new(5.0 * pas, 5.0 * pas, 0.0);
+        let (a, z) = match boite {
+            Some((a, z)) => (a.min(-m), z.max(m)),
+            None => (-m, m),
+        };
+        while ((z.x - a.x).max(z.y - a.y) + 2.0 * pas) / pas > 200.0 {
+            pas *= 2.0;
+        }
+        let x = [((a.x / pas).floor() - 1.0) * pas, ((z.x / pas).ceil() + 1.0) * pas];
+        let y = [((a.y / pas).floor() - 1.0) * pas, ((z.y / pas).ceil() + 1.0) * pas];
+        Some((pas, x, y))
     }
 
     pub(crate) fn rayon(&self, x: f32, y: f32, l: f32, h: f32) -> (Vec3, Vec3) {
@@ -1172,6 +1190,113 @@ mod tests {
                 assert!(r == g && g == b, "{nom} : l'origine est cachee par le cube : {:?}", [r, g, b]);
             }
         }
+    }
+
+    /// Pour chaque demi-axe (+X, -X, +Y, -Y, +Z, -Z) : la part des points
+    /// de l'axe dans l'image (au-dela de 10 pixels de l'origine) ou l'on voit
+    /// sa couleur, a 4 pixels pres (le pointille).
+    fn demi_axes_vus(v: &View3d, image: &Image) -> [f32; 6] {
+        let (l, h) = (image.width as f32, image.height as f32);
+        let (c, r) = v.sphere();
+        let vp = v.camera.projection(l / h, c, r) * v.camera.vue();
+        let ecran = |p: Vec3| {
+            let q = vp * p.extend(1.0);
+            (q.w > 0.0).then(|| glam::Vec2::new((q.x / q.w + 1.0) * 0.5 * l, (1.0 - q.y / q.w) * 0.5 * h))
+        };
+        let o = ecran(Vec3::ZERO).unwrap();
+        let mut vus = [0.0; 6];
+        for k in 0..3 {
+            for (s, signe) in [1.0f32, -1.0].into_iter().enumerate() {
+                let mut d = Vec3::ZERO;
+                d[k] = signe;
+                let (mut n, mut ok) = (0, 0);
+                let mut t = 1e-3;
+                while t < 1e7 {
+                    t *= 1.05;
+                    let Some(p) = ecran(d * t) else { continue };
+                    if p.x < 4.0 || p.y < 4.0 || p.x > l - 5.0 || p.y > h - 5.0 || p.distance(o) < 10.0 {
+                        continue;
+                    }
+                    // Sous une piece (gris) : cache, a juste titre.
+                    let [r, g, b, _] = image.pixel(p.x as u32, p.y as u32);
+                    if r > 40 && r.abs_diff(g) < 8 && g.abs_diff(b) < 8 {
+                        continue;
+                    }
+                    n += 1;
+                    let pres = (-4..=4).flat_map(|i| (-4..=4).map(move |j| (i, j))).any(|(i, j)| {
+                        let q = image.pixel((p.x as i32 + i) as u32, (p.y as i32 + j) as u32);
+                        q[k] > 80 && (0..3).all(|m| m == k || (q[m] as f32) < q[k] as f32 * 0.6)
+                    });
+                    if pres {
+                        ok += 1;
+                    }
+                }
+                vus[2 * k + s] = if n == 0 { 1.0 } else { ok as f32 / n as f32 };
+            }
+        }
+        vus
+    }
+
+    /// Les 6 demi-axes, jusqu'au bord ou jusqu'au point de fuite, dans une
+    /// scene vide avec une grille (comme Bool3D au demarrage), de pres et de
+    /// loin, en perspective et en orthographique.
+    #[test]
+    fn six_demi_axes_dans_une_scene_vide() {
+        let mut v = View3d::new();
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.show_axes(true);
+        v.set_axes_style(AxesStyle::SketchUp);
+        v.show_grid(Some(10.0));
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        for (nom, ortho, zoom) in [("axes_vide", false, 1.0), ("axes_vide_loin", false, 30.0), ("axes_vide_pres", false, 0.2), ("axes_vide_ortho", true, 1.0)] {
+            v.camera.ortho = ortho;
+            v.set_view(StdView::Iso);
+            v.camera.distance *= zoom;
+            let image = match v.render(240, 180, None) {
+                Ok(i) => i,
+                Err(e) if e.contains("adaptateur") => {
+                    eprintln!("pas de GPU, test du rendu saute : {e}");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            image.save_png(dossier.join(format!("{nom}.png"))).unwrap();
+            let vus = demi_axes_vus(&v, &image);
+            assert!(vus.iter().all(|&f| f > 0.6), "{nom} : +X -X +Y -Y +Z -Z vus a {vus:?}");
+        }
+        // Une piece au centre : les axes caches seulement par elle.
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance { color: [0.5, 0.5, 0.5, 1.0], edges: false, ..Default::default() });
+        for (nom, zoom) in [("axes_piece", 1.0), ("axes_piece_loin", 4.0)] {
+            v.camera.ortho = false;
+            v.set_view(StdView::Iso);
+            v.camera.distance *= zoom;
+            let image = v.render(240, 180, None).unwrap();
+            image.save_png(dossier.join(format!("{nom}.png"))).unwrap();
+            let vus = demi_axes_vus(&v, &image);
+            assert!(vus.iter().all(|&f| f > 0.6), "{nom} : +X -X +Y -Y +Z -Z vus a {vus:?}");
+        }
+    }
+
+    /// La grille : au moins 5 pas autour de l'origine (scene vide comprise),
+    /// etendue a la boite ; pas de ligne sur les axes infinis ; comptee dans
+    /// la profondeur.
+    #[test]
+    fn grille_minimale_autour_de_l_origine() {
+        let mut v = View3d::new();
+        v.show_grid(Some(10.0));
+        assert_eq!(v.grille_xy(v.boite()), Some((10.0, [-60.0, 60.0], [-60.0, 60.0])), "scene vide : un carre");
+        let (_, r) = v.sphere();
+        assert!(r >= 60.0 * std::f32::consts::SQRT_2, "la grille dans la sphere : {r}");
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance { transform: Mat4::from_translation(Vec3::new(100.0, 0.0, 0.0)).to_cols_array_2d(), ..Default::default() });
+        assert_eq!(v.grille_xy(v.boite()), Some((10.0, [-60.0, 120.0], [-60.0, 60.0])), "etendue a la piece");
+        // Les lignes x = 0 et y = 0 : avec les axes gizmo, pas avec les axes infinis.
+        let sur_un_axe = |v: &View3d| v.tous_les_traits().iter().filter(|l| (l.a[0] == 0.0 && l.b[0] == 0.0) || (l.a[1] == 0.0 && l.b[1] == 0.0)).count();
+        v.show_axes(true);
+        assert_eq!(sur_un_axe(&v), 3 + 2, "gizmo : ses trois axes, et les deux lignes de la grille");
+        v.set_axes_style(AxesStyle::SketchUp);
+        assert_eq!(sur_un_axe(&v), 0);
     }
 
     #[test]
