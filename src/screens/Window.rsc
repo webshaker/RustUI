@@ -478,6 +478,14 @@ impl<D: 'static> Moteur<D> {
                     executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d));
                 }
             }
+            #[cfg(feature = "ia")]
+            Msg::Sondes => {
+                for a in self.actions.borrow().iter() {
+                    if let Action::Sonde { relever, actif: true } = a {
+                        relever(&mut self.doc);
+                    }
+                }
+            }
             Msg::Resize(k, parts) => {
                 if let Some(s) = self.decoupages.borrow().get(k) {
                     let mut s = s.borrow_mut();
@@ -664,6 +672,11 @@ impl<D: 'static> Moteur<D> {
                 // `with` : l'indice suit l'abonnement sans capture (exige par iced).
                 a.push(iced::time::every(std::time::Duration::from_millis(*ms)).with(k).map(|(k, _)| Msg::Timer(k)));
             }
+        }
+        // Une reponse d'IA arrive : la relever souvent, et seulement alors.
+        #[cfg(feature = "ia")]
+        if self.actions.borrow().iter().any(|a| matches!(a, Action::Sonde { actif: true, .. })) {
+            a.push(iced::time::every(std::time::Duration::from_millis(50)).map(|_| Msg::Sondes));
         }
         if let Some(f) = &self.fenetre.abonnements_anciens {
             a.push(f(&self.doc));

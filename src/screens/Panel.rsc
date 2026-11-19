@@ -41,6 +41,9 @@ pub enum Msg {
     Key(iced::keyboard::Key, iced::keyboard::Modifiers),
     Fichier(u64, Option<std::path::PathBuf>),
     Timer(usize),
+    /// Relever les sondes (`Action::Sonde`).
+    #[cfg(feature = "ia")]
+    Sondes,
     /// Une entree du menu contextuel `0` : l'action `1`, puis la fermeture.
     ContextItem(usize, usize),
     /// Clic hors du menu contextuel `0` : sa fermeture.
@@ -78,8 +81,12 @@ pub(crate) enum Action<D> {
     Toggle(SurCase<D>),
     Event(SurEvenement<D>),
     /// Hors `around_actions` (`Msg::Direct`).
-    #[cfg_attr(not(any(feature = "view3d", feature = "view2d")), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "view3d", feature = "view2d", feature = "ia")), allow(dead_code))]
     Direct(SurEvenement<D>),
+    /// A relever regulierement (hors `around_actions`) tant que `actif` :
+    /// une reponse d'IA qui arrive (`add_chat`).
+    #[cfg(feature = "ia")]
+    Sonde { relever: Box<dyn Fn(&mut D)>, actif: bool },
 }
 
 /// Les actions de l'affichage en cours (refaites a chaque affichage).
@@ -485,6 +492,42 @@ pub class Panel<'a, D> {
             _ => Msg::Direct(direct, Payload(Arc::new(s))),
         });
         self.items.push(Item::Element(element));
+    }
+
+    /// Une discussion avec une IA (option `ia`) sur toute la place : le fil
+    /// des messages, la saisie (Entree envoie, Maj+Entree va a la ligne),
+    /// l'engrenage des reglages (fournisseur, modele, effort, cle API dans le
+    /// coffre de Windows, test). `chat` : la discussion du document ; `lens` :
+    /// ou la trouver ; `system` : les instructions de l'application, lues a
+    /// chaque envoi (par exemple le code courant). Rien ne passe par
+    /// `around_actions` ; la reponse est relevee toute seule pendant qu'elle
+    /// arrive.
+    ///
+    /// ```ignore
+    /// p.set_padding(0);
+    /// p.add_chat(&doc.chat, |d: &mut Doc| &mut d.chat, |d: &Doc| format!("Le code courant :\n{}", d.code));
+    /// ```
+    #[cfg(feature = "ia")]
+    pub fn add_chat(
+        &mut self,
+        chat: &'a crate::ia::Chat,
+        lens: impl Fn(&mut D) -> &mut crate::ia::Chat + 'static,
+        system: impl Fn(&D) -> String + 'static,
+    ) {
+        use crate::ia::ChatMsg;
+        let lens = std::rc::Rc::new(lens);
+        let l = lens.clone();
+        let direct = enregistrer(
+            self.actions,
+            Action::Direct(Box::new(move |d, p: &Payload| {
+                if let Some(m) = p.0.downcast_ref::<ChatMsg>() {
+                    let s = m.veut_system().then(|| system(d));
+                    l(d).update(m.clone(), s);
+                }
+            })),
+        );
+        enregistrer(self.actions, Action::Sonde { relever: Box::new(move |d| { lens(d).poll(); }), actif: chat.busy() });
+        self.items.push(Item::Element(chat.view().map(move |m| Msg::Direct(direct, Payload(Arc::new(m))))));
     }
 
     /// Un dessin (`canvas::Program`) qui occupe toute la place ; ses

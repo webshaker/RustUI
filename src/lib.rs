@@ -85,6 +85,10 @@ pub use application::{AppResult, AppWindow, Application, exit, new_app};
 pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, Input, MenuBar, MenuBuilder, Panel, Screen, Splitter, SubMenu, Text, Window};
 pub use screens::{copy_to_clipboard, open_file, quit, save_file, show_screen};
 
+// Discussion avec une IA (option `ia`) : `Panel::add_chat`.
+#[cfg(feature = "ia")]
+pub use ia::{Chat, ChatSettings, KeyStore, Provider, SystemKeyStore};
+
 // Facade : ce dont une application a besoin, sous le nom de RustUI. Elle n'a
 // ainsi pas a dependre d'iced, dont la version n'est choisie qu'ici (les
 // `Element` de RustUI et de l'application sont alors forcement compatibles).

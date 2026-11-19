@@ -54,6 +54,18 @@ bytemuck = { version = "1", features = ["derive"], optional = true }
 pollster = { version = "0.4", optional = true }
 png = { version = "0.17", optional = true }
 
+# Option `ia` : discussion avec une IA (Claude ou ChatGPT), `Panel::add_chat`.
+# EXCEPTION au contrat « une seule dependance », acceptee par Etienne le
+# 2026-11-19 et cantonnee a cette option, desactivee par defaut : sans `ia`,
+# rien de ceci n'est compile et le contrat tient. Il faut parler HTTPS (ureq +
+# rustls, sans OpenSSL ni runtime asynchrone), lire et ecrire le JSON de l'API
+# (serde_json), et garder la cle hors du disque (keyring : le coffre de
+# Windows). Rien de metier : le composant ne sait pas de quoi parle
+# l'application, elle lui passe son `system`.
+ureq = { version = "2.12", optional = true, default-features = false, features = ["tls"] }
+serde_json = { version = "1", optional = true }
+keyring = { version = "3", optional = true, features = ["windows-native"] }
+
 # Options d iced que seules certaines applications utilisent : elles les
 # demandent a RustUI (`rust_ui = { ..., features = ["canvas"] }`) au lieu de
 # dependre d iced elles-memes.
@@ -67,6 +79,9 @@ testing = ["dep:iced_tiny_skia", "dep:tiny-skia"]
 view3d = ["wgpu", "dep:glam", "dep:bytemuck", "dep:pollster", "dep:png"]
 # Vue 2D vectorielle (canvas iced) : formes a trous, grille, reperes, traits par-dessus.
 view2d = ["canvas"]
+# Discussion avec une IA (voir la note des dependances `ia`) ; le minuteur qui
+# releve le flux passe par `tokio`, l'icone des reglages par `canvas`.
+ia = ["tokio", "canvas", "dep:ureq", "dep:serde_json", "dep:keyring"]
 
 [build-dependencies]
 # Crust (classes .rsc -> Rust standard), au moment de la compilation seulement :

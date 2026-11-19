@@ -115,6 +115,7 @@ pub struct TextEditor<
     padding: Padding,
     wrapping: Wrapping,
     stopped_line: Option<usize>,
+    numeros: bool,
     class: Theme::Class<'a>,
     key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
     on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
@@ -144,6 +145,7 @@ where
             padding: Padding::new(5.0),
             wrapping: Wrapping::default(),
             stopped_line: None,
+            numeros: true,
             class: Theme::default(),
             key_binding: None,
             on_edit: None,
@@ -165,6 +167,13 @@ where
     /// Ligne source arretee (base zero), independante du focus et de la selection.
     pub fn stopped_line(mut self, line: Option<usize>) -> Self {
         self.stopped_line = line;
+        self
+    }
+
+    /// Les numeros de ligne dans la marge de gauche (oui par defaut ; non pour
+    /// un texte qui n'est pas du code : une bulle de discussion, une note).
+    pub fn line_numbers(mut self, on: bool) -> Self {
+        self.numeros = on;
         self
     }
     /// Sets the placeholder of the [`TextEditor`].
@@ -261,6 +270,7 @@ where
             padding: self.padding,
             wrapping: self.wrapping,
             stopped_line: self.stopped_line,
+            numeros: self.numeros,
             class: self.class,
             key_binding: self.key_binding,
             on_edit: self.on_edit,
@@ -929,7 +939,7 @@ where
         // Numeros des lignes source, alignes sur le meme buffer que le texte.
         // Un repli visuel ne cree pas un nouveau numero.
         let mut precedente = None;
-        for run in internal.editor.buffer().layout_runs() {
+        for run in internal.editor.buffer().layout_runs().filter(|_| self.numeros) {
             if precedente == Some(run.line_i) { continue; }
             precedente = Some(run.line_i);
             renderer.fill_text(Text {
