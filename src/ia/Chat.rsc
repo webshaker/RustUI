@@ -27,7 +27,7 @@ use crate::colors::*;
 #[cfg(feature = "ia")]
 use crate::editor::{Action, Binding, Content, KeyPress, Status, Style, TextEditor};
 #[cfg(feature = "ia")]
-use super::{journal, Activite, ChatSettings, Engrenage, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
+use super::{journal, Activite, ChatSettings, Engrenage, Marque, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
 
 /// Les niveaux d'effort de Claude proposes dans les reglages.
 #[cfg(feature = "ia")]
@@ -67,15 +67,54 @@ impl ChatMsg {
     }
 }
 
+/// Une note locale dans le fil (`Chat::add_note`) : jamais envoyee a l'IA.
+#[cfg(feature = "ia")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoteKind {
+    Info,
+    /// En vert, avec une coche dessinee.
+    Success,
+    /// En rouge, avec une croix dessinee.
+    Error,
+}
+
+/// Qui a ecrit une ligne du fil.
+#[cfg(feature = "ia")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Genre {
+    Utilisateur,
+    /// Un message envoye par l'application (`send_hidden`) : en petit, en gris.
+    Application,
+    Ia,
+    Note(NoteKind),
+}
+
 /// Un message affiche.
 #[cfg(feature = "ia")]
 struct Bulle {
-    utilisateur: bool,
+    genre: Genre,
+    /// Le texte brut (historique, `messages`, journal).
     texte: String,
-    /// Le texte, selectionnable.
+    /// Le texte affiche (passe par le filtre d'affichage pour l'IA).
+    vu: String,
+    /// Le texte affiche, selectionnable.
     contenu: Content,
     /// Une remarque sous le texte (erreur, refus, reponse tronquee) ; `true` : une erreur.
     note: Option<(String, bool)>,
+}
+
+/// Le filtre d'affichage du texte de l'IA (`with_display_filter`).
+#[cfg(feature = "ia")]
+type Filtre = Box<dyn Fn(&str) -> String>;
+
+/// Le texte affiche d'une bulle suit son texte brut (filtre pour l'IA).
+#[cfg(feature = "ia")]
+fn montrer(filtre: &Option<Filtre>, b: &mut Bulle) {
+    b.vu = match (filtre, b.genre) {
+        (Some(f), Genre::Ia) => f(&b.texte),
+        _ => b.texte.clone(),
+    };
+    b.contenu = Content::with_text(&b.vu);
 }
 
 /// Une reponse qui arrive.
@@ -172,8 +211,8 @@ fn lancer(req: Requete) -> (Receiver<Evenement>, Arc<AtomicBool>) {
 
 /// Une bulle, sans note.
 #[cfg(feature = "ia")]
-fn bulle(utilisateur: bool, texte: &str) -> Bulle {
-    Bulle { utilisateur, texte: texte.to_owned(), contenu: Content::with_text(texte), note: None }
+fn bulle(genre: Genre, texte: &str) -> Bulle {
+    Bulle { genre, texte: texte.to_owned(), vu: texte.to_owned(), contenu: Content::with_text(texte), note: None }
 }
 
 /// Un petit bouton plat.
@@ -261,6 +300,8 @@ pub class Chat {
     /// Le resultat d'un test ou d'un enregistrement ; `true` : une erreur.
     message_reglages: Option<(String, bool)>,
     max_tokens: u32,
+    /// Le filtre d'affichage du texte de l'IA (`with_display_filter`).
+    filtre: Option<Filtre>,
     /// Les jetons de chaque reponse (et le modele qui l'a donnee), sans prix :
     /// le cout se calcule a l'affichage, aux prix du moment (un prix saisi
     /// apres coup compte tout de suite). La discussion, et la session (toutes
@@ -296,6 +337,7 @@ pub class Chat {
             cle_presente: None,
             message_reglages: None,
             max_tokens: 64000,
+            filtre: None,
             discussion: vec![],
             session: vec![],
             devise_saisie: (String::new(), String::new()),
@@ -338,7 +380,7 @@ pub class Chat {
     /// Le message envoye (avec le `system` en entier), precede des reglages
     /// s'ils ont change depuis le dernier envoi (ecrits a l'envoi, pas a
     /// chaque frappe du nom du modele).
-    fn journal_envoi(&mut self, texte: &str, system: &str) {
+    fn journal_envoi(&mut self, texte: &str, system: &str, genre: Genre) {
         if self.journal.is_none() {
             return;
         }
@@ -352,6 +394,7 @@ pub class Chat {
         self.journaliser(serde_json::json!({
             "type": "user", "conversation": self.id_discussion, "provider": r.provider.id(), "model": r.model(),
             "effort": r.effort, "text": texte, "system": system,
+            "from": if genre == Genre::Application { "app" } else { "user" },
         }));
     }
 
@@ -400,20 +443,66 @@ pub class Chat {
         self.en_cours.is_some() || self.essai.is_some()
     }
 
-    /// Les messages affiches : (de l'utilisateur, texte).
+    /// Les messages, texte brut (non filtre) : (envoye a l'IA, texte). Les
+    /// messages de l'application (`send_hidden`) comptent comme envoyes ;
+    /// les notes locales n'y sont pas.
     pub fn messages(&self) -> Vec<(bool, &str)> {
-        self.fil.iter().map(|b| (b.utilisateur, b.texte.as_str())).collect()
+        self.fil
+            .iter()
+            .filter(|b| !matches!(b.genre, Genre::Note(_)))
+            .map(|b| (matches!(b.genre, Genre::Utilisateur | Genre::Application), b.texte.as_str()))
+            .collect()
     }
 
     /// La remarque sous le dernier message (erreur, refus...), s'il y en a une.
     pub fn last_note(&self) -> Option<&str> {
-        self.fil.last().and_then(|b| b.note.as_ref()).map(|(n, _)| n.as_str())
+        self.fil.iter().rev().find(|b| !matches!(b.genre, Genre::Note(_))).and_then(|b| b.note.as_ref()).map(|(n, _)| n.as_str())
+    }
+
+    /// Un filtre du texte de l'IA a l'affichage, pendant le flux comme a la
+    /// fin (par exemple : retirer les blocs de code que l'application
+    /// applique elle-meme). L'historique envoye a l'IA, `messages()` et le
+    /// journal gardent le texte brut. Un texte filtre vide laisse voir
+    /// l'indicateur pendant la reponse, puis plus rien.
+    pub fn with_display_filter(mut self, filter: impl Fn(&str) -> String + 'static) -> Self {
+        self.filtre = Some(Box::new(filter));
+        for b in &mut self.fil {
+            montrer(&self.filtre, b);
+        }
+        self
+    }
+
+    /// Une note locale apres le dernier message : une ligne en petit (en
+    /// vert avec une coche pour `Success`, en rouge avec une croix pour
+    /// `Error`). Jamais envoyee a l'IA, absente de `messages()`, ecrite au
+    /// journal (`note`). Les glyphes ✓ et ✗ manquent dans la police : un ✓
+    /// ou ✗ en tete du texte est remplace par la marque dessinee.
+    pub fn add_note(&mut self, text: &str, kind: NoteKind) {
+        let texte = text.trim_start_matches(['✓', '✗', '✔', '✘']).trim_start();
+        self.fil.push(bulle(Genre::Note(kind), texte));
+        let genre = match kind {
+            NoteKind::Info => "info",
+            NoteKind::Success => "success",
+            NoteKind::Error => "error",
+        };
+        self.journaliser(serde_json::json!({ "type": "note", "conversation": self.id_discussion, "kind": genre, "text": texte }));
+    }
+
+    /// Envoie `texte` de la part de l'application (une correction
+    /// automatique, par exemple) : il part a l'IA comme un message de
+    /// l'utilisateur, mais s'affiche en petit et en gris.
+    pub fn send_hidden(&mut self, texte: &str, system: &str) -> bool {
+        self.envoyer(texte, system, Genre::Application)
     }
 
     /// Envoie `texte`, avec le `system` de l'application (vide : aucun).
     /// Rend `false` s'il n'est pas parti (une reponse arrive deja, pas de
     /// cle, pas de modele : dit dans le fil).
     pub fn send(&mut self, texte: &str, system: &str) -> bool {
+        self.envoyer(texte, system, Genre::Utilisateur)
+    }
+
+    fn envoyer(&mut self, texte: &str, system: &str, genre: Genre) -> bool {
         if self.en_cours.is_some() || texte.trim().is_empty() {
             return false;
         }
@@ -421,34 +510,34 @@ pub class Chat {
         let cle = match self.coffre.get(fournisseur) {
             Ok(Some(k)) if !k.trim().is_empty() => k,
             Ok(_) => {
-                self.refuser(texte, format!("Aucune clé API pour {} : enregistrez-la dans les réglages (engrenage).", fournisseur.label()));
+                self.refuser(texte, genre, format!("Aucune clé API pour {} : enregistrez-la dans les réglages (engrenage).", fournisseur.label()));
                 self.ouvrir_reglages();
                 return false;
             }
             Err(e) => {
-                self.refuser(texte, e);
+                self.refuser(texte, genre, e);
                 return false;
             }
         };
         if self.reglages.model().trim().is_empty() {
-            self.refuser(texte, format!("Indiquez le modèle de {} dans les réglages (engrenage).", fournisseur.label()));
+            self.refuser(texte, genre, format!("Indiquez le modèle de {} dans les réglages (engrenage).", fournisseur.label()));
             self.ouvrir_reglages();
             return false;
         }
         let tours = self.historique.len();
         self.historique.push(Tour::texte(true, texte));
-        self.journal_envoi(texte, system);
+        self.journal_envoi(texte, system, genre);
         let (recu, arret) = lancer(requete(&self.reglages, &cle, system, &self.historique, self.max_tokens));
-        self.fil.push(bulle(true, texte));
-        self.fil.push(bulle(false, ""));
+        self.fil.push(bulle(genre, texte));
+        self.fil.push(bulle(Genre::Ia, ""));
         self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), modele: self.reglages.model().to_owned(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 0 });
         true
     }
 
     /// Le message n'est pas parti : il s'affiche, avec la raison.
-    fn refuser(&mut self, texte: &str, raison: String) {
-        self.fil.push(bulle(true, texte));
-        let mut b = bulle(false, "");
+    fn refuser(&mut self, texte: &str, genre: Genre, raison: String) {
+        self.fil.push(bulle(genre, texte));
+        let mut b = bulle(Genre::Ia, "");
         b.note = Some((raison, true));
         self.fil.push(b);
     }
@@ -602,7 +691,7 @@ pub class Chat {
         let Some(b) = self.fil.get_mut(c.bulle) else { return change };
         if !ajout.is_empty() {
             b.texte.push_str(&ajout);
-            b.contenu = Content::with_text(&b.texte);
+            montrer(&self.filtre, b);
             change = true;
         }
         // Comment la reponse finit, pour le journal : (fin, erreur).
@@ -614,7 +703,7 @@ pub class Chat {
             Some(Ok((Fin::Refus, _))) => {
                 // Une reponse refusee en cours de route ne compte pas.
                 b.texte.clear();
-                b.contenu = Content::new();
+                montrer(&self.filtre, b);
                 b.note = Some(("L'IA a refusé de répondre.".into(), true));
                 self.historique.truncate(c.tours);
                 ("refusal", None)
@@ -859,9 +948,30 @@ pub class Chat {
     /// Une bulle ; `activite` : celle qui recoit la reponse en cours (image
     /// de l'animation, texte de l'indicateur).
     fn vue_bulle<'a>(i: usize, b: &'a Bulle, activite: Option<(u64, String)>) -> Element<'a, ChatMsg> {
-        let fond = if b.utilisateur { Color::from_rgb(0.20, 0.30, 0.45) } else { MENU_BG };
+        match b.genre {
+            // Une note locale : une ligne en petit, avec sa marque dessinee.
+            Genre::Note(genre) => {
+                let couleur = match genre {
+                    NoteKind::Info => TEXT_SECONDARY,
+                    NoteKind::Success => GREEN,
+                    NoteKind::Error => RED,
+                };
+                let mut ligne = row![].spacing(6).align_y(Alignment::Center);
+                if genre != NoteKind::Info {
+                    ligne = ligne.push(iced::widget::canvas(Marque { coche: genre == NoteKind::Success, couleur }).width(10).height(10));
+                }
+                return ligne.push(text(b.vu.clone()).size(12).color(couleur)).into();
+            }
+            // Un message de l'application : en petit, en gris, a droite.
+            Genre::Application => {
+                return row![Space::with_width(Length::FillPortion(1)), container(text(b.vu.clone()).size(11).color(TEXT_MUTED)).width(Length::FillPortion(4)).align_x(iced::alignment::Horizontal::Right)].into();
+            }
+            Genre::Utilisateur | Genre::Ia => {}
+        }
+        let utilisateur = b.genre == Genre::Utilisateur;
+        let fond = if utilisateur { Color::from_rgb(0.20, 0.30, 0.45) } else { MENU_BG };
         let mut contenu = column![].spacing(4);
-        if !b.texte.is_empty() {
+        if !b.vu.is_empty() {
             let corps = TextEditor::new(&b.contenu)
                 .line_numbers(false)
                 .padding(Padding::from([6, 10]))
@@ -877,10 +987,10 @@ pub class Chat {
                 });
             contenu = contenu.push(corps);
         }
-        // La reponse en cours : avant le texte, l'animation et ce que fait
-        // l'IA ; pendant l'ecriture, l'animation sous le texte.
+        // La reponse en cours : avant le texte (affiche), l'animation et ce
+        // que fait l'IA ; pendant l'ecriture, l'animation sous le texte.
         if let Some((image, etat)) = activite {
-            if b.texte.is_empty() {
+            if b.vu.is_empty() {
                 contenu = contenu.push(row![points(image), text(etat).size(12).color(TEXT_SECONDARY)].spacing(8).align_y(Alignment::Center));
             } else {
                 contenu = contenu.push(container(points(image)).padding([0, 10]));
@@ -891,7 +1001,7 @@ pub class Chat {
         }
         let contenu = container(contenu).width(Length::FillPortion(4));
         let marge = Space::with_width(Length::FillPortion(1));
-        if b.utilisateur { row![marge, contenu].into() } else { row![contenu, marge].into() }
+        if utilisateur { row![marge, contenu].into() } else { row![contenu, marge].into() }
     }
 
     pub(crate) fn view(&self) -> Element<'_, ChatMsg> {
@@ -1324,10 +1434,10 @@ data: [DONE]
     #[test]
     fn rendu_de_la_discussion() {
         let mut chat = Chat::new().with_key_store(Coffre::default());
-        chat.fil.push(bulle(true, "Peux-tu arrondir les arêtes du cube ?"));
-        chat.fil.push(bulle(false, "Oui : remplace cube(10) par minkowski() { cube(9); sphere(0.5); }. Les arêtes auront un rayon de 0,5 mm, et le cube garde 10 mm de côté."));
-        chat.fil.push(bulle(true, "Et en plus rapide ?"));
-        let mut b = bulle(false, "");
+        chat.fil.push(bulle(Genre::Utilisateur, "Peux-tu arrondir les arêtes du cube ?"));
+        chat.fil.push(bulle(Genre::Ia, "Oui : remplace cube(10) par minkowski() { cube(9); sphere(0.5); }. Les arêtes auront un rayon de 0,5 mm, et le cube garde 10 mm de côté."));
+        chat.fil.push(bulle(Genre::Utilisateur, "Et en plus rapide ?"));
+        let mut b = bulle(Genre::Ia, "");
         b.note = Some(("Limite d'utilisation atteinte : réessayez dans un moment.".into(), true));
         chat.fil.push(b);
         let u = Usage { input_tokens: 12_300, output_tokens: 1800, ..Usage::default() };
@@ -1626,8 +1736,8 @@ data: [DONE]
         // Une reponse simulee : rien, reflexion, texte, outil, fin.
         let mut chat = Chat::new().with_key_store(Coffre::default());
         let (envoi, recu) = mpsc::channel();
-        chat.fil.push(bulle(true, "Salut"));
-        chat.fil.push(bulle(false, ""));
+        chat.fil.push(bulle(Genre::Utilisateur, "Salut"));
+        chat.fil.push(bulle(Genre::Ia, ""));
         chat.en_cours = Some(EnCours { recu, arret: Arc::new(AtomicBool::new(false)), bulle: 1, tours: 0, usage: Usage::default(), modele: "m".into(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 0 });
         assert_eq!(chat.status().as_deref(), Some("L'IA réfléchit… 0 s"));
         envoi.send(Evenement::Activite(Activite::Reflexion)).unwrap();
@@ -1659,8 +1769,8 @@ data: [DONE]
     fn rendu_de_l_attente() {
         let mut chat = Chat::new().with_key_store(Coffre::default());
         let (_envoi, recu) = mpsc::channel();
-        chat.fil.push(bulle(true, "Arrondis les arêtes du cube."));
-        chat.fil.push(bulle(false, ""));
+        chat.fil.push(bulle(Genre::Utilisateur, "Arrondis les arêtes du cube."));
+        chat.fil.push(bulle(Genre::Ia, ""));
         chat.en_cours = Some(EnCours { recu, arret: Arc::new(AtomicBool::new(false)), bulle: 1, tours: 0, usage: Usage::default(), modele: "m".into(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 1 });
         let ecrire = |chat: &Chat, nom: &str| {
             let image = crate::testing::capture::rendre(&chat.view(), 520, 360);
@@ -1669,11 +1779,129 @@ data: [DONE]
             }
         };
         ecrire(&chat, "ia_attente");
-        chat.fil[1] = bulle(false, "Oui : remplace cube(10) par");
+        chat.fil[1] = bulle(Genre::Ia, "Oui : remplace cube(10) par");
         if let Some(c) = chat.en_cours.as_mut() {
             c.phase = Phase::Ecriture;
             c.image = 2;
         }
         ecrire(&chat, "ia_ecriture");
+    }
+
+    /// Le filtre de Bool3D : retire chaque bloc ```bool3d ou ```bool3d-modifs
+    /// jusqu'a sa fermeture, ou jusqu'au bout s'il est encore ouvert.
+    fn sans_blocs(t: &str) -> String {
+        let mut reste = t;
+        let mut sortie = String::new();
+        while let Some(i) = reste.find("```bool3d") {
+            sortie.push_str(&reste[..i]);
+            let apres = &reste[i + 3..];
+            match apres.find("```") {
+                Some(j) => reste = &apres[j + 3..],
+                None => {
+                    reste = "";
+                    break;
+                }
+            }
+        }
+        sortie.push_str(reste);
+        sortie.trim().to_owned()
+    }
+
+    /// Une reponse simulee dans la bulle 1.
+    fn reponse_simulee(chat: &mut Chat) -> mpsc::Sender<Evenement> {
+        let (envoi, recu) = mpsc::channel();
+        chat.historique.push(Tour::texte(true, "Supprime l'objet transparent"));
+        chat.fil.push(bulle(Genre::Utilisateur, "Supprime l'objet transparent"));
+        chat.fil.push(bulle(Genre::Ia, ""));
+        chat.en_cours = Some(EnCours { recu, arret: Arc::new(AtomicBool::new(false)), bulle: 1, tours: 0, usage: Usage::default(), modele: "m".into(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 0 });
+        envoi
+    }
+
+    #[test]
+    fn filtre_d_affichage_pendant_le_flux_et_a_la_fin() {
+        let mut chat = Chat::new().with_key_store(Coffre::default()).with_display_filter(sans_blocs);
+        let envoi = reponse_simulee(&mut chat);
+        let vu = |chat: &Chat| chat.fil[1].vu.clone();
+        envoi.send(Evenement::Texte("L'objet transparent a été supprimé.\n".into())).unwrap();
+        chat.poll();
+        assert_eq!(vu(&chat), "L'objet transparent a été supprimé.");
+        // Un bloc ouvert : retire jusqu'au bout du texte recu ; l'indicateur continue.
+        envoi.send(Evenement::Texte("```bool3d-modifs\nAVANT: cube(".into())).unwrap();
+        chat.poll();
+        assert_eq!(vu(&chat), "L'objet transparent a été supprimé.");
+        assert!(chat.status().unwrap().starts_with("L'IA écrit…"));
+        envoi.send(Evenement::Texte("1);\nAPRES:\n```\n".into())).unwrap();
+        chat.poll();
+        assert_eq!(vu(&chat), "L'objet transparent a été supprimé.");
+        assert_eq!(chat.fil[1].contenu.text().trim(), "L'objet transparent a été supprimé.");
+        // A la fin : l'historique et messages() gardent le texte brut.
+        let brut = "L'objet transparent a été supprimé.\n```bool3d-modifs\nAVANT: cube(1);\nAPRES:\n```\n";
+        envoi.send(Evenement::Fin { fin: Fin::Complete, blocs: vec![json!({"type":"text","text": brut})] }).unwrap();
+        chat.poll();
+        assert_eq!(chat.messages()[1], (false, brut));
+        assert_eq!(chat.historique[1].en_texte(), brut);
+        assert_eq!(vu(&chat), "L'objet transparent a été supprimé.");
+
+        // Tout le texte filtre : la bulle montre l'indicateur, puis rien.
+        let mut chat = Chat::new().with_key_store(Coffre::default()).with_display_filter(sans_blocs);
+        let envoi = reponse_simulee(&mut chat);
+        envoi.send(Evenement::Texte("```bool3d\ncube(2);".into())).unwrap();
+        chat.poll();
+        assert!(vu(&chat).is_empty());
+        assert!(chat.busy());
+        // Les bulles de l'utilisateur ne passent pas par le filtre.
+        assert_eq!(chat.fil[0].vu, "Supprime l'objet transparent");
+    }
+
+    #[test]
+    fn notes_locales_et_messages_de_l_application() {
+        let dossier = std::env::temp_dir().join(format!("rust_ui_ia_notes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dossier);
+        let (a, fil) = serveur("200 OK", CLAUDE, std::time::Duration::ZERO);
+        let mut chat = discussion(&a).with_log_dir(&dossier);
+        // Un message de l'application : envoye comme un message utilisateur.
+        assert!(chat.send_hidden("[Bool3D] Le passage 2 n'est pas dans le code.", ""));
+        attendre(&mut chat);
+        assert_eq!(chat.messages(), [(true, "[Bool3D] Le passage 2 n'est pas dans le code."), (false, "Bonjour")]);
+        assert_eq!(chat.fil[0].genre, Genre::Application);
+        let requete = fil.join().unwrap();
+        assert!(requete.contains(r#"{"content":[{"text":"[Bool3D] Le passage 2 n'est pas dans le code.","type":"text"}],"role":"user"}"#), "{requete}");
+        // Les notes : ni dans l'historique, ni dans messages(), mais au journal.
+        chat.add_note("✓ code modifié (Ctrl+Z pour annuler)", NoteKind::Success);
+        chat.add_note("modifications non appliquées", NoteKind::Error);
+        assert_eq!(chat.messages().len(), 2);
+        assert_eq!(chat.historique.len(), 2);
+        assert_eq!(chat.fil[2].vu, "code modifié (Ctrl+Z pour annuler)", "le ✓ est dessine, pas ecrit");
+        assert_eq!(chat.last_note(), None);
+        let l = lignes_du_journal(&dossier);
+        let types: Vec<_> = l.iter().map(|l| l["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["settings", "user", "assistant", "note", "note"]);
+        assert_eq!(l[1]["from"], "app");
+        assert_eq!((l[3]["kind"].as_str(), l[3]["text"].as_str()), (Some("success"), Some("code modifié (Ctrl+Z pour annuler)")));
+        assert_eq!(l[4]["kind"], "error");
+        let _ = std::fs::remove_dir_all(&dossier);
+    }
+
+    /// RUSTUI_CAPTURE=dossier : une reponse filtree, un message de
+    /// l'application, des notes.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn rendu_des_notes_et_messages_de_l_application() {
+        let mut chat = Chat::new().with_key_store(Coffre::default()).with_display_filter(sans_blocs);
+        chat.fil.push(bulle(Genre::Utilisateur, "Supprime l'objet transparent."));
+        chat.fil.push(bulle(Genre::Ia, "L'objet transparent a été supprimé.\n```bool3d-modifs\nAVANT: %cube(1);\nAPRES:\n```"));
+        chat.fil.push(bulle(Genre::Note(NoteKind::Error), "modifications non appliquées : le passage 1 n'est pas dans le code"));
+        chat.fil.push(bulle(Genre::Application, "[Bool3D] Le passage 1 n'est pas dans le code : renvoie le bloc corrigé."));
+        chat.fil.push(bulle(Genre::Ia, "Voici la correction.\n```bool3d-modifs\n```"));
+        chat.fil.push(bulle(Genre::Note(NoteKind::Success), "code modifié (Ctrl+Z pour annuler)"));
+        chat.fil.push(bulle(Genre::Note(NoteKind::Info), "3 passages remplacés"));
+        for b in &mut chat.fil {
+            montrer(&chat.filtre, b);
+        }
+        assert_eq!(chat.fil[1].vu, "L'objet transparent a été supprimé.");
+        let image = crate::testing::capture::rendre(&chat.view(), 520, 420);
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            image.save_png(std::path::Path::new(&d).join("ia_notes.png")).unwrap();
+        }
     }
 }
