@@ -88,6 +88,61 @@ const SEUIL_DOUBLE: f32 = 6.0;
 #[cfg(feature = "view3d")]
 const ZOOM_PAR_PIXEL: f32 = 1.01;
 
+/// Hauteur des noms des axes dans le widget, en pixels logiques.
+#[cfg(feature = "view3d")]
+const LETTRE: f32 = 15.0;
+
+/// Les noms des axes infinis X, Y, Z, en texte droit (police de
+/// l'interface), par-dessus la vue ; sans evenement ni curseur.
+#[cfg(feature = "view3d")]
+pub(crate) struct Lettres {
+    pub(crate) vue: View3d,
+}
+
+#[cfg(feature = "view3d")]
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::text::{self, Renderer as _};
+        let b = layout.bounds();
+        let places = super::places_des_lettres(&self.vue, [b.width, b.height], LETTRE, 0.0);
+        // Un calque a part : au-dessus du dessin du shader.
+        renderer.with_layer(b, |renderer| {
+            for (k, [x, y]) in places {
+                let t = text::Text {
+                    content: ["X", "Y", "Z"][k].to_string(),
+                    bounds: iced::Size::new(LETTRE * 2.0, LETTRE * 2.0),
+                    size: iced::Pixels(LETTRE),
+                    line_height: text::LineHeight::default(),
+                    font: renderer.default_font(),
+                    horizontal_alignment: iced::alignment::Horizontal::Center,
+                    vertical_alignment: iced::alignment::Vertical::Center,
+                    shaping: text::Shaping::Basic,
+                    wrapping: text::Wrapping::None,
+                };
+                renderer.fill_text(t, Point::new(b.x + x, b.y + y), iced::Color::from_rgb8(215, 215, 220), *viewport);
+            }
+        });
+    }
+}
+
 #[cfg(feature = "view3d")]
 pub(crate) class Programme {
     vue: View3d,
@@ -95,7 +150,13 @@ pub(crate) class Programme {
     /// Le widget, sur toute la place, sur le fond de la vue.
     pub(crate) fn element<'a>(vue: &View3d) -> Element<'a, Sortie> {
         let [r, g, b, a] = vue.fond;
-        let dessin = iced::widget::shader(Programme { vue: vue.clone() }).width(Length::Fill).height(Length::Fill);
+        let dessin: Element<'a, Sortie> = iced::widget::shader(Programme { vue: vue.clone() }).width(Length::Fill).height(Length::Fill).into();
+        // Les noms des axes infinis : du texte par-dessus le dessin.
+        let dessin = if vue.axes && vue.style_axes == super::AxesStyle::SketchUp && vue.lettres_axes {
+            iced::widget::stack![dessin, Element::new(Lettres { vue: vue.clone() })].into()
+        } else {
+            dessin
+        };
         iced::widget::container(dessin)
             .width(Length::Fill)
             .height(Length::Fill)

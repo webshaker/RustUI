@@ -383,9 +383,6 @@ pub class View3d {
     pub(crate) axes: bool,
     pub(crate) style_axes: AxesStyle,
     pub(crate) lettres_axes: bool,
-    /// Pixels reserves en haut et en bas de la vue (les bandeaux de
-    /// `render_sheet`) : les lettres des axes n'y vont pas.
-    pub(crate) bandeaux: f32,
     pub(crate) grille: Option<f32>,
     pub(crate) coupe: Option<Plane>,
     pub(crate) camera: Camera,
@@ -412,7 +409,6 @@ pub class View3d {
             axes: false,
             style_axes: AxesStyle::Gizmo,
             lettres_axes: true,
-            bandeaux: 0.0,
             grille: None,
             coupe: None,
             camera: Camera::new(),
@@ -728,7 +724,21 @@ pub class View3d {
             v.camera.orienter(s);
             v.cadrer(width as f32 / height.max(1) as f32);
         }
-        Gpu::hors_ecran(&v, width.max(1), height.max(1))
+        let mut image = Gpu::hors_ecran(&v, width.max(1), height.max(1))?;
+        v.ecrire_lettres(&mut image, 0.0);
+        Ok(image)
+    }
+
+    /// Les noms des axes infinis (`set_axis_labels`) sur une image rendue
+    /// hors fenetre, en lettres de 14 pixels ; rien en haut et en bas sur
+    /// `bandeaux` pixels.
+    fn ecrire_lettres(&self, image: &mut Image, bandeaux: f32) {
+        const E: u32 = 2;
+        let haut = (7 * E) as f32;
+        for (k, [x, y]) in super::places_des_lettres(self, [image.width as f32, image.height as f32], haut, bandeaux) {
+            let (x, y) = ((x - 2.5 * E as f32).max(0.0) as u32, (y - 3.5 * E as f32).max(0.0) as u32);
+            image.texte(x, y, ["X", "Y", "Z"][k], E, [215, 215, 220, 255]);
+        }
     }
 
     /// Planche de quatre vues, `size` x `size` pixels : Iso (perspective) ;
@@ -754,8 +764,8 @@ pub class View3d {
             v.camera.ortho = ortho;
             v.camera.orienter(vue);
             v.cadrer(1.0);
-            v.bandeaux = (8 + 7 * echelle) as f32;
             let mut image = Gpu::hors_ecran(&v, t, t)?;
+            v.ecrire_lettres(&mut image, (8 + 7 * echelle) as f32);
             image.texte(6, 6, nom, echelle, [255, 255, 255, 255]);
             if let Some(d) = &dimensions {
                 image.texte(6, t.saturating_sub(6 + 7 * echelle), d, echelle, [255, 255, 255, 255]);
@@ -1374,6 +1384,34 @@ mod tests {
         v.set_axis_labels(true);
         let planche = v.render_sheet(400).unwrap();
         planche.save_png(dossier.join("lettres_planche.png")).unwrap();
+    }
+
+    /// Dans le widget : le calque de texte par-dessus la vue (police de
+    /// l'interface, droit), trois lettres en iso. RUSTUI_CAPTURE=dossier : en PNG.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn lettres_des_axes_dans_le_widget() {
+        let mut v = View3d::new();
+        v.show_axes(true);
+        v.set_axes_style(AxesStyle::SketchUp);
+        v.set_view(StdView::Iso);
+        let calque: iced::Element<'_, ()> = iced::Element::new(super::super::Lettres { vue: v.clone() });
+        let image = crate::testing::capture::rendre(&calque, 480, 360);
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            image.save_png(std::path::Path::new(&d).join("lettres_widget.png")).unwrap();
+        }
+        // Les pixels clairs, en groupes : une lettre par groupe, la ou les places le disent.
+        let places = super::super::places_des_lettres(&v, [480.0, 360.0], 15.0, 0.0);
+        assert_eq!(places.len(), 3);
+        for (k, [x, y]) in places {
+            let clairs = (-10..=10)
+                .flat_map(|i| (-10..=10).map(move |j| (i, j)))
+                .filter(|&(i, j)| image.pixel(((x as i32 + i).clamp(0, 479)) as u32, ((y as i32 + j).clamp(0, 359)) as u32).is_some_and(|p| p.red() > 120))
+                .count();
+            assert!(clairs > 10, "la lettre {k} est ecrite en ({x}, {y}) : {clairs} pixels");
+        }
+        v.set_axis_labels(false);
+        assert!(super::super::places_des_lettres(&v, [480.0, 360.0], 15.0, 0.0).is_empty());
     }
 
     /// La grille : au moins 5 pas autour de l'origine (scene vide comprise),
