@@ -981,7 +981,21 @@ pub(crate) fn places_des_lettres(vue: &View3d, taille: [f32; 2], haut: f32, band
             n = -n;
         }
         let c = bout + n * haut * 0.75 - dir * haut * 0.3;
-        places.push((k, [c.x.clamp(marge, (l - marge).max(marge)), c.y.clamp(marge_y, (h - marge_y).max(marge_y))]));
+        let c = [c.x.clamp(marge, (l - marge).max(marge)), c.y.clamp(marge_y, (h - marge_y).max(marge_y))];
+        // Cachee si une piece pleine passe devant son point sur l'axe (celui
+        // du bout, au point de fuite pour un axe qui s'eloigne) : le rayon
+        // de son centre touche une piece moins profonde que ce point.
+        let mut axe = Vec3::ZERO;
+        axe[k] = 1.0;
+        let (o, r) = vue.rayon(bout.x, bout.y, l, h);
+        let b = axe.dot(r);
+        let point = if 1.0 - b * b > 1e-9 { axe * ((axe.dot(o) - b * r.dot(o)) / (1.0 - b * b)) } else { fin.unwrap_or(Vec3::ZERO) };
+        let (o, r) = vue.rayon(c[0], c[1], l, h);
+        let avant = camera.avant();
+        if vue.lancer_opaque(o, r).is_some_and(|t| (Vec3::from(t.point) - o).dot(avant) < (point - o).dot(avant)) {
+            continue;
+        }
+        places.push((k, c));
     }
     places
 }

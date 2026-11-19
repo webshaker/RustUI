@@ -931,11 +931,23 @@ pub class View3d {
     /// Le triangle le plus proche le long du rayon (`d` unitaire), du cote
     /// garde par la coupe.
     pub(crate) fn lancer(&self, o: Vec3, d: Vec3) -> Option<Hit> {
+        self.lancer_parmi(o, d, |i| i.pickable)
+    }
+
+    /// Le point le plus proche le long du rayon sur une piece qui cache ce
+    /// qui est derriere : pleine et opaque (ni fantome, ni fil de fer, ni
+    /// translucide ; designable ou non).
+    pub(crate) fn lancer_opaque(&self, o: Vec3, d: Vec3) -> Option<Hit> {
+        self.lancer_parmi(o, d, |i| i.style == Style::Solid && i.color[3] >= 0.999)
+    }
+
+    /// `lancer`, sur les maillages visibles que `garder` retient.
+    fn lancer_parmi(&self, o: Vec3, d: Vec3, garder: impl Fn(&Instance) -> bool) -> Option<Hit> {
         let coupe = self.coupe.map(|s| (Vec3::from(s.normal).normalize_or_zero(), Vec3::from(s.point)));
         let mut meilleur: Option<Hit> = None;
         for (id, m) in &self.maillages {
             let inst = &m.instance;
-            if inst.style == Style::Hidden || !inst.pickable {
+            if inst.style == Style::Hidden || !garder(inst) {
                 continue;
             }
             let modele = Mat4::from_cols_array_2d(&inst.transform);
@@ -1384,6 +1396,49 @@ mod tests {
         v.set_axis_labels(true);
         let planche = v.render_sheet(400).unwrap();
         planche.save_png(dossier.join("lettres_planche.png")).unwrap();
+    }
+
+    /// Une lettre suit la profondeur : cachee quand une piece pleine passe
+    /// devant son point sur l'axe ; visible sans la piece, ou a travers un
+    /// fantome. Comme dans Bool3D : un bloc 20 x 20 x 10 a l'origine, vu
+    /// presque de face, +X qui s'eloigne (point de fuite derriere le bloc).
+    #[test]
+    fn lettre_cachee_par_une_piece() {
+        let mut v = View3d::new();
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.show_axes(true);
+        v.set_axes_style(AxesStyle::SketchUp);
+        v.show_grid(Some(10.0));
+        let id = v.add_mesh(cube());
+        // cube() : de -1 a 1 ; le bloc de 0 a 20, 0 a 20, 0 a 10.
+        let bloc = Mat4::from_translation(Vec3::new(10.0, 10.0, 5.0)) * Mat4::from_scale(Vec3::new(10.0, 10.0, 5.0));
+        let plein = Instance { color: [0.88, 0.76, 0.42, 1.0], transform: bloc.to_cols_array_2d(), edges: false, ..Default::default() };
+        v.set_instance(id, plein);
+        v.camera.ortho = false;
+        v.set_view(StdView::Front);
+        // Le regard presque le long de +X, un peu d'en haut.
+        let yaw = (-180..180).map(|y| y as f32).find(|&y| {
+            let mut c = v.camera;
+            c.yaw = y;
+            c.avant().x > 0.97
+        });
+        v.camera.yaw = yaw.expect("un regard le long de +X") + 0.0;
+        v.camera.pitch = 3.0;
+        v.fit_all();
+        let (l, h) = (480.0, 360.0);
+        let x = |v: &View3d| super::super::places_des_lettres(v, [l, h], 15.0, 0.0).iter().any(|(k, _)| *k == 0);
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        if let Ok(i) = v.render(480, 360, None) {
+            i.save_png(dossier.join("lettre_cachee.png")).unwrap();
+        }
+        assert!(!x(&v), "le X, derriere le bloc, ne s'ecrit pas");
+        v.set_instance(id, Instance { style: Style::Ghost(0.4), ..plein });
+        assert!(x(&v), "a travers un fantome, il s'ecrit");
+        v.set_instance(id, Instance { style: Style::Hidden, ..plein });
+        assert!(x(&v), "sans le bloc, il s'ecrit");
+        if let Ok(i) = v.render(480, 360, None) {
+            i.save_png(dossier.join("lettre_visible.png")).unwrap();
+        }
     }
 
     /// Dans le widget : le calque de texte par-dessus la vue (police de
