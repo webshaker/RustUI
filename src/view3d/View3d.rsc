@@ -1196,6 +1196,11 @@ mod tests {
     /// de l'axe dans l'image (au-dela de 10 pixels de l'origine) ou l'on voit
     /// sa couleur, a 4 pixels pres (le pointille).
     fn demi_axes_vus(v: &View3d, image: &Image) -> [f32; 6] {
+        demi_axes_vus_pres(v, image, f32::INFINITY)
+    }
+
+    /// Pareil, jusqu'a `max` pixels de l'origine.
+    fn demi_axes_vus_pres(v: &View3d, image: &Image, max: f32) -> [f32; 6] {
         let (l, h) = (image.width as f32, image.height as f32);
         let (c, r) = v.sphere();
         let vp = v.camera.projection(l / h, c, r) * v.camera.vue();
@@ -1214,7 +1219,7 @@ mod tests {
                 while t < 1e7 {
                     t *= 1.05;
                     let Some(p) = ecran(d * t) else { continue };
-                    if p.x < 4.0 || p.y < 4.0 || p.x > l - 5.0 || p.y > h - 5.0 || p.distance(o) < 10.0 {
+                    if p.x < 4.0 || p.y < 4.0 || p.x > l - 5.0 || p.y > h - 5.0 || p.distance(o) < 10.0 || p.distance(o) > max {
                         continue;
                     }
                     // Sous une piece (gris) : cache, a juste titre.
@@ -1263,6 +1268,19 @@ mod tests {
             image.save_png(dossier.join(format!("{nom}.png"))).unwrap();
             let vus = demi_axes_vus(&v, &image);
             assert!(vus.iter().all(|&f| f > 0.6), "{nom} : +X -X +Y -Y +Z -Z vus a {vus:?}");
+        }
+        // Comme dans Bool3D : une grande vue (800 x 840), la camera loin, en
+        // hauteur, du cote -Y ou -X ; les 50 premiers pixels depuis l'origine.
+        for (nom, yaw, zoom) in [("axes_vide_grand", -100.0f32, 8.0), ("axes_vide_grand_x", -170.0, 20.0)] {
+            v.camera.ortho = false;
+            v.set_view(StdView::Iso);
+            v.camera.yaw = yaw;
+            v.camera.pitch = 35.0;
+            v.camera.distance *= zoom;
+            let image = v.render(800, 840, None).unwrap();
+            image.save_png(dossier.join(format!("{nom}.png"))).unwrap();
+            let vus = demi_axes_vus_pres(&v, &image, 50.0);
+            assert!(vus.iter().all(|&f| f > 0.6), "{nom} : +X -X +Y -Y +Z -Z vus a {vus:?} (50 premiers pixels)");
         }
         // Une piece au centre : les axes caches seulement par elle.
         let id = v.add_mesh(cube());

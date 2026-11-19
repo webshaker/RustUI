@@ -987,7 +987,10 @@ fn axes_infinis(camera: &Camera, vue_proj: Mat4, plans: (f32, f32), taille: [f32
                         t1 = t1.min(-f0 / f1);
                     }
                 }
-                if t1 - t0 <= fin * 1e-7 {
+                // Vide ou presque, relativement a sa propre place (pas a `fin`,
+                // qui vaut des milliards pour un axe qui s'eloigne : le morceau
+                // entre les plans, de quelques centaines, passait pour vide).
+                if t1 - t0 <= t1.abs().max(t0.abs()) * 1e-6 {
                     continue;
                 }
                 let (a, b) = (d * t0, d * t1);
