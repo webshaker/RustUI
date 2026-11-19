@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 #[cfg(feature = "ia")]
-use super::Price;
+use super::{Price, format_cost};
 
 /// Les prix des modeles actuels de Claude (dollars par million de jetons :
 /// entree, sortie, lecture du cache), au 2026-11. Haiku 5.5 : jusqu'a 100 k
@@ -77,11 +77,22 @@ pub class ChatSettings {
     /// Le prix de chaque modele, en dollars par million de jetons. Sans prix
     /// pour le modele, on ne compte que les jetons.
     pub prices: BTreeMap<String, Price>,
+    /// La devise d'affichage des couts (`$` par defaut) et son taux :
+    /// 1 $ = `rate` `currency`. Les prix restent en dollars (ceux que publient
+    /// les fournisseurs) ; seul l'affichage est converti. Aucun taux en dur :
+    /// a saisir.
+    pub currency: String,
+    pub rate: f64,
 
     /// Claude, `claude-opus-5-5`, effort `medium`, les prix des modeles
     /// actuels de Claude (rien pour ChatGPT : a saisir).
     pub fn new() -> Self {
-        ChatSettings { provider: Provider::Claude, claude_model: "claude-opus-5-5".into(), chatgpt_model: String::new(), effort: "medium".into(), base_url: None, prices: prix_par_defaut() }
+        ChatSettings { provider: Provider::Claude, claude_model: "claude-opus-5-5".into(), chatgpt_model: String::new(), effort: "medium".into(), base_url: None, prices: prix_par_defaut(), currency: "$".into(), rate: 1.0 }
+    }
+
+    /// Un cout en dollars, dans la devise d'affichage : « 1.22€ ».
+    pub fn cost_label(&self, dollars: f64) -> String {
+        format_cost(dollars, &self.currency, self.rate)
     }
 
     /// Le prix du modele choisi, s'il est connu.
@@ -129,6 +140,12 @@ pub class ChatSettings {
         s.chatgpt_model = texte("chatgpt_model", "");
         s.effort = texte("effort", &s.effort);
         s.base_url = v["base_url"].as_str().map(str::to_owned);
+        if let Some(c) = v["currency"].as_str() {
+            s.currency = c.to_owned();
+        }
+        if let Some(t) = v["rate"].as_f64().filter(|t| *t > 0.0) {
+            s.rate = t;
+        }
         // Les prix du fichier, par-dessus ceux par defaut.
         if let Some(prix) = v["prices"].as_object() {
             for (modele, p) in prix {
@@ -149,6 +166,8 @@ pub class ChatSettings {
             "chatgpt_model": self.chatgpt_model,
             "effort": self.effort,
             "base_url": self.base_url,
+            "currency": self.currency,
+            "rate": self.rate,
             "prices": self.prices.iter().map(|(m, p)| (m.clone(), json!({ "input": p.input, "output": p.output, "cache_read": p.cache_read }))).collect::<serde_json::Map<_, _>>(),
         });
         if let Some(dossier) = path.parent() {

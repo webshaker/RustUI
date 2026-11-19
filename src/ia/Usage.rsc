@@ -12,22 +12,23 @@ pub struct Price {
     pub cache_read: f64,
 }
 
-/// Un nombre de jetons lisible : 850, 12,3 k, 1,2 M.
+/// Un nombre de jetons lisible : 850, 12.3 k, 1.2 M.
 #[cfg(feature = "ia")]
 fn jetons(n: u64) -> String {
-    let virgule = |x: f64| format!("{x:.1}").replace('.', ",");
     match n {
         0..1000 => n.to_string(),
-        1000..1_000_000 => format!("{} k", virgule(n as f64 / 1e3)),
-        _ => format!("{} M", virgule(n as f64 / 1e6)),
+        1000..1_000_000 => format!("{:.1} k", n as f64 / 1e3),
+        _ => format!("{:.1} M", n as f64 / 1e6),
     }
 }
 
-/// Des dollars lisibles : 0,08 $, et plus de decimales sous le cent.
+/// Un montant en dollars, converti et lisible : `dollars` x `rate`, deux
+/// decimales (plus sous le centime), point decimal, symbole colle : 1.22€,
+/// 0.0035$.
 #[cfg(feature = "ia")]
-pub(crate) fn dollars(d: f64) -> String {
-    let texte = if d > 0.0 && d < 0.01 { format!("{d:.4}") } else { format!("{d:.2}") };
-    format!("{} $", texte.replace('.', ","))
+pub fn format_cost(dollars: f64, currency: &str, rate: f64) -> String {
+    let v = dollars * rate;
+    if v > 0.0 && v < 0.01 { format!("{v:.4}{currency}") } else { format!("{v:.2}{currency}") }
 }
 
 #[cfg(feature = "ia")]
@@ -77,20 +78,25 @@ pub class Usage {
         };
     }
 
-    /// « 12,3 k entrée · 1,8 k sortie · 0,08 $ » (sans le prix s'il manque).
+    /// « 12.3 k entrée · 1.8 k sortie · 0.09$ » (sans le prix s'il manque).
     pub fn label(&self) -> String {
+        self.label_in("$", 1.0)
+    }
+
+    /// Comme `label`, le cout converti (1 $ = `rate` `currency`).
+    pub fn label_in(&self, currency: &str, rate: f64) -> String {
         let mut t = format!("{} entrée · {} sortie", jetons(self.prompt_tokens()), jetons(self.output_tokens));
         if let Some(c) = self.cost {
-            t.push_str(&format!(" · {}", dollars(c)));
+            t.push_str(&format!(" · {}", format_cost(c, currency, rate)));
         }
         t
     }
 
-    /// Comme `label`, avec la part du cache.
-    pub fn detail(&self) -> String {
+    /// Comme `label_in`, avec la part du cache.
+    pub fn detail_in(&self, currency: &str, rate: f64) -> String {
         let cache = self.cache_read_input_tokens + self.cache_creation_input_tokens;
         if cache == 0 {
-            return self.label();
+            return self.label_in(currency, rate);
         }
         let mut t = format!(
             "{} entrée (dont {} lus et {} écrits dans le cache) · {} sortie",
@@ -100,7 +106,7 @@ pub class Usage {
             jetons(self.output_tokens)
         );
         if let Some(c) = self.cost {
-            t.push_str(&format!(" · {}", dollars(c)));
+            t.push_str(&format!(" · {}", format_cost(c, currency, rate)));
         }
         t
     }

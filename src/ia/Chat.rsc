@@ -27,7 +27,7 @@ use crate::colors::*;
 #[cfg(feature = "ia")]
 use crate::editor::{Action, Binding, Content, KeyPress, Status, Style, TextEditor};
 #[cfg(feature = "ia")]
-use super::{ChatSettings, Engrenage, Evenement, Fin, KeyStore, Price, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
+use super::{ChatSettings, Engrenage, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
 
 /// Les niveaux d'effort de Claude proposes dans les reglages.
 #[cfg(feature = "ia")]
@@ -50,6 +50,9 @@ pub(crate) enum ChatMsg {
     /// Les prix du modele, en dollars par million de jetons (saisie).
     PrixEntree(String),
     PrixSortie(String),
+    /// La devise d'affichage et son taux (1 $ = taux devise).
+    Devise(String),
+    Taux(String),
     Cle(String),
     EnregistrerCle,
     EffacerCle,
@@ -85,9 +88,9 @@ struct EnCours {
     /// La longueur de l'historique avant le message envoye (pour l'en retirer
     /// si la reponse echoue : l'historique reste en alternance).
     tours: usize,
-    /// Les jetons de la reponse jusqu'ici, et le prix du modele a l'envoi.
+    /// Les jetons de la reponse jusqu'ici, et le modele qui repond.
     usage: Usage,
-    prix: Option<Price>,
+    modele: String,
 }
 
 /// Lance la requete dans un fil de fond.
@@ -191,11 +194,14 @@ pub class Chat {
     /// Le resultat d'un test ou d'un enregistrement ; `true` : une erreur.
     message_reglages: Option<(String, bool)>,
     max_tokens: u32,
-    /// Les jetons et le cout : de la discussion, de la session (toutes
-    /// discussions confondues), de la derniere reponse.
-    usage_discussion: Usage,
-    usage_session: Usage,
-    derniere: Option<Usage>,
+    /// Les jetons de chaque reponse (et le modele qui l'a donnee), sans prix :
+    /// le cout se calcule a l'affichage, aux prix du moment (un prix saisi
+    /// apres coup compte tout de suite). La discussion, et la session (toutes
+    /// discussions confondues, tests des reglages compris).
+    discussion: Vec<(String, Usage)>,
+    session: Vec<(String, Usage)>,
+    /// La devise et le taux en cours de saisie (reglages).
+    devise_saisie: (String, String),
     /// Les prix d'entree et de sortie en cours de saisie (reglages).
     prix_saisie: (String, String),
 
@@ -216,9 +222,9 @@ pub class Chat {
             cle_presente: None,
             message_reglages: None,
             max_tokens: 64000,
-            usage_discussion: Usage::default(),
-            usage_session: Usage::default(),
-            derniere: None,
+            discussion: vec![],
+            session: vec![],
+            devise_saisie: (String::new(), String::new()),
             prix_saisie: (String::new(), String::new()),
         }
     }
@@ -301,7 +307,7 @@ pub class Chat {
         let (recu, arret) = lancer(requete(&self.reglages, &cle, system, &self.historique, self.max_tokens));
         self.fil.push(bulle(true, texte));
         self.fil.push(bulle(false, ""));
-        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), prix: self.reglages.price() });
+        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), modele: self.reglages.model().to_owned() });
         true
     }
 
@@ -327,7 +333,7 @@ pub class Chat {
                     c.usage.output_tokens = c.usage.output_tokens.max(b.texte.chars().count() as u64 / 4);
                 }
             }
-            self.compter(c.usage, c.prix, true);
+            self.compter(c.usage, c.modele, true);
         }
     }
 
@@ -337,36 +343,65 @@ pub class Chat {
         self.stop();
         self.fil.clear();
         self.historique.clear();
-        self.usage_discussion = Usage::default();
-        self.derniere = None;
+        self.discussion.clear();
     }
 
-    /// Les jetons et le cout de la discussion en cours.
+    /// Des reponses comptees ensemble, chacune au prix de son modele.
+    fn total(&self, reponses: &[(String, Usage)]) -> Usage {
+        let mut total = Usage::default();
+        for (modele, u) in reponses {
+            total.add(&u.priced(self.reglages.prices.get(modele).copied()));
+        }
+        total
+    }
+
+    /// Les jetons et le cout (en dollars) de la discussion en cours.
     pub fn usage(&self) -> Usage {
-        self.usage_discussion
+        self.total(&self.discussion)
     }
 
     /// Les jetons et le cout de la session, toutes discussions confondues
     /// (et les tests des reglages).
     pub fn session_usage(&self) -> Usage {
-        self.usage_session
+        self.total(&self.session)
     }
 
     /// Les jetons et le cout de la derniere reponse.
     pub fn last_usage(&self) -> Option<Usage> {
-        self.derniere
+        self.discussion.last().map(|r| self.total(std::slice::from_ref(r)))
+    }
+
+    /// Le texte de l'en-tete : « ChatGPT · gpt-5 · 1.22€ » (le cout de la
+    /// discussion dans la devise d'affichage), ou « · prix ? » sans prix
+    /// pour le modele.
+    pub fn header(&self) -> String {
+        let modele = if self.reglages.model().is_empty() { "modèle à choisir" } else { self.reglages.model() };
+        let cout = match self.reglages.price() {
+            Some(_) => self.reglages.cost_label(self.usage().cost.unwrap_or(0.0)),
+            None => "prix ?".into(),
+        };
+        format!("{} · {modele} · {cout}", self.reglages.provider.label())
+    }
+
+    /// La devise d'affichage des couts et son taux (1 $ = `rate` `currency`),
+    /// si les reglages n'en ont pas deja une autre que le dollar.
+    pub fn with_currency(mut self, currency: &str, rate: f64) -> Self {
+        if self.reglages.currency == "$" && self.reglages.rate == 1.0 && rate > 0.0 {
+            self.reglages.currency = currency.to_owned();
+            self.reglages.rate = rate;
+            self.sauver();
+        }
+        self
     }
 
     /// Ajoute une reponse aux compteurs (rien si elle n'a rien coute).
-    fn compter(&mut self, usage: Usage, prix: Option<Price>, discussion: bool) {
+    fn compter(&mut self, usage: Usage, modele: String, discussion: bool) {
         if usage.is_empty() {
             return;
         }
-        let usage = usage.priced(prix);
-        self.usage_session.add(&usage);
+        self.session.push((modele.clone(), usage));
         if discussion {
-            self.usage_discussion.add(&usage);
-            self.derniere = Some(usage);
+            self.discussion.push((modele, usage));
         }
     }
 
@@ -388,7 +423,7 @@ pub class Chat {
                 None => self.essai = Some(e),
                 Some(m) => {
                     self.message_reglages = Some(m);
-                    self.compter(e.usage, e.prix, false);
+                    self.compter(e.usage, e.modele, false);
                     change = true;
                 }
             }
@@ -439,7 +474,7 @@ pub class Chat {
             }
         }
         // Refusee, arretee par une erreur : facturee quand meme.
-        self.compter(c.usage, c.prix, true);
+        self.compter(c.usage, c.modele, true);
         true
     }
 
@@ -461,11 +496,12 @@ pub class Chat {
 
     /// Les champs de prix reprennent celui du modele choisi.
     fn lire_prix(&mut self) {
-        let nombre = |x: f64| x.to_string().replace('.', ",");
+        let nombre = |x: f64| x.to_string();
         self.prix_saisie = match self.reglages.price() {
             Some(p) => (nombre(p.input), nombre(p.output)),
             None => (String::new(), String::new()),
         };
+        self.devise_saisie = (self.reglages.currency.clone(), self.reglages.rate.to_string());
     }
 
     /// Un champ de prix change : les deux lus, le prix du modele suit (les
@@ -505,7 +541,7 @@ pub class Chat {
         }
         let tour = [Tour::texte(true, "Réponds seulement : OK.")];
         let (recu, arret) = lancer(requete(&reglages, &cle, system, &tour, 1024));
-        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0, usage: Usage::default(), prix: reglages.price() });
+        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0, usage: Usage::default(), modele: reglages.model().to_owned() });
         self.message_reglages = Some(("Test en cours…".into(), false));
     }
 
@@ -557,6 +593,18 @@ pub class Chat {
             ChatMsg::PrixEntree(t) => {
                 self.prix_saisie.0 = t;
                 self.saisir_prix();
+            }
+            ChatMsg::Devise(d) => {
+                self.devise_saisie.0 = d.clone();
+                self.reglages.currency = d.trim().to_owned();
+                self.sauver();
+            }
+            ChatMsg::Taux(t) => {
+                if let Some(taux) = t.trim().replace(',', ".").parse::<f64>().ok().filter(|x| *x > 0.0) {
+                    self.reglages.rate = taux;
+                    self.sauver();
+                }
+                self.devise_saisie.1 = t;
             }
             ChatMsg::PrixSortie(t) => {
                 self.prix_saisie.1 = t;
@@ -611,6 +659,14 @@ pub class Chat {
         .spacing(6)
         .align_y(Alignment::Center);
         page = page.push(reglage("Prix", ligne_prix));
+        // La devise d'affichage : les prix restent en dollars.
+        let devise = text_input("€", &self.devise_saisie.0).size(12).padding(4).width(40).on_input(ChatMsg::Devise);
+        let taux = text_input("taux", &self.devise_saisie.1).size(12).padding(4).width(70).on_input(ChatMsg::Taux);
+        let symbole = if self.reglages.currency.is_empty() { "?" } else { self.reglages.currency.as_str() };
+        let ligne_devise = row![text("afficher en").size(12).color(TEXT_MUTED), devise, text("1 $ =").size(12).color(TEXT_MUTED), taux, text(symbole.to_owned()).size(12).color(TEXT_MUTED)]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        page = page.push(reglage("", ligne_devise));
         let cle = text_input("coller la clé ici", &self.cle_saisie).size(12).padding(4).secure(true).on_input(ChatMsg::Cle).on_submit(ChatMsg::EnregistrerCle);
         let enregistrer = petit("Enregistrer", (!self.cle_saisie.trim().is_empty()).then_some(ChatMsg::EnregistrerCle));
         page = page.push(reglage("Clé API", row![cle, enregistrer].spacing(6).align_y(Alignment::Center)));
@@ -665,27 +721,37 @@ pub class Chat {
     }
 
     pub(crate) fn view(&self) -> Element<'_, ChatMsg> {
-        let modele = if self.reglages.model().is_empty() { "modèle à choisir" } else { self.reglages.model() };
-        let mut entete = row![text(format!("{} · {modele}", self.reglages.provider.label())).size(12).color(TEXT_SECONDARY)].spacing(6).align_y(Alignment::Center);
-        if !self.usage_session.is_empty() {
-            // Le compte de la discussion ; le detail en info-bulle.
+        let r = &self.reglages;
+        let modele = if r.model().is_empty() { "modèle à choisir" } else { r.model() };
+        let gris = |t: String| text(t).size(12).color(TEXT_SECONDARY);
+        // Le cout de la discussion ; sans prix, « prix ? » ouvre les reglages.
+        let cout: Element<'_, ChatMsg> = match r.price() {
+            Some(_) => gris(r.cost_label(self.usage().cost.unwrap_or(0.0))).into(),
+            None => button(text("prix ?").size(12).color(LINK)).padding(0).style(|_, _| button::Style::default()).on_press(ChatMsg::Reglages(true)).into(),
+        };
+        // Le detail (jetons, cache, derniere reponse, session) en info-bulle.
+        let session = self.session_usage();
+        let cout: Element<'_, ChatMsg> = if session.is_empty() {
+            cout
+        } else {
+            let (devise, taux) = (r.currency.as_str(), r.rate);
             let mut detail = vec![];
-            if let Some(d) = &self.derniere {
-                detail.push(format!("Dernière réponse : {}", d.detail()));
+            if let Some(d) = self.last_usage() {
+                detail.push(format!("Dernière réponse : {}", d.detail_in(devise, taux)));
             }
-            detail.push(format!("Discussion : {}", self.usage_discussion.detail()));
-            detail.push(format!("Session : {}", self.usage_session.detail()));
-            if self.usage_session.cost.is_none() {
+            detail.push(format!("Discussion : {}", self.usage().detail_in(devise, taux)));
+            detail.push(format!("Session : {}", session.detail_in(devise, taux)));
+            if r.price().is_none() {
                 detail.push("Sans prix pour ce modèle : indiquez-le dans les réglages.".into());
             }
             let bulle_info = container(text(detail.join("\n")).size(12).color(TEXT))
                 .padding(8)
                 .style(|_| container::Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() });
-            let compte = text(format!("· {}", self.usage_discussion.label())).size(12).color(TEXT_SECONDARY);
-            entete = entete.push(iced::widget::tooltip(compte, bulle_info, iced::widget::tooltip::Position::Bottom));
-        }
+            iced::widget::tooltip(cout, bulle_info, iced::widget::tooltip::Position::Bottom).into()
+        };
         let entete = row![
-            entete,
+            gris(format!("{} · {modele} ·", r.provider.label())),
+            cout,
             Space::with_width(Length::Fill),
             petit("Nouvelle discussion", (!self.fil.is_empty()).then_some(ChatMsg::Nouvelle)),
             engrenage(self.ouverts),
@@ -737,7 +803,7 @@ impl Default for Chat {
 #[cfg(all(test, feature = "ia"))]
 mod tests {
     use super::*;
-    use crate::ia::{FluxClaude, FluxOpenAi, message_d_erreur, pour_l_historique};
+    use crate::ia::{FluxClaude, FluxOpenAi, Price, message_d_erreur, pour_l_historique};
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -1089,8 +1155,9 @@ data: [DONE]
         let mut b = bulle(false, "");
         b.note = Some(("Limite d'utilisation atteinte : réessayez dans un moment.".into(), true));
         chat.fil.push(b);
-        chat.usage_discussion = Usage { input_tokens: 12_300, output_tokens: 1800, ..Usage::default() }.priced(chat.settings().price());
-        chat.usage_session = chat.usage_discussion;
+        let u = Usage { input_tokens: 12_300, output_tokens: 1800, ..Usage::default() };
+        chat.discussion.push(("claude-opus-5-5".into(), u));
+        chat.session.push(("claude-opus-5-5".into(), u));
         chat.lire_prix();
         for (nom, ouverts) in [("ia_discussion", false), ("ia_reglages", true)] {
             chat.ouverts = ouverts;
@@ -1141,10 +1208,10 @@ data: [DONE]
         let u = Usage { input_tokens: 1200, cache_creation_input_tokens: 300, cache_read_input_tokens: 5000, output_tokens: 410, cost: None }.priced(Some(opus));
         assert!((u.cost.unwrap() - 0.0155).abs() < 1e-12, "{:?}", u.cost);
         let u = Usage { input_tokens: 12_300, output_tokens: 1800, ..Usage::default() }.priced(Some(opus));
-        assert_eq!(u.label(), "12,3 k entrée · 1,8 k sortie · 0,09 $");
-        assert_eq!(Usage { input_tokens: 850, output_tokens: 3, ..Usage::default() }.priced(Some(opus)).label(), "850 entrée · 3 sortie · 0,0035 $");
+        assert_eq!(u.label(), "12.3 k entrée · 1.8 k sortie · 0.09$");
+        assert_eq!(Usage { input_tokens: 850, output_tokens: 3, ..Usage::default() }.priced(Some(opus)).label(), "850 entrée · 3 sortie · 0.0035$");
         // Sans prix : les jetons seulement.
-        assert_eq!(Usage { input_tokens: 2_500_000, output_tokens: 10, ..Usage::default() }.label(), "2,5 M entrée · 10 sortie");
+        assert_eq!(Usage { input_tokens: 2_500_000, output_tokens: 10, ..Usage::default() }.label(), "2.5 M entrée · 10 sortie");
         // La somme garde le cout de ce qui a un prix.
         let mut total = u;
         total.add(&Usage { input_tokens: 100, ..Usage::default() });
@@ -1227,6 +1294,62 @@ data: [DONE]
         assert_eq!(lu.prices.get("un-modele").map(|p| (p.input, p.output)), Some((1.25, 10.0)));
         assert_eq!(lu.prices.get("claude-opus-5-5").map(|p| (p.input, p.cache_read)), Some((3.5, 0.35)));
         assert_eq!(lu.prices.get("claude-sonnet-5-5").map(|p| p.input), Some(2.0));
+        let _ = std::fs::remove_dir_all(dossier);
+    }
+
+    #[test]
+    fn en_tete_cout_de_la_discussion_dans_la_devise() {
+        let mut chat = Chat::new().with_key_store(Coffre::default());
+        // Avec un prix, meme sans reponse : 0.00.
+        assert_eq!(chat.header(), "Claude · claude-opus-5-5 · 0.00$");
+        // ChatGPT sans prix : « prix ? » ; un clic ouvre les reglages.
+        let mut s = chat.settings().clone();
+        s.provider = Provider::ChatGpt;
+        s.chatgpt_model = "gpt-5".into();
+        chat.set_settings(s);
+        assert_eq!(chat.header(), "ChatGPT · gpt-5 · prix ?");
+        chat.update(ChatMsg::Reglages(true), None);
+        assert!(chat.ouverts);
+        // Une reponse comptee sans prix, puis le prix saisi : le cout suit tout de suite.
+        chat.compter(Usage { input_tokens: 100_000, output_tokens: 51_500, ..Usage::default() }, "gpt-5".into(), true);
+        assert_eq!(chat.header(), "ChatGPT · gpt-5 · prix ?");
+        chat.update(ChatMsg::PrixEntree("1.25".into()), None);
+        chat.update(ChatMsg::PrixSortie("10".into()), None);
+        // 100 000 x 1,25 + 51 500 x 10 = 640 000 / 1e6 = 0.64 $.
+        assert_eq!(chat.header(), "ChatGPT · gpt-5 · 0.64$");
+        // En euros, au taux saisi (aucun taux en dur).
+        chat.update(ChatMsg::Devise("€".into()), None);
+        chat.update(ChatMsg::Taux("1,9".into()), None);
+        assert_eq!((chat.settings().currency.as_str(), chat.settings().rate), ("€", 1.9));
+        assert_eq!(chat.header(), "ChatGPT · gpt-5 · 1.22€");
+        // Un taux illisible ne change rien.
+        chat.update(ChatMsg::Taux("abc".into()), None);
+        assert_eq!(chat.settings().rate, 1.9);
+        // Sous le centime : plus de chiffres.
+        assert_eq!(chat.settings().cost_label(0.0018), "0.0034€");
+        // Nouvelle discussion : 0.00€.
+        chat.clear();
+        assert_eq!(chat.header(), "ChatGPT · gpt-5 · 0.00€");
+        assert_eq!(chat.session_usage().cost.map(|c| (c * 1000.0).round()), Some(640.0));
+    }
+
+    #[test]
+    fn la_devise_va_dans_le_fichier_de_reglages() {
+        let dossier = std::env::temp_dir().join(format!("rust_ui_ia_devise_{}", std::process::id()));
+        let fichier = dossier.join("ia.json");
+        // Sans reglage enregistre : la devise de l'application.
+        let chat = Chat::new().with_key_store(Coffre::default()).with_settings_file(&fichier).with_currency("€", 0.92);
+        assert_eq!((chat.settings().currency.as_str(), chat.settings().rate), ("€", 0.92));
+        let lu = ChatSettings::load(&fichier).unwrap();
+        assert_eq!((lu.currency.as_str(), lu.rate), ("€", 0.92));
+        // Une devise deja reglee l'emporte sur celle de l'application.
+        let mut chat = Chat::new().with_key_store(Coffre::default()).with_settings_file(&fichier);
+        chat.update(ChatMsg::Devise("CHF".into()), None);
+        chat.update(ChatMsg::Taux("0.8".into()), None);
+        let chat = Chat::new().with_key_store(Coffre::default()).with_settings_file(&fichier).with_currency("€", 0.92);
+        assert_eq!((chat.settings().currency.as_str(), chat.settings().rate), ("CHF", 0.8));
+        // Les prix restent en dollars dans le fichier.
+        assert_eq!(ChatSettings::load(&fichier).unwrap().prices.get("claude-opus-5-5").map(|p| p.input), Some(4.0));
         let _ = std::fs::remove_dir_all(dossier);
     }
 }
