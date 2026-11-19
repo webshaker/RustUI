@@ -5,6 +5,8 @@
 
 #[cfg(feature = "ia")]
 use serde_json::Value;
+#[cfg(feature = "ia")]
+use super::Usage;
 
 /// Comment une reponse s'est terminee.
 #[cfg(feature = "ia")]
@@ -26,6 +28,8 @@ pub(crate) enum Evenement {
     Texte(String),
     /// La fin, et les blocs de contenu de la reponse (pour l'historique).
     Fin { fin: Fin, blocs: Vec<Value> },
+    /// Les jetons de la reponse jusqu'ici (cumules : le dernier compte).
+    Usage(Usage),
     /// Une erreur, en clair.
     Erreur(String),
 }
@@ -86,4 +90,21 @@ pub(crate) fn fin_claude(stop_reason: Option<&str>) -> Fin {
 #[cfg(feature = "ia")]
 pub(crate) fn donnees(ligne: &str) -> Option<&str> {
     ligne.strip_prefix("data:").map(str::trim)
+}
+
+/// Les champs de jetons presents dans `u` (l'objet `usage` de Claude),
+/// ecrits dans `compte` ; les absents ne changent pas.
+#[cfg(feature = "ia")]
+pub(crate) fn lire_usage(u: &Value, compte: &mut Usage) {
+    let champs: [(&str, &mut u64); 4] = [
+        ("input_tokens", &mut compte.input_tokens),
+        ("output_tokens", &mut compte.output_tokens),
+        ("cache_creation_input_tokens", &mut compte.cache_creation_input_tokens),
+        ("cache_read_input_tokens", &mut compte.cache_read_input_tokens),
+    ];
+    for (nom, valeur) in champs {
+        if let Some(n) = u[nom].as_u64() {
+            *valeur = n;
+        }
+    }
 }

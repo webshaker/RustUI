@@ -1,11 +1,12 @@
 //! Le flux SSE de l'API Chat Completions d'OpenAI (ChatGPT) : les
-//! `choices[0].delta.content` jusqu'a `[DONE]`.
+//! `choices[0].delta.content` jusqu'a `[DONE]`, et les jetons dans le dernier
+//! morceau (`stream_options.include_usage`, `choices` vide).
 
 #[cfg(feature = "ia")]
 use serde_json::{Value, json};
 
 #[cfg(feature = "ia")]
-use super::{Evenement, Fin, donnees, message_d_erreur};
+use super::{Evenement, Fin, Usage, donnees, message_d_erreur};
 
 #[cfg(feature = "ia")]
 pub(crate) class FluxOpenAi {
@@ -29,6 +30,13 @@ pub(crate) class FluxOpenAi {
         let Ok(v) = serde_json::from_str::<Value>(d) else { return vec![] };
         if !v["error"].is_null() {
             return vec![Evenement::Erreur(message_d_erreur(None, d))];
+        }
+        // Les jetons : `cached_tokens` est compris dans `prompt_tokens`.
+        if v["usage"].is_object() {
+            let u = &v["usage"];
+            let n = |x: &Value| x.as_u64().unwrap_or(0);
+            let (entree, cache) = (n(&u["prompt_tokens"]), n(&u["prompt_tokens_details"]["cached_tokens"]));
+            return vec![Evenement::Usage(Usage { input_tokens: entree.saturating_sub(cache), cache_read_input_tokens: cache, output_tokens: n(&u["completion_tokens"]), ..Usage::default() })];
         }
         let choix = &v["choices"][0];
         if let Some(r) = choix["finish_reason"].as_str() {

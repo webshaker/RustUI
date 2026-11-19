@@ -73,7 +73,8 @@ pub(crate) fn requete(reglages: &ChatSettings, cle: &str, system: &str, historiq
                 messages.push(json!({ "role": "system", "content": system }));
             }
             messages.extend(historique.iter().map(|t| json!({ "role": if t.utilisateur { "user" } else { "assistant" }, "content": t.en_texte() })));
-            let corps = json!({ "model": modele, "stream": true, "messages": messages });
+            // Les jetons dans le dernier morceau du flux.
+            let corps = json!({ "model": modele, "stream": true, "stream_options": { "include_usage": true }, "messages": messages });
             let entetes = vec![("authorization", format!("Bearer {cle}")), ("content-type", "application/json".to_owned())];
             Requete { url: format!("{}/v1/chat/completions", reglages.base_url()), entetes, corps, fournisseur: Provider::ChatGpt }
         }

@@ -27,7 +27,7 @@ use crate::colors::*;
 #[cfg(feature = "ia")]
 use crate::editor::{Action, Binding, Content, KeyPress, Status, Style, TextEditor};
 #[cfg(feature = "ia")]
-use super::{ChatSettings, Engrenage, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, executer, requete};
+use super::{ChatSettings, Engrenage, Evenement, Fin, KeyStore, Price, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
 
 /// Les niveaux d'effort de Claude proposes dans les reglages.
 #[cfg(feature = "ia")]
@@ -47,6 +47,9 @@ pub(crate) enum ChatMsg {
     Fournisseur(Provider),
     Modele(String),
     Effort(String),
+    /// Les prix du modele, en dollars par million de jetons (saisie).
+    PrixEntree(String),
+    PrixSortie(String),
     Cle(String),
     EnregistrerCle,
     EffacerCle,
@@ -82,6 +85,9 @@ struct EnCours {
     /// La longueur de l'historique avant le message envoye (pour l'en retirer
     /// si la reponse echoue : l'historique reste en alternance).
     tours: usize,
+    /// Les jetons de la reponse jusqu'ici, et le prix du modele a l'envoi.
+    usage: Usage,
+    prix: Option<Price>,
 }
 
 /// Lance la requete dans un fil de fond.
@@ -185,6 +191,13 @@ pub class Chat {
     /// Le resultat d'un test ou d'un enregistrement ; `true` : une erreur.
     message_reglages: Option<(String, bool)>,
     max_tokens: u32,
+    /// Les jetons et le cout : de la discussion, de la session (toutes
+    /// discussions confondues), de la derniere reponse.
+    usage_discussion: Usage,
+    usage_session: Usage,
+    derniere: Option<Usage>,
+    /// Les prix d'entree et de sortie en cours de saisie (reglages).
+    prix_saisie: (String, String),
 
     /// Une discussion vide : Claude, `claude-opus-5-5`, effort `medium`,
     /// cle dans le coffre du systeme.
@@ -203,6 +216,10 @@ pub class Chat {
             cle_presente: None,
             message_reglages: None,
             max_tokens: 64000,
+            usage_discussion: Usage::default(),
+            usage_session: Usage::default(),
+            derniere: None,
+            prix_saisie: (String::new(), String::new()),
         }
     }
 
@@ -284,7 +301,7 @@ pub class Chat {
         let (recu, arret) = lancer(requete(&self.reglages, &cle, system, &self.historique, self.max_tokens));
         self.fil.push(bulle(true, texte));
         self.fil.push(bulle(false, ""));
-        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours });
+        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), prix: self.reglages.price() });
         true
     }
 
@@ -297,41 +314,91 @@ pub class Chat {
     }
 
     /// Arrete la reponse en cours (la connexion est coupee) ; ce qui est
-    /// arrive reste affiche, mais ne part pas dans l'historique.
+    /// arrive reste affiche, mais ne part pas dans l'historique. Elle est
+    /// comptee (elle est facturee) : sa sortie, que l'API n'a pas encore
+    /// dite, est estimee a un jeton pour quatre caracteres recus.
     pub fn stop(&mut self) {
-        if let Some(c) = self.en_cours.take() {
+        if let Some(mut c) = self.en_cours.take() {
             c.arret.store(true, Ordering::Relaxed);
             self.historique.truncate(c.tours);
             if let Some(b) = self.fil.get_mut(c.bulle) {
                 b.note = Some(("Arrêté.".into(), false));
+                if c.usage.output_tokens <= 1 {
+                    c.usage.output_tokens = c.usage.output_tokens.max(b.texte.chars().count() as u64 / 4);
+                }
             }
+            self.compter(c.usage, c.prix, true);
         }
     }
 
-    /// Une nouvelle discussion : le fil et l'historique sont vides.
+    /// Une nouvelle discussion : le fil et l'historique sont vides, le
+    /// compteur de la discussion revient a zero (pas celui de la session).
     pub fn clear(&mut self) {
         self.stop();
         self.fil.clear();
         self.historique.clear();
+        self.usage_discussion = Usage::default();
+        self.derniere = None;
+    }
+
+    /// Les jetons et le cout de la discussion en cours.
+    pub fn usage(&self) -> Usage {
+        self.usage_discussion
+    }
+
+    /// Les jetons et le cout de la session, toutes discussions confondues
+    /// (et les tests des reglages).
+    pub fn session_usage(&self) -> Usage {
+        self.usage_session
+    }
+
+    /// Les jetons et le cout de la derniere reponse.
+    pub fn last_usage(&self) -> Option<Usage> {
+        self.derniere
+    }
+
+    /// Ajoute une reponse aux compteurs (rien si elle n'a rien coute).
+    fn compter(&mut self, usage: Usage, prix: Option<Price>, discussion: bool) {
+        if usage.is_empty() {
+            return;
+        }
+        let usage = usage.priced(prix);
+        self.usage_session.add(&usage);
+        if discussion {
+            self.usage_discussion.add(&usage);
+            self.derniere = Some(usage);
+        }
     }
 
     /// Releve ce qui est arrive ; rend `true` si l'affichage change.
     pub fn poll(&mut self) -> bool {
         let mut change = false;
-        if let Some(e) = self.essai.take() {
-            match e.recu.try_recv() {
-                Ok(Evenement::Fin { .. }) => self.message_reglages = Some(("OK : la clé et le modèle répondent.".into(), false)),
-                Ok(Evenement::Erreur(m)) => self.message_reglages = Some((m, true)),
-                Err(TryRecvError::Disconnected) => self.message_reglages = Some(("La connexion a été coupée.".into(), true)),
-                Ok(Evenement::Texte(_)) | Err(TryRecvError::Empty) => self.essai = Some(e),
+        if let Some(mut e) = self.essai.take() {
+            let fin = loop {
+                match e.recu.try_recv() {
+                    Ok(Evenement::Usage(u)) => e.usage = u,
+                    Ok(Evenement::Texte(_)) => {}
+                    Ok(Evenement::Fin { .. }) => break Some(("OK : la clé et le modèle répondent.".to_owned(), false)),
+                    Ok(Evenement::Erreur(m)) => break Some((m, true)),
+                    Err(TryRecvError::Disconnected) => break Some(("La connexion a été coupée.".into(), true)),
+                    Err(TryRecvError::Empty) => break None,
+                }
+            };
+            match fin {
+                None => self.essai = Some(e),
+                Some(m) => {
+                    self.message_reglages = Some(m);
+                    self.compter(e.usage, e.prix, false);
+                    change = true;
+                }
             }
-            change |= self.essai.is_none();
         }
-        let Some(c) = self.en_cours.take() else { return change };
+        let Some(mut c) = self.en_cours.take() else { return change };
         let mut ajout = String::new();
         let fin = loop {
             match c.recu.try_recv() {
                 Ok(Evenement::Texte(t)) => ajout.push_str(&t),
+                Ok(Evenement::Usage(u)) => c.usage = u,
                 Ok(Evenement::Fin { fin, blocs }) => break Some(Ok((fin, blocs))),
                 Ok(Evenement::Erreur(m)) => break Some(Err(m)),
                 Err(TryRecvError::Empty) => break None,
@@ -371,6 +438,8 @@ pub class Chat {
                 self.historique.truncate(c.tours);
             }
         }
+        // Refusee, arretee par une erreur : facturee quand meme.
+        self.compter(c.usage, c.prix, true);
         true
     }
 
@@ -387,6 +456,31 @@ pub class Chat {
 
     fn verifier_cle(&mut self) {
         self.cle_presente = Some(self.coffre.get(self.reglages.provider).map(|k| k.is_some_and(|k| !k.trim().is_empty())));
+        self.lire_prix();
+    }
+
+    /// Les champs de prix reprennent celui du modele choisi.
+    fn lire_prix(&mut self) {
+        let nombre = |x: f64| x.to_string().replace('.', ",");
+        self.prix_saisie = match self.reglages.price() {
+            Some(p) => (nombre(p.input), nombre(p.output)),
+            None => (String::new(), String::new()),
+        };
+    }
+
+    /// Un champ de prix change : les deux lus, le prix du modele suit (les
+    /// deux vides : plus de prix ; l'un illisible : rien ne change).
+    fn saisir_prix(&mut self) {
+        let lire = |t: &str| t.trim().replace(',', ".").parse::<f64>().ok().filter(|x| *x >= 0.0);
+        let (entree, sortie) = (&self.prix_saisie.0, &self.prix_saisie.1);
+        if entree.trim().is_empty() && sortie.trim().is_empty() {
+            self.reglages.set_price(None, None);
+        } else if let (Some(e), Some(s)) = (lire(entree), lire(sortie)) {
+            self.reglages.set_price(Some(e), Some(s));
+        } else {
+            return;
+        }
+        self.sauver();
     }
 
     /// Une petite requete : la cle et le modele repondent-ils ?
@@ -411,7 +505,7 @@ pub class Chat {
         }
         let tour = [Tour::texte(true, "Réponds seulement : OK.")];
         let (recu, arret) = lancer(requete(&reglages, &cle, system, &tour, 1024));
-        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0 });
+        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0, usage: Usage::default(), prix: reglages.price() });
         self.message_reglages = Some(("Test en cours…".into(), false));
     }
 
@@ -454,10 +548,19 @@ pub class Chat {
                     Provider::ChatGpt => self.reglages.chatgpt_model = m,
                 }
                 self.sauver();
+                self.lire_prix();
             }
             ChatMsg::Effort(e) => {
                 self.reglages.effort = e;
                 self.sauver();
+            }
+            ChatMsg::PrixEntree(t) => {
+                self.prix_saisie.0 = t;
+                self.saisir_prix();
+            }
+            ChatMsg::PrixSortie(t) => {
+                self.prix_saisie.1 = t;
+                self.saisir_prix();
             }
             ChatMsg::Cle(c) => self.cle_saisie = c,
             ChatMsg::EnregistrerCle => {
@@ -499,6 +602,15 @@ pub class Chat {
             let efforts = row(EFFORTS.iter().map(|e| choix(e, r.effort == *e, ChatMsg::Effort((*e).to_owned())))).spacing(4);
             page = page.push(reglage("Effort", efforts));
         }
+        let prix = |indication: &str, valeur: &str, m: fn(String) -> ChatMsg| text_input(indication, valeur).size(12).padding(4).width(70).on_input(m);
+        let ligne_prix = row![
+            prix("entrée", &self.prix_saisie.0, ChatMsg::PrixEntree),
+            prix("sortie", &self.prix_saisie.1, ChatMsg::PrixSortie),
+            text("$ par million de jetons (entrée, sortie)").size(12).color(TEXT_MUTED),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        page = page.push(reglage("Prix", ligne_prix));
         let cle = text_input("coller la clé ici", &self.cle_saisie).size(12).padding(4).secure(true).on_input(ChatMsg::Cle).on_submit(ChatMsg::EnregistrerCle);
         let enregistrer = petit("Enregistrer", (!self.cle_saisie.trim().is_empty()).then_some(ChatMsg::EnregistrerCle));
         page = page.push(reglage("Clé API", row![cle, enregistrer].spacing(6).align_y(Alignment::Center)));
@@ -554,8 +666,26 @@ pub class Chat {
 
     pub(crate) fn view(&self) -> Element<'_, ChatMsg> {
         let modele = if self.reglages.model().is_empty() { "modèle à choisir" } else { self.reglages.model() };
+        let mut entete = row![text(format!("{} · {modele}", self.reglages.provider.label())).size(12).color(TEXT_SECONDARY)].spacing(6).align_y(Alignment::Center);
+        if !self.usage_session.is_empty() {
+            // Le compte de la discussion ; le detail en info-bulle.
+            let mut detail = vec![];
+            if let Some(d) = &self.derniere {
+                detail.push(format!("Dernière réponse : {}", d.detail()));
+            }
+            detail.push(format!("Discussion : {}", self.usage_discussion.detail()));
+            detail.push(format!("Session : {}", self.usage_session.detail()));
+            if self.usage_session.cost.is_none() {
+                detail.push("Sans prix pour ce modèle : indiquez-le dans les réglages.".into());
+            }
+            let bulle_info = container(text(detail.join("\n")).size(12).color(TEXT))
+                .padding(8)
+                .style(|_| container::Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() });
+            let compte = text(format!("· {}", self.usage_discussion.label())).size(12).color(TEXT_SECONDARY);
+            entete = entete.push(iced::widget::tooltip(compte, bulle_info, iced::widget::tooltip::Position::Bottom));
+        }
         let entete = row![
-            text(format!("{} · {modele}", self.reglages.provider.label())).size(12).color(TEXT_SECONDARY),
+            entete,
             Space::with_width(Length::Fill),
             petit("Nouvelle discussion", (!self.fil.is_empty()).then_some(ChatMsg::Nouvelle)),
             engrenage(self.ouverts),
@@ -636,7 +766,7 @@ mod tests {
     }
 
     const CLAUDE: &str = r#"event: message_start
-data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-5"}}
+data: {"type":"message_start","message":{"id":"msg_1","model":"claude-opus-5-5","usage":{"input_tokens":1200,"cache_creation_input_tokens":300,"cache_read_input_tokens":5000,"output_tokens":1}}}
 
 event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
@@ -649,14 +779,14 @@ data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text
 data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"jour"}}
 data: {"type":"content_block_stop","index":1}
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":410}}
 data: {"type":"message_stop"}
 "#;
 
     #[test]
     fn flux_claude_texte_reflexion_signee_et_fin() {
         let mut f = FluxClaude::new();
-        let e = lignes(CLAUDE, |l| f.ligne(l));
+        let e: Vec<_> = lignes(CLAUDE, |l| f.ligne(l)).into_iter().filter(|e| !matches!(e, Evenement::Usage(_))).collect();
         assert_eq!(e[..2], [Evenement::Texte("Bon".into()), Evenement::Texte("jour".into())]);
         let Evenement::Fin { fin, blocs } = &e[2] else { panic!("{e:?}") };
         assert_eq!(*fin, Fin::Complete);
@@ -959,6 +1089,9 @@ data: [DONE]
         let mut b = bulle(false, "");
         b.note = Some(("Limite d'utilisation atteinte : réessayez dans un moment.".into(), true));
         chat.fil.push(b);
+        chat.usage_discussion = Usage { input_tokens: 12_300, output_tokens: 1800, ..Usage::default() }.priced(chat.settings().price());
+        chat.usage_session = chat.usage_discussion;
+        chat.lire_prix();
         for (nom, ouverts) in [("ia_discussion", false), ("ia_reglages", true)] {
             chat.ouverts = ouverts;
             chat.cle_presente = Some(Ok(ouverts));
@@ -967,5 +1100,133 @@ data: [DONE]
                 image.save_png(std::path::Path::new(&d).join(format!("{nom}.png"))).unwrap();
             }
         }
+    }
+
+    /// Le dernier compte de jetons d'un flux.
+    fn dernier_usage(evenements: Vec<Evenement>) -> Usage {
+        evenements.into_iter().filter_map(|e| if let Evenement::Usage(u) = e { Some(u) } else { None }).next_back().expect("des jetons")
+    }
+
+    #[test]
+    fn jetons_des_flux_claude_et_openai() {
+        // Claude : l'entree a message_start, la sortie cumulee a message_delta.
+        let mut f = FluxClaude::new();
+        let u = dernier_usage(lignes(CLAUDE, |l| f.ligne(l)));
+        assert_eq!((u.input_tokens, u.cache_creation_input_tokens, u.cache_read_input_tokens, u.output_tokens), (1200, 300, 5000, 410));
+        assert_eq!(u.prompt_tokens(), 6500);
+
+        // OpenAI : le dernier morceau, `choices` vide ; le cache est compris dans prompt_tokens.
+        let flux = r#"data: {"choices":[{"delta":{"content":"Bonjour"},"finish_reason":"stop"}],"usage":null}
+data: {"choices":[],"usage":{"prompt_tokens":2000,"completion_tokens":150,"prompt_tokens_details":{"cached_tokens":1500}}}
+data: [DONE]
+"#;
+        let mut f = FluxOpenAi::new();
+        let e = lignes(flux, |l| f.ligne(l));
+        assert!(matches!(e.last(), Some(Evenement::Fin { fin: Fin::Complete, .. })));
+        let u = dernier_usage(e);
+        assert_eq!((u.input_tokens, u.cache_read_input_tokens, u.output_tokens), (500, 1500, 150));
+
+        // La requete de ChatGPT demande ces jetons.
+        let mut s = ChatSettings::new();
+        s.provider = Provider::ChatGpt;
+        assert_eq!(requete(&s, "k", "", &[Tour::texte(true, "x")], 10).corps["stream_options"], json!({ "include_usage": true }));
+    }
+
+    #[test]
+    fn cout_et_affichage() {
+        let s = ChatSettings::new();
+        let opus = s.price().expect("prix d'Opus 5.5 par defaut");
+        assert_eq!((opus.input, opus.output, opus.cache_read), (4.0, 20.0, 0.20));
+        // 1200 x 4 + 300 x 4 x 1,25 + 5000 x 0,20 + 410 x 20 = 15 500 dollars par million.
+        let u = Usage { input_tokens: 1200, cache_creation_input_tokens: 300, cache_read_input_tokens: 5000, output_tokens: 410, cost: None }.priced(Some(opus));
+        assert!((u.cost.unwrap() - 0.0155).abs() < 1e-12, "{:?}", u.cost);
+        let u = Usage { input_tokens: 12_300, output_tokens: 1800, ..Usage::default() }.priced(Some(opus));
+        assert_eq!(u.label(), "12,3 k entrée · 1,8 k sortie · 0,09 $");
+        assert_eq!(Usage { input_tokens: 850, output_tokens: 3, ..Usage::default() }.priced(Some(opus)).label(), "850 entrée · 3 sortie · 0,0035 $");
+        // Sans prix : les jetons seulement.
+        assert_eq!(Usage { input_tokens: 2_500_000, output_tokens: 10, ..Usage::default() }.label(), "2,5 M entrée · 10 sortie");
+        // La somme garde le cout de ce qui a un prix.
+        let mut total = u;
+        total.add(&Usage { input_tokens: 100, ..Usage::default() });
+        assert_eq!((total.input_tokens, total.cost), (12_400, u.cost));
+
+        // Les autres prix par defaut ; ChatGPT : aucun, a saisir.
+        let prix = |m: &str| s.prices.get(m).map(|p| (p.input, p.output, p.cache_read));
+        assert_eq!(prix("claude-sonnet-5-5"), Some((2.0, 10.0, 0.10)));
+        assert_eq!(prix("claude-haiku-5-5"), Some((0.10, 0.50, 0.01)));
+        assert_eq!(prix("claude-fable-5-2"), Some((8.0, 40.0, 0.20)));
+        let mut s = ChatSettings::new();
+        s.provider = Provider::ChatGpt;
+        s.chatgpt_model = "un-modele".into();
+        assert_eq!(s.price(), None);
+        s.set_price(Some(1.0), Some(8.0));
+        assert_eq!(s.price(), Some(Price { input: 1.0, output: 8.0, cache_read: 0.1 }));
+    }
+
+    #[test]
+    fn compteurs_de_la_discussion_et_de_la_session() {
+        let (a, _) = serveur("200 OK", CLAUDE, std::time::Duration::ZERO);
+        let mut chat = discussion(&a);
+        chat.send("Salut", "");
+        attendre(&mut chat);
+        let attendu = Usage { input_tokens: 1200, cache_creation_input_tokens: 300, cache_read_input_tokens: 5000, output_tokens: 410, cost: Some(0.0155) };
+        let u = chat.usage();
+        assert_eq!((u.prompt_tokens(), u.output_tokens), (6500, 410));
+        assert!((u.cost.unwrap() - 0.0155).abs() < 1e-12);
+        assert_eq!(chat.last_usage().map(|u| u.output_tokens), Some(attendu.output_tokens));
+
+        // Une reponse refusee est facturee : elle compte.
+        let (a, _) = serveur("200 OK", &CLAUDE.replace("end_turn", "refusal"), std::time::Duration::ZERO);
+        adresse(&mut chat, a);
+        chat.send("Et ça ?", "");
+        attendre(&mut chat);
+        assert_eq!(chat.usage().output_tokens, 820);
+        // Une erreur avant le premier octet ne coute rien.
+        adresse(&mut chat, "http://127.0.0.1:9".into());
+        chat.send("Encore ?", "");
+        attendre(&mut chat);
+        assert_eq!(chat.usage().output_tokens, 820);
+
+        // Nouvelle discussion : la discussion repart de zero, pas la session.
+        chat.clear();
+        assert!(chat.usage().is_empty() && chat.last_usage().is_none());
+        assert_eq!(chat.session_usage().output_tokens, 820);
+        assert!((chat.session_usage().cost.unwrap() - 0.031).abs() < 1e-9);
+
+        // Arreter : l'entree est connue, la sortie estimee (un jeton pour quatre caracteres).
+        let debut: String = CLAUDE.lines().take(12).map(|l| format!("{l}\n")).collect();
+        let (a, _) = serveur("200 OK", &debut, std::time::Duration::from_secs(3));
+        adresse(&mut chat, a);
+        chat.send("Salut", "");
+        let t = std::time::Instant::now();
+        while chat.messages()[1].1 != "Bonjour" {
+            chat.poll();
+            assert!(t.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        chat.stop();
+        assert_eq!((chat.usage().prompt_tokens(), chat.usage().output_tokens), (6500, 1));
+    }
+
+    #[test]
+    fn les_prix_vont_dans_le_fichier_de_reglages() {
+        let dossier = std::env::temp_dir().join(format!("rust_ui_ia_prix_{}", std::process::id()));
+        let fichier = dossier.join("ia.json");
+        let mut chat = Chat::new().with_key_store(Coffre::default()).with_settings_file(&fichier);
+        chat.update(ChatMsg::Reglages(true), None);
+        assert_eq!(chat.prix_saisie, ("4".to_owned(), "20".to_owned()));
+        chat.update(ChatMsg::PrixEntree("3,5".into()), None);
+        assert_eq!(chat.settings().price().map(|p| (p.input, p.output)), Some((3.5, 20.0)));
+        chat.update(ChatMsg::Fournisseur(Provider::ChatGpt), None);
+        chat.update(ChatMsg::Modele("un-modele".into()), None);
+        assert_eq!(chat.prix_saisie, (String::new(), String::new()));
+        chat.update(ChatMsg::PrixEntree("1,25".into()), None);
+        assert_eq!(chat.settings().price(), None, "un seul des deux prix : rien encore");
+        chat.update(ChatMsg::PrixSortie("10".into()), None);
+        let lu = ChatSettings::load(&fichier).unwrap();
+        assert_eq!(lu.prices.get("un-modele").map(|p| (p.input, p.output)), Some((1.25, 10.0)));
+        assert_eq!(lu.prices.get("claude-opus-5-5").map(|p| (p.input, p.cache_read)), Some((3.5, 0.35)));
+        assert_eq!(lu.prices.get("claude-sonnet-5-5").map(|p| p.input), Some(2.0));
+        let _ = std::fs::remove_dir_all(dossier);
     }
 }

@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 #[cfg(feature = "ia")]
-use super::{Evenement, fin_claude, donnees, message_d_erreur, pour_l_historique};
+use super::{Evenement, Usage, donnees, fin_claude, lire_usage, message_d_erreur, pour_l_historique};
 
 #[cfg(feature = "ia")]
 pub(crate) class FluxClaude {
@@ -16,9 +16,11 @@ pub(crate) class FluxClaude {
     /// le recopier dans le JSON a chaque morceau couterait le carre).
     textes: Vec<String>,
     stop: Option<String>,
+    /// Les jetons : l'entree a `message_start`, la sortie (cumulee) a `message_delta`.
+    usage: Usage,
 
     pub(crate) fn new() -> Self {
-        FluxClaude { blocs: vec![], textes: vec![], stop: None }
+        FluxClaude { blocs: vec![], textes: vec![], stop: None, usage: Usage::default() }
     }
 
     fn place(&mut self, v: &Value) -> usize {
@@ -34,6 +36,10 @@ pub(crate) class FluxClaude {
     pub(crate) fn ligne(&mut self, ligne: &str) -> Vec<Evenement> {
         let Some(v) = donnees(ligne).and_then(|d| serde_json::from_str::<Value>(d).ok()) else { return vec![] };
         match v["type"].as_str() {
+            Some("message_start") => {
+                lire_usage(&v["message"]["usage"], &mut self.usage);
+                return vec![Evenement::Usage(self.usage)];
+            }
             Some("content_block_start") => {
                 let i = self.place(&v);
                 self.blocs[i] = v["content_block"].clone();
@@ -58,6 +64,11 @@ pub(crate) class FluxClaude {
             Some("message_delta") => {
                 if let Some(s) = v["delta"]["stop_reason"].as_str() {
                     self.stop = Some(s.to_owned());
+                }
+                // `output_tokens` est cumule : la derniere valeur compte.
+                if v["usage"].is_object() {
+                    lire_usage(&v["usage"], &mut self.usage);
+                    return vec![Evenement::Usage(self.usage)];
                 }
             }
             Some("message_stop") => {

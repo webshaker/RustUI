@@ -2,7 +2,25 @@
 //! adresse. Jamais la cle (elle est dans le coffre du systeme, `KeyStore`).
 
 #[cfg(feature = "ia")]
+use std::collections::BTreeMap;
+
+#[cfg(feature = "ia")]
 use serde_json::{Value, json};
+
+#[cfg(feature = "ia")]
+use super::Price;
+
+/// Les prix des modeles actuels de Claude (dollars par million de jetons :
+/// entree, sortie, lecture du cache), au 2026-11. Haiku 5.5 : jusqu'a 100 k
+/// jetons d'entree par requete (au-dela, 0,50 / 2,50) ; sa lecture du cache,
+/// non publiee ici, vaut le dixieme de l'entree.
+#[cfg(feature = "ia")]
+fn prix_par_defaut() -> BTreeMap<String, Price> {
+    [("claude-opus-5-5", 4.0, 20.0, 0.20), ("claude-sonnet-5-5", 2.0, 10.0, 0.10), ("claude-haiku-5-5", 0.10, 0.50, 0.01), ("claude-fable-5-2", 8.0, 40.0, 0.20)]
+        .into_iter()
+        .map(|(m, input, output, cache_read)| (m.to_owned(), Price { input, output, cache_read }))
+        .collect()
+}
 
 /// A qui parler.
 #[cfg(feature = "ia")]
@@ -56,10 +74,34 @@ pub class ChatSettings {
     /// Une autre adresse que celle du fournisseur (un serveur de test, un
     /// relais) ; `None` : la sienne.
     pub base_url: Option<String>,
+    /// Le prix de chaque modele, en dollars par million de jetons. Sans prix
+    /// pour le modele, on ne compte que les jetons.
+    pub prices: BTreeMap<String, Price>,
 
-    /// Claude, `claude-opus-5-5`, effort `medium`.
+    /// Claude, `claude-opus-5-5`, effort `medium`, les prix des modeles
+    /// actuels de Claude (rien pour ChatGPT : a saisir).
     pub fn new() -> Self {
-        ChatSettings { provider: Provider::Claude, claude_model: "claude-opus-5-5".into(), chatgpt_model: String::new(), effort: "medium".into(), base_url: None }
+        ChatSettings { provider: Provider::Claude, claude_model: "claude-opus-5-5".into(), chatgpt_model: String::new(), effort: "medium".into(), base_url: None, prices: prix_par_defaut() }
+    }
+
+    /// Le prix du modele choisi, s'il est connu.
+    pub fn price(&self) -> Option<Price> {
+        self.prices.get(self.model()).copied()
+    }
+
+    /// Fixe le prix d'entree et de sortie du modele choisi (`None` : l'efface).
+    /// Sans prix de lecture du cache connu, il vaut le dixieme de l'entree.
+    pub fn set_price(&mut self, input: Option<f64>, output: Option<f64>) {
+        let modele = self.model().to_owned();
+        match (input, output) {
+            (Some(input), Some(output)) => {
+                let cache_read = self.prices.get(&modele).filter(|p| p.input == input).map_or(input / 10.0, |p| p.cache_read);
+                self.prices.insert(modele, Price { input, output, cache_read });
+            }
+            _ => {
+                self.prices.remove(&modele);
+            }
+        }
     }
 
     /// Le modele du fournisseur choisi.
@@ -87,6 +129,15 @@ pub class ChatSettings {
         s.chatgpt_model = texte("chatgpt_model", "");
         s.effort = texte("effort", &s.effort);
         s.base_url = v["base_url"].as_str().map(str::to_owned);
+        // Les prix du fichier, par-dessus ceux par defaut.
+        if let Some(prix) = v["prices"].as_object() {
+            for (modele, p) in prix {
+                let n = |c: &str| p[c].as_f64();
+                if let (Some(input), Some(output)) = (n("input"), n("output")) {
+                    s.prices.insert(modele.clone(), Price { input, output, cache_read: n("cache_read").unwrap_or(input / 10.0) });
+                }
+            }
+        }
         Some(s)
     }
 
@@ -98,6 +149,7 @@ pub class ChatSettings {
             "chatgpt_model": self.chatgpt_model,
             "effort": self.effort,
             "base_url": self.base_url,
+            "prices": self.prices.iter().map(|(m, p)| (m.clone(), json!({ "input": p.input, "output": p.output, "cache_read": p.cache_read }))).collect::<serde_json::Map<_, _>>(),
         });
         if let Some(dossier) = path.parent() {
             std::fs::create_dir_all(dossier)?;
