@@ -27,7 +27,7 @@ use crate::colors::*;
 #[cfg(feature = "ia")]
 use crate::editor::{Action, Binding, Content, KeyPress, Status, Style, TextEditor};
 #[cfg(feature = "ia")]
-use super::{ChatSettings, Engrenage, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
+use super::{journal, ChatSettings, Engrenage, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
 
 /// Les niveaux d'effort de Claude proposes dans les reglages.
 #[cfg(feature = "ia")]
@@ -91,6 +91,17 @@ struct EnCours {
     /// Les jetons de la reponse jusqu'ici, et le modele qui repond.
     usage: Usage,
     modele: String,
+    /// Le moment de l'envoi (duree de la reponse, au journal).
+    debut: std::time::Instant,
+}
+
+/// Un identifiant de discussion pour le journal : l'heure, et de quoi
+/// distinguer deux discussions ouvertes dans la meme seconde.
+#[cfg(feature = "ia")]
+fn nouvel_id() -> String {
+    let (_, heure) = journal::maintenant();
+    let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    format!("{}-{:05x}", heure[..19].replace(['-', ':'], ""), n % 0x10_0000)
 }
 
 /// Lance la requete dans un fil de fond.
@@ -204,6 +215,13 @@ pub class Chat {
     devise_saisie: (String, String),
     /// Les prix d'entree et de sortie en cours de saisie (reglages).
     prix_saisie: (String, String),
+    /// Le dossier du journal des echanges (`with_log_dir`) ; `None` : aucun.
+    journal: Option<PathBuf>,
+    /// L'identifiant de la discussion dans le journal (nouveau a chaque
+    /// « Nouvelle discussion »).
+    id_discussion: String,
+    /// Fournisseur, modele et effort deja ecrits dans le journal.
+    reglages_journalises: Option<(Provider, String, String)>,
 
     /// Une discussion vide : Claude, `claude-opus-5-5`, effort `medium`,
     /// cle dans le coffre du systeme.
@@ -226,6 +244,9 @@ pub class Chat {
             session: vec![],
             devise_saisie: (String::new(), String::new()),
             prix_saisie: (String::new(), String::new()),
+            journal: None,
+            id_discussion: nouvel_id(),
+            reglages_journalises: None,
         }
     }
 
@@ -238,6 +259,62 @@ pub class Chat {
         }
         self.fichier = Some(path);
         self
+    }
+
+    /// Tient un journal de tous les echanges dans `dir` (desactive par
+    /// defaut) : un fichier JSONL par jour, une ligne par evenement (`user`,
+    /// `assistant`, `settings`), ecrite aussitot. Le `system` envoye y est en
+    /// entier ; jamais la cle. Les tests des reglages n'y vont pas. Si
+    /// l'ecriture echoue, la discussion continue.
+    pub fn with_log_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.journal = Some(dir.into());
+        self
+    }
+
+    /// Ecrit une ligne au journal, s'il y en a un (une erreur est ignoree).
+    fn journaliser(&self, mut ligne: serde_json::Value) {
+        let Some(dossier) = &self.journal else { return };
+        let (jour, heure) = journal::maintenant();
+        ligne["time"] = heure.into();
+        let _ = journal::ecrire(dossier, &jour, &ligne);
+    }
+
+    /// Le message envoye (avec le `system` en entier), precede des reglages
+    /// s'ils ont change depuis le dernier envoi (ecrits a l'envoi, pas a
+    /// chaque frappe du nom du modele).
+    fn journal_envoi(&mut self, texte: &str, system: &str) {
+        if self.journal.is_none() {
+            return;
+        }
+        let r = &self.reglages;
+        let reglages = (r.provider, r.model().to_owned(), r.effort.clone());
+        if self.reglages_journalises.as_ref() != Some(&reglages) {
+            self.journaliser(serde_json::json!({ "type": "settings", "provider": r.provider.id(), "model": r.model(), "effort": r.effort }));
+            self.reglages_journalises = Some(reglages);
+        }
+        let r = &self.reglages;
+        self.journaliser(serde_json::json!({
+            "type": "user", "conversation": self.id_discussion, "provider": r.provider.id(), "model": r.model(),
+            "effort": r.effort, "text": texte, "system": system,
+        }));
+    }
+
+    /// La fin d'une reponse : texte affiche, fin, erreur, jetons et cout, duree.
+    fn journal_reponse(&self, c: &EnCours, fin: &str, erreur: Option<&str>) {
+        if self.journal.is_none() {
+            return;
+        }
+        let texte = self.fil.get(c.bulle).map(|b| b.texte.as_str()).unwrap_or("");
+        let u = c.usage.priced(self.reglages.prices.get(&c.modele).copied());
+        self.journaliser(serde_json::json!({
+            "type": "assistant", "conversation": self.id_discussion, "provider": self.reglages.provider.id(), "model": c.modele,
+            "text": texte, "end": fin, "error": erreur,
+            "usage": {
+                "input_tokens": u.input_tokens, "cache_creation_input_tokens": u.cache_creation_input_tokens,
+                "cache_read_input_tokens": u.cache_read_input_tokens, "output_tokens": u.output_tokens, "cost_usd": u.cost,
+            },
+            "duration_ms": c.debut.elapsed().as_millis() as u64,
+        }));
     }
 
     /// Un autre coffre de cles que celui du systeme.
@@ -304,10 +381,11 @@ pub class Chat {
         }
         let tours = self.historique.len();
         self.historique.push(Tour::texte(true, texte));
+        self.journal_envoi(texte, system);
         let (recu, arret) = lancer(requete(&self.reglages, &cle, system, &self.historique, self.max_tokens));
         self.fil.push(bulle(true, texte));
         self.fil.push(bulle(false, ""));
-        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), modele: self.reglages.model().to_owned() });
+        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), modele: self.reglages.model().to_owned(), debut: std::time::Instant::now() });
         true
     }
 
@@ -333,6 +411,7 @@ pub class Chat {
                     c.usage.output_tokens = c.usage.output_tokens.max(b.texte.chars().count() as u64 / 4);
                 }
             }
+            self.journal_reponse(&c, "stopped", None);
             self.compter(c.usage, c.modele, true);
         }
     }
@@ -344,6 +423,7 @@ pub class Chat {
         self.fil.clear();
         self.historique.clear();
         self.discussion.clear();
+        self.id_discussion = nouvel_id();
     }
 
     /// Des reponses comptees ensemble, chacune au prix de son modele.
@@ -446,7 +526,8 @@ pub class Chat {
             b.contenu = Content::with_text(&b.texte);
             change = true;
         }
-        match fin {
+        // Comment la reponse finit, pour le journal : (fin, erreur).
+        let issue = match fin {
             None => {
                 self.en_cours = Some(c);
                 return change;
@@ -457,22 +538,27 @@ pub class Chat {
                 b.contenu = Content::new();
                 b.note = Some(("L'IA a refusé de répondre.".into(), true));
                 self.historique.truncate(c.tours);
+                ("refusal", None)
             }
             Some(Ok((_, blocs))) if blocs.is_empty() => {
                 b.note = Some(("Réponse vide.".into(), true));
                 self.historique.truncate(c.tours);
+                ("error", Some("Réponse vide.".to_owned()))
             }
             Some(Ok((fin, blocs))) => {
                 if fin == Fin::Tronquee {
                     b.note = Some(("Réponse tronquée : la limite de longueur est atteinte.".into(), false));
                 }
                 self.historique.push(Tour { utilisateur: false, blocs });
+                (if fin == Fin::Tronquee { "max_tokens" } else { "end_turn" }, None)
             }
             Some(Err(m)) => {
-                b.note = Some((m, true));
+                b.note = Some((m.clone(), true));
                 self.historique.truncate(c.tours);
+                ("error", Some(m))
             }
-        }
+        };
+        self.journal_reponse(&c, issue.0, issue.1.as_deref());
         // Refusee, arretee par une erreur : facturee quand meme.
         self.compter(c.usage, c.modele, true);
         true
@@ -541,7 +627,7 @@ pub class Chat {
         }
         let tour = [Tour::texte(true, "Réponds seulement : OK.")];
         let (recu, arret) = lancer(requete(&reglages, &cle, system, &tour, 1024));
-        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0, usage: Usage::default(), modele: reglages.model().to_owned() });
+        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0, usage: Usage::default(), modele: reglages.model().to_owned(), debut: std::time::Instant::now() });
         self.message_reglages = Some(("Test en cours…".into(), false));
     }
 
@@ -1351,5 +1437,92 @@ data: [DONE]
         // Les prix restent en dollars dans le fichier.
         assert_eq!(ChatSettings::load(&fichier).unwrap().prices.get("claude-opus-5-5").map(|p| p.input), Some(4.0));
         let _ = std::fs::remove_dir_all(dossier);
+    }
+
+    /// Les lignes du journal du jour.
+    fn lignes_du_journal(dossier: &std::path::Path) -> Vec<serde_json::Value> {
+        let (jour, _) = crate::ia::journal::maintenant();
+        std::fs::read_to_string(dossier.join(format!("{jour}.jsonl"))).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+    }
+
+    #[test]
+    fn journal_des_echanges() {
+        let dossier = std::env::temp_dir().join(format!("rust_ui_ia_journal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dossier);
+        let (a, _) = serveur("200 OK", CLAUDE, std::time::Duration::ZERO);
+        let mut chat = discussion(&a).with_log_dir(&dossier);
+        chat.send("Arrondis les arêtes", "Le code : cube(10);");
+        attendre(&mut chat);
+
+        let l = lignes_du_journal(&dossier);
+        assert_eq!(l.iter().map(|l| l["type"].as_str().unwrap()).collect::<Vec<_>>(), ["settings", "user", "assistant"]);
+        assert_eq!((l[0]["provider"].as_str(), l[0]["model"].as_str(), l[0]["effort"].as_str()), (Some("claude"), Some("claude-opus-5-5"), Some("medium")));
+        let (u, r) = (&l[1], &l[2]);
+        assert_eq!((u["text"].as_str(), u["system"].as_str()), (Some("Arrondis les arêtes"), Some("Le code : cube(10);")));
+        assert_eq!(u["conversation"], r["conversation"]);
+        assert_eq!((r["text"].as_str(), r["end"].as_str(), r["error"].is_null()), (Some("Bonjour"), Some("end_turn"), true));
+        assert_eq!((r["usage"]["input_tokens"].as_u64(), r["usage"]["output_tokens"].as_u64()), (Some(1200), Some(410)));
+        assert!((r["usage"]["cost_usd"].as_f64().unwrap() - 0.0155).abs() < 1e-9);
+        assert!(r["duration_ms"].is_u64());
+        // L'heure locale ISO, avec son decalage.
+        let t = u["time"].as_str().unwrap();
+        assert!(t.len() == 29 && &t[10..11] == "T" && (&t[23..24] == "+" || &t[23..24] == "-"), "{t}");
+
+        // Erreur, arret, nouvelle discussion ; les reglages ne sont pas repetes.
+        adresse(&mut chat, "http://127.0.0.1:9".into());
+        chat.send("Encore ?", "");
+        attendre(&mut chat);
+        let debut: String = CLAUDE.lines().take(11).map(|l| format!("{l}\n")).collect();
+        let (a, _) = serveur("200 OK", &debut, std::time::Duration::from_secs(3));
+        adresse(&mut chat, a);
+        chat.clear();
+        chat.send("Salut", "");
+        let t = std::time::Instant::now();
+        while chat.messages()[1].1 != "Bon" {
+            chat.poll();
+            assert!(t.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        chat.stop();
+        // Un test des reglages : pas au journal.
+        chat.update(ChatMsg::Tester, None);
+        attendre(&mut chat);
+
+        let l = lignes_du_journal(&dossier);
+        let types: Vec<_> = l.iter().map(|l| l["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["settings", "user", "assistant", "user", "assistant", "user", "assistant"]);
+        assert_eq!((l[4]["end"].as_str(), l[4]["error"].as_str().map(|e| e.starts_with("Réseau indisponible"))), (Some("error"), Some(true)));
+        assert_eq!((l[6]["end"].as_str(), l[6]["text"].as_str()), (Some("stopped"), Some("Bon")));
+        assert_ne!(l[5]["conversation"], l[1]["conversation"], "nouvelle discussion, nouvel identifiant");
+
+        // Jamais la cle.
+        let (jour, _) = crate::ia::journal::maintenant();
+        let brut = std::fs::read_to_string(dossier.join(format!("{jour}.jsonl"))).unwrap();
+        assert!(!brut.contains("sk-test") && !brut.to_lowercase().contains("x-api-key"));
+        let _ = std::fs::remove_dir_all(&dossier);
+    }
+
+    #[test]
+    fn journal_un_fichier_par_jour_et_rien_ne_casse_s_il_ne_s_ecrit_pas() {
+        let dossier = std::env::temp_dir().join(format!("rust_ui_ia_jours_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dossier);
+        crate::ia::journal::ecrire(&dossier, "2026-11-19", &json!({ "type": "user", "text": "a" })).unwrap();
+        crate::ia::journal::ecrire(&dossier, "2026-11-19", &json!({ "type": "user", "text": "b" })).unwrap();
+        crate::ia::journal::ecrire(&dossier, "2026-11-20", &json!({ "type": "user", "text": "c" })).unwrap();
+        let lire = |j: &str| std::fs::read_to_string(dossier.join(format!("{j}.jsonl"))).unwrap();
+        assert_eq!(lire("2026-11-19").lines().count(), 2);
+        assert_eq!(lire("2026-11-20").lines().count(), 1);
+        let (jour, heure) = crate::ia::journal::maintenant();
+        assert_eq!(&heure[..10], jour);
+
+        // Le « dossier » du journal est un fichier : l'ecriture echoue, la discussion continue.
+        let fichier = dossier.join("pas-un-dossier");
+        std::fs::write(&fichier, "x").unwrap();
+        let (a, _) = serveur("200 OK", CLAUDE, std::time::Duration::ZERO);
+        let mut chat = discussion(&a).with_log_dir(&fichier);
+        assert!(chat.send("Salut", ""));
+        attendre(&mut chat);
+        assert_eq!(chat.messages(), [(true, "Salut"), (false, "Bonjour")]);
+        let _ = std::fs::remove_dir_all(&dossier);
     }
 }
