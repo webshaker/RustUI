@@ -514,7 +514,33 @@ pub class Panel<'a, D> {
         lens: impl Fn(&mut D) -> &mut crate::ia::Chat + 'static,
         system: impl Fn(&D) -> String + 'static,
     ) {
+        self.add_chat_with(chat, lens, system, |_| {});
+    }
+
+    /// `add_chat`, avec des elements de l'application dans l'en-tete, en
+    /// ligne juste avant l'engrenage : `header` les ajoute comme dans un
+    /// panneau (boutons, boutons image...), leurs actions passent par
+    /// `around_actions` comme ailleurs. L'en-tete a 28 pixels de haut, avec
+    /// ou sans eux : la hauteur d'un bouton image de 20 pixels.
+    ///
+    /// ```ignore
+    /// p.add_chat_with(&doc.chat, |d: &mut Doc| &mut d.chat, |d: &Doc| d.code.clone(), |h| {
+    ///     h.add_image_button("icones/claude.png", |d: &mut Doc| d.ia_externe = true).size(20).tooltip("Passer à Claude Desktop");
+    /// });
+    /// ```
+    #[cfg(feature = "ia")]
+    pub fn add_chat_with(
+        &mut self,
+        chat: &'a crate::ia::Chat,
+        lens: impl Fn(&mut D) -> &mut crate::ia::Chat + 'static,
+        system: impl Fn(&D) -> String + 'static,
+        header: impl FnOnce(&mut Panel<'a, D>),
+    ) {
         use crate::ia::ChatMsg;
+        let mut zone = Panel::new(self.actions, true);
+        zone.espacement = Some(6);
+        header(&mut zone);
+        let boutons = (!zone.items.is_empty()).then(|| zone.contenu(false));
         let lens = std::rc::Rc::new(lens);
         let l = lens.clone();
         let direct = enregistrer(
@@ -527,7 +553,7 @@ pub class Panel<'a, D> {
             })),
         );
         enregistrer(self.actions, Action::Sonde { relever: Box::new(move |d| { lens(d).poll(); }), actif: chat.busy() });
-        self.items.push(Item::Element(chat.view().map(move |m| Msg::Direct(direct, Payload(Arc::new(m))))));
+        self.items.push(Item::Element(chat.view_with(boutons, move |m| Msg::Direct(direct, Payload(Arc::new(m))))));
     }
 
     /// Un dessin (`canvas::Program`) qui occupe toute la place ; ses

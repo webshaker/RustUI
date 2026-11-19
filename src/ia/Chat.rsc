@@ -234,6 +234,10 @@ fn petit<'a>(libelle: &str, message: Option<ChatMsg>) -> Element<'a, ChatMsg> {
         .into()
 }
 
+/// La hauteur de l'en-tete : celle d'un bouton image de 20 pixels (marges de 4).
+#[cfg(feature = "ia")]
+const ENTETE: f32 = 28.0;
+
 /// Le bouton des reglages : un engrenage dessine, allume quand ils sont ouverts.
 #[cfg(feature = "ia")]
 fn engrenage<'a>(ouverts: bool) -> Element<'a, ChatMsg> {
@@ -1004,7 +1008,15 @@ pub class Chat {
         if utilisateur { row![marge, contenu].into() } else { row![contenu, marge].into() }
     }
 
+    #[cfg(test)]
     pub(crate) fn view(&self) -> Element<'_, ChatMsg> {
+        self.view_with(None, |m| m)
+    }
+
+    /// La discussion, ses messages changes par `f` ; `boutons` : la zone de
+    /// l'application dans l'en-tete, juste avant l'engrenage. L'en-tete garde
+    /// sa hauteur (`ENTETE`) avec ou sans elle.
+    pub(crate) fn view_with<'a, M: 'a>(&'a self, boutons: Option<Element<'a, M>>, f: impl Fn(ChatMsg) -> M + Clone + 'a) -> Element<'a, M> {
         let r = &self.reglages;
         let modele = if r.model().is_empty() { "modèle à choisir" } else { r.model() };
         let gris = |t: String| text(t).size(12).color(TEXT_SECONDARY);
@@ -1033,15 +1045,15 @@ pub class Chat {
                 .style(|_| container::Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() });
             iced::widget::tooltip(cout, bulle_info, iced::widget::tooltip::Position::Bottom).into()
         };
-        let entete = row![
-            row![gris(format!("{} · {modele} ·", r.provider.label())), cout].spacing(3).align_y(Alignment::Center),
-            Space::with_width(Length::Fill),
-            petit("Nouvelle discussion", (!self.fil.is_empty()).then_some(ChatMsg::Nouvelle)),
-            engrenage(self.ouverts),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
-        let mut page = column![entete].spacing(8).padding(8);
+        let mut entete: Vec<Element<'a, M>> = vec![
+            Element::from(row![gris(format!("{} · {modele} ·", r.provider.label())), cout].spacing(3).align_y(Alignment::Center)).map(f.clone()),
+            Space::with_width(Length::Fill).into(),
+            petit("Nouvelle discussion", (!self.fil.is_empty()).then_some(ChatMsg::Nouvelle)).map(f.clone()),
+        ];
+        entete.extend(boutons);
+        entete.push(engrenage(self.ouverts).map(f.clone()));
+        let entete = row(entete).spacing(6).height(ENTETE).align_y(Alignment::Center);
+        let mut page = column![].spacing(8);
         if self.ouverts {
             page = page.push(self.vue_reglages());
         }
@@ -1074,7 +1086,7 @@ pub class Chat {
         let pret = self.en_cours.is_none() && !self.saisie.text().trim().is_empty();
         let envoyer = button(text("Envoyer").size(13)).padding([6, 12]).on_press_maybe(pret.then_some(ChatMsg::Envoyer));
         page = page.push(row![saisie, envoyer].spacing(6).align_y(Alignment::End));
-        page.into()
+        column![entete, Element::from(page).map(f)].spacing(8).padding(8).into()
     }
 }
 
@@ -1427,6 +1439,95 @@ data: [DONE]
         assert_eq!(m.doc.chat.messages(), [(true, "Salut"), (false, "Bonjour")]);
         assert_eq!(m.doc.actions, 0);
         assert!(fil.join().unwrap().contains(r#""system":"Le code : cube(1);""#));
+    }
+
+    /// Des boutons de l'application dans l'en-tete, avant l'engrenage : le
+    /// clic lance leur action (par `around_actions`) ; l'en-tete garde sa
+    /// hauteur. RUSTUI_CAPTURE=dossier : la fenetre en PNG.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn boutons_de_l_application_dans_l_en_tete() {
+        use crate::screens::{Moteur, Msg};
+        use crate::{Panel, Window};
+        use iced::advanced::{Shell, clipboard, layout, widget::Tree};
+        use iced::{Event, Point, Rectangle, Size, mouse};
+        #[derive(Default)]
+        struct Doc {
+            chat: Chat,
+            externe: bool,
+            actions: u32,
+        }
+        let fenetre = |boutons: bool| {
+            let mut w = Window::new("Essai", 520.0, 300.0);
+            w.add_screen("ia").add_panel(move |_, p: &mut Panel<Doc>, d: &Doc| {
+                p.set_padding(0);
+                p.add_chat_with(&d.chat, |d: &mut Doc| &mut d.chat, |_| String::new(), |h| {
+                    if boutons {
+                        // Un bouton image de 20 pixels (une icone dessinee pour l'essai).
+                        #[cfg(feature = "image")]
+                        {
+                            let icone = std::env::temp_dir().join("rust_ui_ia_icone.png");
+                            if !icone.exists() {
+                                let mut p = tiny_skia::Pixmap::new(20, 20).unwrap();
+                                p.fill(tiny_skia::Color::from_rgba8(217, 119, 87, 255));
+                                p.save_png(&icone).unwrap();
+                            }
+                            h.add_image_button(icone, |_: &mut Doc| {}).size(20).tooltip("Claude Desktop");
+                        }
+                        h.add_button("Desktop", |d: &mut Doc| d.externe = !d.externe).small().tooltip("Passer à Claude Desktop");
+                    }
+                });
+            });
+            w.around_actions(|d: &mut Doc, f| {
+                d.actions += 1;
+                f(d)
+            });
+            Moteur::new(w, Doc { chat: Chat::new().with_key_store(Coffre::default()), ..Doc::default() })
+        };
+        // La mise en page : l'en-tete (premier enfant de la colonne du chat).
+        fn entete(n: &layout::Node) -> Option<Rectangle> {
+            if n.bounds().height == ENTETE && n.children().len() >= 4 {
+                return Some(n.bounds());
+            }
+            n.children().iter().find_map(|e| entete(e).map(|b| b + iced::Vector::new(n.bounds().x, n.bounds().y)))
+        }
+        let taille = Size::new(520.0, 300.0);
+        let (sans, mut m) = (fenetre(false), fenetre(true));
+        let b_sans = entete(&crate::testing::layout_of(&sans.vue(), 520, 300)).expect("l'en-tete sans bouton");
+        let b = entete(&crate::testing::layout_of(&m.vue(), 520, 300)).expect("l'en-tete avec le bouton");
+        assert_eq!((b.y, b.height), (b_sans.y, b_sans.height), "meme hauteur avec ou sans bouton");
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            crate::testing::capture::rendre(&m.vue(), 520, 300).save_png(std::path::Path::new(&d).join("ia_entete.png")).unwrap();
+        }
+        // Le clic, juste a gauche de l'engrenage (26 de large, puis 6 d'ecart).
+        let clic = Point::new(b.x + b.width - 26.0 - 6.0 - 10.0, b.center_y());
+        let cliquer = |m: &Moteur<Doc>, clic: Point| {
+            let renderer = crate::testing::capture::moteur();
+            let mut vue = m.vue();
+            let mut arbre = Tree::new(&vue);
+            let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+            let mut messages = vec![];
+            for e in [mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
+                let mut shell = Shell::new(&mut messages);
+                let _ = vue.as_widget_mut().on_event(&mut arbre, Event::Mouse(e), layout::Layout::new(&racine), mouse::Cursor::Available(clic), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+            }
+            messages
+        };
+        let s = cliquer(&m, clic);
+        assert!(matches!(s.as_slice(), [Msg::Action(_)]), "{s:?}");
+        for msg in s {
+            let _ = m.mise_a_jour(msg);
+        }
+        assert!(m.doc.externe);
+        assert_eq!(m.doc.actions, 1);
+        // L'engrenage marche toujours, hors around_actions.
+        let s = cliquer(&m, Point::new(b.x + b.width - 13.0, b.center_y()));
+        assert!(matches!(s.as_slice(), [Msg::Direct(..)]), "{s:?}");
+        for msg in s {
+            let _ = m.mise_a_jour(msg);
+        }
+        assert!(m.doc.chat.ouverts);
+        assert_eq!(m.doc.actions, 1);
     }
 
     /// RUSTUI_CAPTURE=dossier : la discussion en PNG, reglages fermes et ouverts.
