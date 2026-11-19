@@ -27,7 +27,7 @@ use crate::colors::*;
 #[cfg(feature = "ia")]
 use crate::editor::{Action, Binding, Content, KeyPress, Status, Style, TextEditor};
 #[cfg(feature = "ia")]
-use super::{journal, ChatSettings, Engrenage, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
+use super::{journal, Activite, ChatSettings, Engrenage, Evenement, Fin, KeyStore, Provider, Requete, SystemKeyStore, Tour, Usage, executer, requete};
 
 /// Les niveaux d'effort de Claude proposes dans les reglages.
 #[cfg(feature = "ia")]
@@ -93,6 +93,62 @@ struct EnCours {
     modele: String,
     /// Le moment de l'envoi (duree de la reponse, au journal).
     debut: std::time::Instant,
+    /// Ce que fait l'IA, et l'image de l'animation deja montree.
+    phase: Phase,
+    image: u64,
+}
+
+/// Ce que fait l'IA pendant une reponse.
+#[cfg(feature = "ia")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// Rien n'est encore arrive (ChatGPT reflechit sans le dire).
+    Attente,
+    /// Un bloc de reflexion (Claude).
+    Reflexion,
+    /// Un appel d'outil.
+    Outil,
+    /// Le texte arrive.
+    Ecriture,
+}
+
+/// Les images de l'animation, par seconde (environ).
+#[cfg(feature = "ia")]
+const IMAGE_MS: u128 = 300;
+
+/// Une duree lisible : « 12 s », « 1 min 05 s », « 1 h 02 min ».
+#[cfg(feature = "ia")]
+pub(crate) fn duree(secondes: u64) -> String {
+    match secondes {
+        0..60 => format!("{secondes} s"),
+        60..3600 => format!("{} min {:02} s", secondes / 60, secondes % 60),
+        _ => format!("{} h {:02} min", secondes / 3600, secondes / 60 % 60),
+    }
+}
+
+/// Le texte de l'indicateur : ce que fait l'IA, et depuis combien de temps.
+#[cfg(feature = "ia")]
+pub(crate) fn indicateur(phase: Phase, secondes: u64) -> String {
+    let quoi = match phase {
+        Phase::Attente | Phase::Reflexion => "L'IA réfléchit…",
+        Phase::Outil => "L'IA travaille…",
+        Phase::Ecriture => "L'IA écrit…",
+    };
+    format!("{quoi} {}", duree(secondes))
+}
+
+/// Trois points qui s'allument l'un apres l'autre (dessines : pas de glyphe).
+#[cfg(feature = "ia")]
+fn points<'a>(image: u64) -> Element<'a, ChatMsg> {
+    let point = |k: u64| {
+        let allume = image % 3 == k;
+        container(Space::new(6, 6)).style(move |_| container::Style {
+            background: Some(Background::Color(if allume { LINK } else { TEXT_MUTED })),
+            border: Border { radius: 3.0.into(), ..Default::default() },
+            ..Default::default()
+        })
+    };
+    row![point(0), point(1), point(2)].spacing(4).align_y(Alignment::Center).into()
 }
 
 /// Un identifiant de discussion pour le journal : l'heure, et de quoi
@@ -385,7 +441,7 @@ pub class Chat {
         let (recu, arret) = lancer(requete(&self.reglages, &cle, system, &self.historique, self.max_tokens));
         self.fil.push(bulle(true, texte));
         self.fil.push(bulle(false, ""));
-        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), modele: self.reglages.model().to_owned(), debut: std::time::Instant::now() });
+        self.en_cours = Some(EnCours { recu, arret, bulle: self.fil.len() - 1, tours, usage: Usage::default(), modele: self.reglages.model().to_owned(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 0 });
         true
     }
 
@@ -433,6 +489,13 @@ pub class Chat {
             total.add(&u.priced(self.reglages.prices.get(modele).copied()));
         }
         total
+    }
+
+    /// Ce que fait l'IA pendant une reponse, et depuis quand : « L'IA
+    /// réfléchit… 12 s », « L'IA travaille… », « L'IA écrit… » ; `None`
+    /// hors reponse.
+    pub fn status(&self) -> Option<String> {
+        self.en_cours.as_ref().map(|c| indicateur(c.phase, c.debut.elapsed().as_secs()))
     }
 
     /// Les jetons et le cout (en dollars) de la discussion en cours.
@@ -492,7 +555,7 @@ pub class Chat {
             let fin = loop {
                 match e.recu.try_recv() {
                     Ok(Evenement::Usage(u)) => e.usage = u,
-                    Ok(Evenement::Texte(_)) => {}
+                    Ok(Evenement::Texte(_) | Evenement::Activite(_)) => {}
                     Ok(Evenement::Fin { .. }) => break Some(("OK : la clé et le modèle répondent.".to_owned(), false)),
                     Ok(Evenement::Erreur(m)) => break Some((m, true)),
                     Err(TryRecvError::Disconnected) => break Some(("La connexion a été coupée.".into(), true)),
@@ -512,7 +575,17 @@ pub class Chat {
         let mut ajout = String::new();
         let fin = loop {
             match c.recu.try_recv() {
-                Ok(Evenement::Texte(t)) => ajout.push_str(&t),
+                Ok(Evenement::Texte(t)) => {
+                    ajout.push_str(&t);
+                    c.phase = Phase::Ecriture;
+                }
+                Ok(Evenement::Activite(a)) => {
+                    c.phase = match a {
+                        Activite::Reflexion => Phase::Reflexion,
+                        Activite::Outil => Phase::Outil,
+                    };
+                    change = true;
+                }
                 Ok(Evenement::Usage(u)) => c.usage = u,
                 Ok(Evenement::Fin { fin, blocs }) => break Some(Ok((fin, blocs))),
                 Ok(Evenement::Erreur(m)) => break Some(Err(m)),
@@ -520,6 +593,12 @@ pub class Chat {
                 Err(TryRecvError::Disconnected) => break Some(Err("La connexion a été coupée.".into())),
             }
         };
+        // L'animation et le temps ecoule : redessiner quand l'image change.
+        let image = (c.debut.elapsed().as_millis() / IMAGE_MS) as u64;
+        if image != c.image {
+            c.image = image;
+            change = true;
+        }
         let Some(b) = self.fil.get_mut(c.bulle) else { return change };
         if !ajout.is_empty() {
             b.texte.push_str(&ajout);
@@ -627,7 +706,7 @@ pub class Chat {
         }
         let tour = [Tour::texte(true, "Réponds seulement : OK.")];
         let (recu, arret) = lancer(requete(&reglages, &cle, system, &tour, 1024));
-        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0, usage: Usage::default(), modele: reglages.model().to_owned(), debut: std::time::Instant::now() });
+        self.essai = Some(EnCours { recu, arret, bulle: 0, tours: 0, usage: Usage::default(), modele: reglages.model().to_owned(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 0 });
         self.message_reglages = Some(("Test en cours…".into(), false));
     }
 
@@ -777,7 +856,9 @@ pub class Chat {
             .into()
     }
 
-    fn vue_bulle<'a>(i: usize, b: &'a Bulle) -> Element<'a, ChatMsg> {
+    /// Une bulle ; `activite` : celle qui recoit la reponse en cours (image
+    /// de l'animation, texte de l'indicateur).
+    fn vue_bulle<'a>(i: usize, b: &'a Bulle, activite: Option<(u64, String)>) -> Element<'a, ChatMsg> {
         let fond = if b.utilisateur { Color::from_rgb(0.20, 0.30, 0.45) } else { MENU_BG };
         let mut contenu = column![].spacing(4);
         if !b.texte.is_empty() {
@@ -795,8 +876,15 @@ pub class Chat {
                     selection: SELECTION,
                 });
             contenu = contenu.push(corps);
-        } else if b.note.is_none() {
-            contenu = contenu.push(text("…").size(13).color(TEXT_SECONDARY));
+        }
+        // La reponse en cours : avant le texte, l'animation et ce que fait
+        // l'IA ; pendant l'ecriture, l'animation sous le texte.
+        if let Some((image, etat)) = activite {
+            if b.texte.is_empty() {
+                contenu = contenu.push(row![points(image), text(etat).size(12).color(TEXT_SECONDARY)].spacing(8).align_y(Alignment::Center));
+            } else {
+                contenu = contenu.push(container(points(image)).padding([0, 10]));
+            }
         }
         if let Some((note, erreur)) = &b.note {
             contenu = contenu.push(text(note.clone()).size(12).color(if *erreur { RED } else { ORANGE }));
@@ -836,8 +924,7 @@ pub class Chat {
             iced::widget::tooltip(cout, bulle_info, iced::widget::tooltip::Position::Bottom).into()
         };
         let entete = row![
-            gris(format!("{} · {modele} ·", r.provider.label())),
-            cout,
+            row![gris(format!("{} · {modele} ·", r.provider.label())), cout].spacing(3).align_y(Alignment::Center),
             Space::with_width(Length::Fill),
             petit("Nouvelle discussion", (!self.fil.is_empty()).then_some(ChatMsg::Nouvelle)),
             engrenage(self.ouverts),
@@ -851,12 +938,14 @@ pub class Chat {
         let fil: Element<'_, ChatMsg> = if self.fil.is_empty() {
             container(text("Posez une question à l'IA. Entrée envoie, Maj+Entrée va à la ligne.").size(12).color(TEXT_MUTED)).center(Length::Fill).into()
         } else {
-            let bulles: Vec<Element<'_, ChatMsg>> = self.fil.iter().enumerate().map(|(i, b)| Self::vue_bulle(i, b)).collect();
+            let activite = self.en_cours.as_ref().map(|c| (c.bulle, (c.image, indicateur(c.phase, c.debut.elapsed().as_secs()))));
+            let bulles: Vec<Element<'_, ChatMsg>> = self.fil.iter().enumerate().map(|(i, b)| Self::vue_bulle(i, b, activite.clone().filter(|(k, _)| *k == i).map(|(_, a)| a))).collect();
             scrollable(column(bulles).spacing(8).padding(Padding { right: 12.0, ..Padding::ZERO })).anchor_bottom().height(Length::Fill).into()
         };
         page = page.push(container(fil).height(Length::Fill));
         if self.en_cours.is_some() {
-            page = page.push(row![text("L'IA répond…").size(12).color(TEXT_SECONDARY), Space::with_width(Length::Fill), petit("Arrêter", Some(ChatMsg::Arreter))].align_y(Alignment::Center));
+            let ecoule = self.en_cours.as_ref().map(|c| duree(c.debut.elapsed().as_secs())).unwrap_or_default();
+            page = page.push(row![text(format!("L'IA répond… {ecoule}")).size(12).color(TEXT_SECONDARY), Space::with_width(Length::Fill), petit("Arrêter", Some(ChatMsg::Arreter))].align_y(Alignment::Center));
         }
         let saisie = TextEditor::new(&self.saisie)
             .placeholder("Votre message…")
@@ -938,7 +1027,7 @@ data: {"type":"message_stop"}
     #[test]
     fn flux_claude_texte_reflexion_signee_et_fin() {
         let mut f = FluxClaude::new();
-        let e: Vec<_> = lignes(CLAUDE, |l| f.ligne(l)).into_iter().filter(|e| !matches!(e, Evenement::Usage(_))).collect();
+        let e: Vec<_> = lignes(CLAUDE, |l| f.ligne(l)).into_iter().filter(|e| !matches!(e, Evenement::Usage(_) | Evenement::Activite(_))).collect();
         assert_eq!(e[..2], [Evenement::Texte("Bon".into()), Evenement::Texte("jour".into())]);
         let Evenement::Fin { fin, blocs } = &e[2] else { panic!("{e:?}") };
         assert_eq!(*fin, Fin::Complete);
@@ -1524,5 +1613,67 @@ data: [DONE]
         attendre(&mut chat);
         assert_eq!(chat.messages(), [(true, "Salut"), (false, "Bonjour")]);
         let _ = std::fs::remove_dir_all(&dossier);
+    }
+
+    #[test]
+    fn indicateur_selon_ce_que_fait_l_ia() {
+        assert_eq!([duree(0), duree(12), duree(65), duree(3720)], ["0 s", "12 s", "1 min 05 s", "1 h 02 min"]);
+        assert_eq!(indicateur(Phase::Attente, 12), "L'IA réfléchit… 12 s");
+        assert_eq!(indicateur(Phase::Reflexion, 3), "L'IA réfléchit… 3 s");
+        assert_eq!(indicateur(Phase::Outil, 70), "L'IA travaille… 1 min 10 s");
+        assert_eq!(indicateur(Phase::Ecriture, 5), "L'IA écrit… 5 s");
+
+        // Une reponse simulee : rien, reflexion, texte, outil, fin.
+        let mut chat = Chat::new().with_key_store(Coffre::default());
+        let (envoi, recu) = mpsc::channel();
+        chat.fil.push(bulle(true, "Salut"));
+        chat.fil.push(bulle(false, ""));
+        chat.en_cours = Some(EnCours { recu, arret: Arc::new(AtomicBool::new(false)), bulle: 1, tours: 0, usage: Usage::default(), modele: "m".into(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 0 });
+        assert_eq!(chat.status().as_deref(), Some("L'IA réfléchit… 0 s"));
+        envoi.send(Evenement::Activite(Activite::Reflexion)).unwrap();
+        assert!(chat.poll(), "un changement d'etat se redessine");
+        assert!(chat.status().unwrap().starts_with("L'IA réfléchit…"));
+        envoi.send(Evenement::Texte("Bon".into())).unwrap();
+        chat.poll();
+        assert!(chat.status().unwrap().starts_with("L'IA écrit…"));
+        envoi.send(Evenement::Activite(Activite::Outil)).unwrap();
+        chat.poll();
+        assert!(chat.status().unwrap().starts_with("L'IA travaille…"));
+        // Sans rien de neuf, seule l'image de l'animation redessine (environ 3 par seconde).
+        assert!(!chat.poll());
+        std::thread::sleep(std::time::Duration::from_millis(IMAGE_MS as u64 + 20));
+        assert!(chat.poll());
+        assert!(!chat.poll());
+        envoi.send(Evenement::Fin { fin: Fin::Complete, blocs: vec![json!({"type":"text","text":"Bon"})] }).unwrap();
+        chat.poll();
+        assert_eq!(chat.status(), None);
+
+        // Claude : un bloc de reflexion s'annonce.
+        let mut f = FluxClaude::new();
+        assert!(lignes(CLAUDE, |l| f.ligne(l)).contains(&Evenement::Activite(Activite::Reflexion)));
+    }
+
+    /// RUSTUI_CAPTURE=dossier : la reponse en attente, puis en ecriture.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn rendu_de_l_attente() {
+        let mut chat = Chat::new().with_key_store(Coffre::default());
+        let (_envoi, recu) = mpsc::channel();
+        chat.fil.push(bulle(true, "Arrondis les arêtes du cube."));
+        chat.fil.push(bulle(false, ""));
+        chat.en_cours = Some(EnCours { recu, arret: Arc::new(AtomicBool::new(false)), bulle: 1, tours: 0, usage: Usage::default(), modele: "m".into(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 1 });
+        let ecrire = |chat: &Chat, nom: &str| {
+            let image = crate::testing::capture::rendre(&chat.view(), 520, 360);
+            if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+                image.save_png(std::path::Path::new(&d).join(format!("{nom}.png"))).unwrap();
+            }
+        };
+        ecrire(&chat, "ia_attente");
+        chat.fil[1] = bulle(false, "Oui : remplace cube(10) par");
+        if let Some(c) = chat.en_cours.as_mut() {
+            c.phase = Phase::Ecriture;
+            c.image = 2;
+        }
+        ecrire(&chat, "ia_ecriture");
     }
 }

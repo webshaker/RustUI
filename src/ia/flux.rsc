@@ -28,6 +28,8 @@ pub(crate) enum Evenement {
     Texte(String),
     /// La fin, et les blocs de contenu de la reponse (pour l'historique).
     Fin { fin: Fin, blocs: Vec<Value> },
+    /// Ce que fait l'IA avant d'ecrire (un bloc de reflexion, un outil).
+    Activite(Activite),
     /// Les jetons de la reponse jusqu'ici (cumules : le dernier compte).
     Usage(Usage),
     /// Une erreur, en clair.
@@ -107,4 +109,13 @@ pub(crate) fn lire_usage(u: &Value, compte: &mut Usage) {
             *valeur = n;
         }
     }
+}
+
+/// Ce que fait l'IA sans ecrire : un bloc de reflexion (Claude), un appel
+/// d'outil (plus tard).
+#[cfg(feature = "ia")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activite {
+    Reflexion,
+    Outil,
 }

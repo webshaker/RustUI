@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 #[cfg(feature = "ia")]
-use super::{Evenement, Usage, donnees, fin_claude, lire_usage, message_d_erreur, pour_l_historique};
+use super::{Activite, Evenement, Usage, donnees, fin_claude, lire_usage, message_d_erreur, pour_l_historique};
 
 #[cfg(feature = "ia")]
 pub(crate) class FluxClaude {
@@ -43,6 +43,12 @@ pub(crate) class FluxClaude {
             Some("content_block_start") => {
                 let i = self.place(&v);
                 self.blocs[i] = v["content_block"].clone();
+                // L'IA reflechit, ou appelle un outil : rien a lire, mais elle travaille.
+                match self.blocs[i]["type"].as_str() {
+                    Some("thinking" | "redacted_thinking") => return vec![Evenement::Activite(Activite::Reflexion)],
+                    Some("tool_use" | "server_tool_use") => return vec![Evenement::Activite(Activite::Outil)],
+                    _ => {}
+                }
             }
             Some("content_block_delta") => {
                 let i = self.place(&v);
