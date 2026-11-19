@@ -402,7 +402,12 @@ pub(crate) class Gpu {
             traits.push(Appel::Traits { premier: 0, sommets: lignes.len() as u32, instance });
         }
         if vue.axes && vue.style_axes == AxesStyle::SketchUp {
-            for m in axes_infinis(&camera, vue_proj, camera.plans(centre, rayon), [viewport[2], viewport[3]]) {
+            let taille = [viewport[2], viewport[3]];
+            let mut morceaux = axes_infinis(&camera, vue_proj, camera.plans(centre, rayon), taille);
+            if vue.lettres_axes {
+                morceaux.extend(lettres_des_axes(&morceaux, vue_proj, taille, echelle, vue.bandeaux));
+            }
+            for m in morceaux {
                 let premier = lignes.len() as u32;
                 lignes.push(SommetTrait { position: m.a.into(), couleur: m.couleur });
                 lignes.push(SommetTrait { position: m.b.into(), couleur: m.couleur });
@@ -918,6 +923,82 @@ struct MorceauAxe {
     /// Direction du morceau a l'ecran (pixels), pour le pointille.
     ecran: [f32; 2],
     pointille: bool,
+    /// 0, 1, 2 : X, Y, Z ; 3 : un trait d'une lettre.
+    axe: usize,
+}
+
+/// Les traits des lettres X, Y, Z (en pixels, y vers le bas, dans une boite
+/// de 0.62 x 1 autour de son centre).
+#[cfg(feature = "view3d")]
+const LETTRES: [&[[f32; 4]]; 3] = [
+    &[[-0.31, -0.5, 0.31, 0.5], [0.31, -0.5, -0.31, 0.5]],
+    &[[-0.31, -0.5, 0.0, 0.0], [0.31, -0.5, 0.0, 0.0], [0.0, 0.0, 0.0, 0.5]],
+    &[[-0.31, -0.5, 0.31, -0.5], [0.31, -0.5, -0.31, 0.5], [-0.31, 0.5, 0.31, 0.5]],
+];
+
+/// Les lettres X, Y, Z des axes infinis : la ou le demi-axe positif (ses
+/// morceaux `morceaux`) sort de la vue, juste en deca du bord et a cote du
+/// trait ; s'il ne sort pas (point de fuite dans la vue), au bout du morceau
+/// visible ; aucune pour un axe vu de bout. Des traits devant tout, de 16
+/// pixels logiques de haut.
+#[cfg(feature = "view3d")]
+fn lettres_des_axes(morceaux: &[MorceauAxe], vue_proj: Mat4, taille: [f32; 2], echelle: f32, bandeaux: f32) -> Vec<MorceauAxe> {
+    let (l, h) = (taille[0].max(1.0), taille[1].max(1.0));
+    let haut = 16.0 * echelle;
+    // Le centre de la lettre a au moins cette distance du bord.
+    let marge = haut * 0.5 + 4.0 * echelle;
+    // En haut et en bas, sous les bandeaux eventuels.
+    let marge_y = marge + bandeaux;
+    let inverse = vue_proj.inverse();
+    let pixel = |p: Vec3| {
+        let c = vue_proj * p.extend(1.0);
+        (c.w.abs() > 1e-12).then(|| glam::Vec2::new((c.x / c.w + 1.0) * 0.5 * l, (1.0 - c.y / c.w) * 0.5 * h))
+    };
+    // Un point du monde qui tombe sur ce pixel (sa profondeur ne compte pas : devant tout).
+    let monde = |p: glam::Vec2| inverse.project_point3(Vec3::new(p.x / l * 2.0 - 1.0, 1.0 - p.y / h * 2.0, 0.5));
+    let mut traits = vec![];
+    for (k, lettre) in LETTRES.iter().enumerate() {
+        // Le demi-axe positif a l'ecran : du debut de son premier morceau a la fin du dernier.
+        let positifs: Vec<&MorceauAxe> = morceaux.iter().filter(|m| m.axe == k && !m.pointille).collect();
+        let debut = positifs.iter().map(|m| m.a).min_by(|a, b| a.length().total_cmp(&b.length()));
+        let fin = positifs.iter().map(|m| m.b).max_by(|a, b| a.length().total_cmp(&b.length()));
+        let (Some(s), Some(e)) = (debut.and_then(pixel), fin.and_then(pixel)) else { continue };
+        if s.distance(e) < 2.0 * haut {
+            continue; // vu de bout
+        }
+        // Le segment [s, e] rogne a la vue retrecie de la marge : la lettre a son bout cote e.
+        let (mut t0, mut t1) = (0.0f32, 1.0f32);
+        let d = e - s;
+        for (p, q) in [(-d.x, s.x - marge), (d.x, l - marge - s.x), (-d.y, s.y - marge_y), (d.y, h - marge_y - s.y)] {
+            if p.abs() < 1e-9 {
+                if q < 0.0 {
+                    t1 = -1.0;
+                }
+            } else if p < 0.0 {
+                t0 = t0.max(q / p);
+            } else {
+                t1 = t1.min(q / p);
+            }
+        }
+        if t1 <= t0 {
+            continue; // le demi-axe ne passe pas dans la vue
+        }
+        let dir = d.normalize();
+        let bout = s + d * t1;
+        // A cote du trait, du cote du centre de la vue, et un peu en arriere.
+        let mut n = glam::Vec2::new(-dir.y, dir.x);
+        if n.dot(glam::Vec2::new(l, h) * 0.5 - bout) < 0.0 {
+            n = -n;
+        }
+        let c = bout + n * haut * 0.75 - dir * haut * 0.3;
+        let c = glam::Vec2::new(c.x.clamp(marge, l - marge), c.y.clamp(marge_y, (h - marge_y).max(marge_y)));
+        for t in lettre.iter() {
+            let (a, b) = (c + glam::Vec2::new(t[0], t[1]) * haut, c + glam::Vec2::new(t[2], t[3]) * haut);
+            let ecran = (b - a).normalize_or_zero();
+            traits.push(MorceauAxe { a: monde(a), b: monde(b), couleur: [0.82, 0.82, 0.84, 1.0], profondeur: 2.0, ecran: ecran.into(), pointille: false, axe: 3 });
+        }
+    }
+    traits
 }
 
 /// Les trois axes, droites infinies, decoupes par les plans de la camera :
@@ -996,7 +1077,7 @@ fn axes_infinis(camera: &Camera, vue_proj: Mat4, plans: (f32, f32), taille: [f32
                 let (a, b) = (d * t0, d * t1);
                 let (ea, eb) = (ecran(a), ecran(b));
                 let dir = glam::Vec2::new(eb[0] - ea[0], eb[1] - ea[1]).normalize_or_zero();
-                morceaux.push(MorceauAxe { a, b, couleur, profondeur, ecran: dir.into(), pointille: signe < 0.0 });
+                morceaux.push(MorceauAxe { a, b, couleur, profondeur, ecran: dir.into(), pointille: signe < 0.0, axe: k });
             }
         }
     }

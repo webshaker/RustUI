@@ -382,6 +382,10 @@ pub class View3d {
     pub(crate) dessus: Arc<Vec<OverlayLine>>,
     pub(crate) axes: bool,
     pub(crate) style_axes: AxesStyle,
+    pub(crate) lettres_axes: bool,
+    /// Pixels reserves en haut et en bas de la vue (les bandeaux de
+    /// `render_sheet`) : les lettres des axes n'y vont pas.
+    pub(crate) bandeaux: f32,
     pub(crate) grille: Option<f32>,
     pub(crate) coupe: Option<Plane>,
     pub(crate) camera: Camera,
@@ -407,6 +411,8 @@ pub class View3d {
             dessus: Arc::new(vec![]),
             axes: false,
             style_axes: AxesStyle::Gizmo,
+            lettres_axes: true,
+            bandeaux: 0.0,
             grille: None,
             coupe: None,
             camera: Camera::new(),
@@ -520,6 +526,14 @@ pub class View3d {
     /// Segments a l'origine (`Gizmo`, par defaut) ou droites infinies (`SketchUp`).
     pub fn set_axes_style(&mut self, style: AxesStyle) {
         self.style_axes = style;
+    }
+
+    /// Avec les axes `SketchUp` : les lettres X, Y, Z (gris clair, 16 pixels)
+    /// la ou chaque demi-axe positif sort de la vue, juste en deca du bord ;
+    /// pres du point de fuite s'il est dans la vue ; aucune pour un axe vu de
+    /// bout. Oui par defaut ; aussi dans `render` et `render_sheet`.
+    pub fn set_axis_labels(&mut self, on: bool) {
+        self.lettres_axes = on;
     }
 
     /// Une grille dans le plan Z = 0, de ce pas ; `None` : pas de grille.
@@ -740,6 +754,7 @@ pub class View3d {
             v.camera.ortho = ortho;
             v.camera.orienter(vue);
             v.cadrer(1.0);
+            v.bandeaux = (8 + 7 * echelle) as f32;
             let mut image = Gpu::hors_ecran(&v, t, t)?;
             image.texte(6, 6, nom, echelle, [255, 255, 255, 255]);
             if let Some(d) = &dimensions {
@@ -839,7 +854,10 @@ pub class View3d {
                 traits.push(Line { a: [0.0; 3], b, color: c });
             }
         }
-        if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy(boite) {
+        // Vue exactement par la tranche, la grille n'est qu'un trait, sur l'axe X : non.
+        let (oeil, avant) = (self.camera.oeil(), self.camera.avant());
+        let tranche = avant.z.abs() < 1e-3 && (self.camera.ortho || oeil.z.abs() < 1e-3 * self.camera.distance.max(1e-6));
+        if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy(boite).filter(|_| !tranche) {
             // Les axes infinis passent sur les lignes x = 0 et y = 0 : elles les cacheraient.
             let sur_un_axe = |v: f32| self.axes && self.style_axes == AxesStyle::SketchUp && v.abs() < pas * 0.5;
             let c = [0.4, 0.4, 0.45, 0.5];
@@ -1294,6 +1312,68 @@ mod tests {
             let vus = demi_axes_vus(&v, &image);
             assert!(vus.iter().all(|&f| f > 0.6), "{nom} : +X -X +Y -Y +Z -Z vus a {vus:?}");
         }
+    }
+
+    /// Les lettres X, Y, Z des axes infinis : les pixels qui changent avec
+    /// elles, en groupes (une lettre par groupe), gris clair, dans la vue ;
+    /// trois en iso, deux de face (Y vu de bout), aussi en orthographique et
+    /// dans la planche des 4 vues.
+    #[test]
+    fn lettres_des_axes_infinis() {
+        let mut v = View3d::new();
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+        v.show_axes(true);
+        v.set_axes_style(AxesStyle::SketchUp);
+        v.show_grid(Some(10.0));
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        // Les groupes de pixels qui different (a 24 pixels pres), et leurs centres.
+        let lettres = |v: &mut View3d, l: u32, h: u32, nom: &str| -> Option<Vec<(f32, f32)>> {
+            v.set_axis_labels(false);
+            let sans = match v.render(l, h, None) {
+                Ok(i) => i,
+                Err(e) if e.contains("adaptateur") => return None,
+                Err(e) => panic!("{e}"),
+            };
+            v.set_axis_labels(true);
+            let avec = v.render(l, h, None).unwrap();
+            avec.save_png(dossier.join(format!("{nom}.png"))).unwrap();
+            let mut groupes: Vec<(f32, f32, f32)> = vec![];
+            for y in 0..h {
+                for x in 0..l {
+                    let (p, q) = (avec.pixel(x, y), sans.pixel(x, y));
+                    if p == q {
+                        continue;
+                    }
+                    assert!(p[0].abs_diff(p[1]) < 16 && p[1].abs_diff(p[2]) < 16, "{nom} : une lettre est grise : {p:?}");
+                    let (fx, fy) = (x as f32, y as f32);
+                    match groupes.iter_mut().find(|g| (g.0 / g.2 - fx).abs() < 24.0 && (g.1 / g.2 - fy).abs() < 24.0) {
+                        Some(g) => *g = (g.0 + fx, g.1 + fy, g.2 + 1.0),
+                        None => groupes.push((fx, fy, 1.0)),
+                    }
+                }
+            }
+            Some(groupes.into_iter().filter(|g| g.2 >= 8.0).map(|g| (g.0 / g.2, g.1 / g.2)).collect())
+        };
+        v.camera.ortho = false;
+        v.set_view(StdView::Iso);
+        let Some(iso) = lettres(&mut v, 480, 360, "lettres_iso") else {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        };
+        assert_eq!(iso.len(), 3, "iso : X, Y, Z : {iso:?}");
+        for (x, y) in &iso {
+            assert!(*x > 6.0 && *x < 474.0 && *y > 6.0 && *y < 354.0, "dans la vue : {iso:?}");
+        }
+        v.camera.ortho = true;
+        v.set_view(StdView::Iso);
+        assert_eq!(lettres(&mut v, 480, 360, "lettres_iso_ortho").unwrap().len(), 3);
+        v.set_view(StdView::Front);
+        assert_eq!(lettres(&mut v, 480, 360, "lettres_face").unwrap().len(), 2, "de face, Y est vu de bout");
+        v.camera.ortho = false;
+        // La planche des 4 vues : des lettres dans chacune.
+        v.set_axis_labels(true);
+        let planche = v.render_sheet(400).unwrap();
+        planche.save_png(dossier.join("lettres_planche.png")).unwrap();
     }
 
     /// La grille : au moins 5 pas autour de l'origine (scene vide comprise),
