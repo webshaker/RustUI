@@ -410,6 +410,8 @@ pub class Panel<'a, D> {
     /// (par `around_actions`, comme un clic de bouton), `Hovered` et
     /// `CameraChanged` (hors `around_actions`) ; en navigation SketchUp, les
     /// glisser a gauche (`Drag` : seul `End` passe par `around_actions`).
+    /// Un fond choisi a l'icone (`set_background_picker`) est range dans la
+    /// vue par `lens`, puis `BackgroundChanged` arrive (hors `around_actions`).
     ///
     /// ```ignore
     /// p.set_padding(0);
@@ -433,6 +435,10 @@ pub class Panel<'a, D> {
                 Some(Sortie::Camera(c)) => lens(d).camera = *c,
                 Some(Sortie::Event(e)) => on_event(d, e.clone()),
                 Some(Sortie::Outil(t)) => lens(d).set_nav_tool(*t),
+                Some(Sortie::Fond(f)) => {
+                    lens(d).set_background_preset(*f);
+                    on_event(d, View3dEvent::BackgroundChanged(*f));
+                }
                 None => {}
             })),
         );

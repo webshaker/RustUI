@@ -954,12 +954,13 @@ mod tests {
     #[cfg(feature = "view3d")]
     #[test]
     fn la_camera_d_une_vue_3d_n_est_pas_une_action() {
-        use crate::view3d::{Camera, Sortie, View3d, View3dEvent};
+        use crate::view3d::{BackgroundPreset, Camera, Sortie, View3d, View3dEvent};
         #[derive(Default)]
         struct Doc3 {
             vue: View3d,
             actions: u32,
             clics: u32,
+            fond: Option<BackgroundPreset>,
         }
         let mut w = Window::new("Essai", 800.0, 600.0);
         w.around_actions(|d: &mut Doc3, action| {
@@ -967,10 +968,10 @@ mod tests {
             action(d);
         });
         w.add_screen("a").add_panel(|_, p: &mut Panel<Doc3>, d| {
-            p.add_view3d(&d.vue, |d: &mut Doc3| &mut d.vue, |d, ev| {
-                if let View3dEvent::Picked { .. } = ev {
-                    d.clics += 1;
-                }
+            p.add_view3d(&d.vue, |d: &mut Doc3| &mut d.vue, |d, ev| match ev {
+                View3dEvent::Picked { .. } => d.clics += 1,
+                View3dEvent::BackgroundChanged(f) => d.fond = Some(f),
+                _ => {}
             });
         });
         let mut m = Moteur::new(w, Doc3::default());
@@ -981,6 +982,11 @@ mod tests {
         let clic = Sortie::Event(View3dEvent::Picked { hit: None, button: iced::mouse::Button::Left, modifiers: Modifiers::empty() });
         let _ = m.mise_a_jour(Msg::Event(1, Payload(std::sync::Arc::new(clic))));
         assert_eq!((m.doc.clics, m.doc.actions), (1, 1));
+        // Un fond choisi a l'icone : range dans la vue, puis annonce ; pas une action.
+        let fond = Sortie::Fond(BackgroundPreset::LightGrey);
+        let _ = m.mise_a_jour(Msg::Direct(0, Payload(std::sync::Arc::new(fond))));
+        assert_eq!(m.doc.vue.background_preset(), Some(BackgroundPreset::LightGrey));
+        assert_eq!((m.doc.fond, m.doc.actions), (Some(BackgroundPreset::LightGrey), 1));
     }
 
     #[derive(Default)]

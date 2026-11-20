@@ -221,6 +221,42 @@ pub enum Cursor {
     Crosshair,
 }
 
+/// Les fonds proposes par l'icone du coin de la vue (`View3d::set_background_picker`),
+/// ou fixes par l'application (`View3d::set_background_preset`). La grille et
+/// les noms des axes prennent un gris lisible sur chacun.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BackgroundPreset {
+    /// Presque noir : le fond par defaut.
+    #[default]
+    Black,
+    /// Gris anthracite.
+    Charcoal,
+    Grey,
+    LightGrey,
+    White,
+    /// Bleu nuit.
+    Navy,
+}
+
+#[cfg(feature = "view3d")]
+impl BackgroundPreset {
+    /// Dans l'ordre de l'icone.
+    pub const ALL: [BackgroundPreset; 6] = [Self::Black, Self::Charcoal, Self::Grey, Self::LightGrey, Self::White, Self::Navy];
+
+    /// La couleur (sRGB, opaque).
+    pub fn color(self) -> [f32; 4] {
+        match self {
+            Self::Black => [0.08, 0.08, 0.08, 1.0],
+            Self::Charcoal => [0.18, 0.19, 0.21, 1.0],
+            Self::Grey => [0.42, 0.43, 0.45, 1.0],
+            Self::LightGrey => [0.80, 0.81, 0.83, 1.0],
+            Self::White => [1.0, 1.0, 1.0, 1.0],
+            Self::Navy => [0.06, 0.09, 0.19, 1.0],
+        }
+    }
+}
+
 /// Un rayon dans la scene : du pixel vers l'avant (`dir` unitaire). En
 /// orthographique, `origin` recule derriere l'oeil (tout est devant).
 #[cfg(feature = "view3d")]
@@ -329,6 +365,11 @@ pub enum View3dEvent {
     /// (`set_key_events`), sans clic : l'etat complet des touches. Les
     /// raccourcis Alt+touche restent a la fenetre. Hors `around_actions`.
     ModifiersChanged(iced::keyboard::Modifiers),
+    /// L'utilisateur a choisi un fond par l'icone du coin
+    /// (`set_background_picker`) ; `Panel::add_view3d` l'a deja range dans
+    /// la vue du document. Pour le retenir d'une session a l'autre. Hors
+    /// `around_actions`.
+    BackgroundChanged(BackgroundPreset),
 }
 
 /// Couleurs par sommet, partagees avec l'affichage.
@@ -369,6 +410,12 @@ fn version() -> u64 {
     PROCHAINE_VERSION.fetch_add(1, Ordering::Relaxed)
 }
 
+/// La luminance (approchee, sur les valeurs sRGB) d'une couleur, de 0 a 1.
+#[cfg(feature = "view3d")]
+pub(crate) fn luminance(c: [f32; 4]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
 /// La scene, sa camera, sa coupe.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone)]
@@ -387,6 +434,7 @@ pub class View3d {
     pub(crate) coupe: Option<Plane>,
     pub(crate) camera: Camera,
     pub(crate) fond: [f32; 4],
+    pub(crate) selecteur_fond: bool,
     pub(crate) survol: bool,
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
@@ -412,7 +460,8 @@ pub class View3d {
             grille: None,
             coupe: None,
             camera: Camera::new(),
-            fond: [0.08, 0.08, 0.08, 1.0],
+            fond: BackgroundPreset::Black.color(),
+            selecteur_fond: false,
             survol: true,
             pointeur: false,
             cles_navigation: true,
@@ -572,6 +621,35 @@ pub class View3d {
     /// Couleur du fond (sRGB).
     pub fn set_background(&mut self, color: [f32; 4]) {
         self.fond = color;
+    }
+
+    /// Un des fonds proposes (meme effet que `set_background(preset.color())`).
+    pub fn set_background_preset(&mut self, preset: BackgroundPreset) {
+        self.fond = preset.color();
+    }
+
+    /// La couleur du fond (sRGB).
+    pub fn background(&self) -> [f32; 4] {
+        self.fond
+    }
+
+    /// Le fond propose qui a cette couleur ; `None` pour une autre couleur
+    /// (`set_background`).
+    pub fn background_preset(&self) -> Option<BackgroundPreset> {
+        BackgroundPreset::ALL.into_iter().find(|p| p.color() == self.fond)
+    }
+
+    /// Une petite icone dans le coin haut droit de la vue (non par defaut) :
+    /// un clic ouvre une colonne de pastilles, une par `BackgroundPreset` ;
+    /// en choisir une change le fond (`View3dEvent::BackgroundChanged`).
+    pub fn set_background_picker(&mut self, on: bool) {
+        self.selecteur_fond = on;
+    }
+
+    /// Le fond est-il clair (luminance au-dessus de 0,5) ? La grille, les
+    /// noms des axes passent alors en gris fonce.
+    pub(crate) fn fond_clair(&self) -> bool {
+        luminance(self.fond) > 0.5
     }
 
     /// Envoyer `View3dEvent::Hovered` (oui par defaut ; chaque mouvement de
@@ -870,7 +948,14 @@ pub class View3d {
         if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy(boite).filter(|_| !tranche) {
             // Les axes infinis passent sur les lignes x = 0 et y = 0 : elles les cacheraient.
             let sur_un_axe = |v: f32| self.axes && self.style_axes == AxesStyle::SketchUp && v.abs() < pas * 0.5;
-            let c = [0.4, 0.4, 0.45, 0.5];
+            // Un gris lisible sur le fond : moyen sur un fond sombre, clair sur
+            // un gris moyen, fonce sur un fond clair.
+            let c = match luminance(self.fond) {
+                l if l < 0.15 => [0.4, 0.4, 0.45, 0.5],
+                l if l < 0.3 => [0.56, 0.56, 0.6, 0.5],
+                l if l < 0.6 => [0.78, 0.78, 0.82, 0.55],
+                _ => [0.25, 0.25, 0.3, 0.5],
+            };
             let mut x = x0;
             while x <= x1 + pas * 0.5 {
                 if !sur_un_axe(x) {

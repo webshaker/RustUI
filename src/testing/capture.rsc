@@ -50,10 +50,18 @@ pub fn capture_png<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32, chemin: 
 /// Dessine `vue` comme `capture_png`, en pixels RGBA.
 #[cfg(feature = "testing")]
 pub(crate) fn rendre<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32) -> tiny_skia::Pixmap {
-    let mut renderer = moteur();
+    let renderer = moteur();
     let (arbre, racine) = disposer(vue, &renderer, largeur, hauteur);
+    rendre_arbre(vue, &arbre, &racine, renderer, mouse::Cursor::Unavailable)
+}
+
+/// Comme `rendre`, avec l'etat des widgets (`arbre`, apres des evenements) et le curseur.
+#[cfg(feature = "testing")]
+pub(crate) fn rendre_arbre<M>(vue: &Element<'_, M>, arbre: &Tree, racine: &layout::Node, mut renderer: Renderer, curseur: mouse::Cursor) -> tiny_skia::Pixmap {
+    let taille = racine.size();
+    let (largeur, hauteur) = (taille.width as u32, taille.height as u32);
     let zone = Rectangle::with_size(Size::new(largeur as f32, hauteur as f32));
-    vue.as_widget().draw(&arbre, &mut renderer, &Theme::Dark, &Style { text_color: Color::WHITE }, Layout::new(&racine), mouse::Cursor::Unavailable, &zone);
+    vue.as_widget().draw(arbre, &mut renderer, &Theme::Dark, &Style { text_color: Color::WHITE }, Layout::new(racine), curseur, &zone);
     let mut pixels = tiny_skia::Pixmap::new(largeur, hauteur).expect("taille de capture non nulle");
     let mut masque = tiny_skia::Mask::new(largeur, hauteur).expect("taille de capture non nulle");
     if let Renderer::Secondary(r) = &mut renderer {
