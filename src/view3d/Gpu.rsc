@@ -896,6 +896,7 @@ pub(crate) class Gpu {
         // (sur la profondeur des faces opaques) fantomes, traits, reperes.
         if let (Some(profondeurs), Some(t)) = (&c.rendu, &self.traceur) {
             t.lancer(encodeur, cle);
+            t.debruiter(encodeur, cle);
             {
                 let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("view3d rendu"),

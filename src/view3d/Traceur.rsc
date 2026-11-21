@@ -27,6 +27,8 @@ use super::{Bvh, Geometrie, MeshId, NoeudGpu, Style, View3d};
 #[cfg(feature = "view3d")]
 const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu.wgsl"));
 #[cfg(feature = "view3d")]
+const SOURCE_DEBRUITEUR: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/debruiteur.wgsl"));
+#[cfg(feature = "view3d")]
 const SOURCE_AFFICHAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu_affichage.wgsl"));
 
 /// Echantillons par pixel a l'ecran : a la premiere image (avant toute
@@ -108,6 +110,10 @@ struct VueRt {
     scene: Option<SceneRt>,
     uniforme: wgpu::Buffer,
     somme: wgpu::Buffer,
+    /// Par pixel : les guides du debruiteur, et ses deux images (aller-retour).
+    pixels: [wgpu::Buffer; 3],
+    /// Le debruiteur : la preparation puis les cinq passes a-trous.
+    debruitage: Vec<wgpu::BindGroup>,
     taille: (u32, u32),
     groupes: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
     /// Garde vivants les tampons des groupes.
@@ -141,6 +147,10 @@ pub(crate) class Traceur {
     disposition_calcul: wgpu::BindGroupLayout,
     affichage: wgpu::RenderPipeline,
     disposition_affichage: wgpu::BindGroupLayout,
+    preparation: wgpu::ComputePipeline,
+    atrous: wgpu::ComputePipeline,
+    /// Les pas des passes a-trous (1, 2, 4, 8, 16 pixels).
+    pas: Vec<wgpu::Buffer>,
     maillages: HashMap<(u64, MeshId), MaillageRt>,
     vues: HashMap<u64, VueRt>,
     image: u64,
@@ -151,7 +161,7 @@ pub(crate) class Traceur {
     /// `None` si la carte n'a pas ce qu'il faut (stockage, compute).
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Self> {
         let limites = device.limits();
-        if limites.max_storage_buffers_per_shader_stage < 6 || limites.max_compute_invocations_per_workgroup < 64 || limites.max_compute_workgroups_per_dimension == 0 {
+        if limites.max_storage_buffers_per_shader_stage < 7 || limites.max_compute_invocations_per_workgroup < 64 || limites.max_compute_workgroups_per_dimension == 0 {
             return None;
         }
         let stockage = |binding: u32, lecture: bool, visibilite: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
@@ -169,10 +179,10 @@ pub(crate) class Traceur {
         let c = wgpu::ShaderStages::COMPUTE;
         let disposition_calcul = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view3d rendu"),
-            entries: &[uniforme(c), stockage(1, true, c), stockage(2, true, c), stockage(3, true, c), stockage(4, true, c), stockage(5, true, c), stockage(6, false, c)],
+            entries: &[uniforme(c), stockage(1, true, c), stockage(2, true, c), stockage(3, true, c), stockage(4, true, c), stockage(5, true, c), stockage(6, false, c), stockage(7, false, c)],
         });
         let f = wgpu::ShaderStages::FRAGMENT;
-        let disposition_affichage = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("view3d rendu affichage"), entries: &[uniforme(f), stockage(1, true, f)] });
+        let disposition_affichage = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("view3d rendu affichage"), entries: &[uniforme(f), stockage(1, true, f), stockage(2, true, f), stockage(3, true, f)] });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu"), source: wgpu::ShaderSource::Wgsl(SOURCE.into()) });
         let agencement = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d rendu"), bind_group_layouts: &[&disposition_calcul], push_constant_ranges: &[] });
         let calcul = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d rendu"), layout: Some(&agencement), module: &module, entry_point: "cs_rendu" });
@@ -188,7 +198,14 @@ pub(crate) class Traceur {
             fragment: Some(wgpu::FragmentState { module: &module, entry_point: "fs_afficher", targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             multiview: None,
         });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d debruiteur"), source: wgpu::ShaderSource::Wgsl(SOURCE_DEBRUITEUR.into()) });
+        let passe = |point: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d debruiteur"), layout: None, module: &module, entry_point: point });
+        let (preparation, atrous) = (passe("cs_preparer"), passe("cs_atrous"));
+        let pas = [1u32, 2, 4, 8, 16].iter().map(|&p| tampon(device, "view3d debruiteur pas", bytemuck::cast_slice(&[p, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)).collect();
         Some(Traceur {
+            preparation,
+            atrous,
+            pas,
             calcul,
             disposition_calcul,
             affichage,
@@ -216,7 +233,8 @@ pub(crate) class Traceur {
         self.image += 1;
         let image = self.image;
         let (l, h) = (viewport[2].round().max(1.0) as u32, viewport[3].round().max(1.0) as u32);
-        let octets = l as u64 * h as u64 * 12;
+        // Le plus grand tampon par pixel : 16 octets (guides, images du debruiteur).
+        let octets = l as u64 * h as u64 * 16;
         if octets > self.limite {
             vue.rt_compteur.store(u32::MAX, Ordering::Relaxed);
             return false;
@@ -247,6 +265,8 @@ pub(crate) class Traceur {
             scene: None,
             uniforme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu"), size: std::mem::size_of::<UniformeRt>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             somme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: 12, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
+            pixels: std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false })),
+            debruitage: vec![],
             taille: (0, 0),
             groupes: None,
             _instances: None,
@@ -314,8 +334,25 @@ pub(crate) class Traceur {
             let tampon_instances = tampon(device, "view3d rendu instances", bytemuck::cast_slice(&instances), s);
             let tampon_dessus = tampon(device, "view3d rendu instances arbre", bytemuck::cast_slice(&arbre.noeuds), s);
             if vrt.taille != (l, h) {
-                vrt.somme = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: octets, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+                vrt.somme = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: l as u64 * h as u64 * 12, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+                vrt.pixels = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: octets, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }));
                 vrt.taille = (l, h);
+            }
+            // Le debruiteur : preparation (somme -> image A), puis A -> B, B -> A,
+            // A -> B, B -> A, A -> B ; l'affichage lit B.
+            let [guides, ia, ib] = &vrt.pixels;
+            let mut debruitage = vec![device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("view3d debruiteur"),
+                layout: &self.preparation.get_bind_group_layout(0),
+                entries: &[entree(0, &vrt.uniforme), entree(1, &vrt.somme), entree(2, guides), entree(4, ia)],
+            })];
+            for (k, pas) in self.pas.iter().enumerate() {
+                let (de, vers) = if k % 2 == 0 { (ia, ib) } else { (ib, ia) };
+                debruitage.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("view3d debruiteur"),
+                    layout: &self.atrous.get_bind_group_layout(0),
+                    entries: &[entree(0, &vrt.uniforme), entree(2, guides), entree(3, de), entree(4, vers), entree(5, pas)],
+                }));
             }
             let calcul = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("view3d rendu"),
@@ -328,13 +365,15 @@ pub(crate) class Traceur {
                     wgpu::BindGroupEntry { binding: 4, resource: tampon_instances.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: tampon_dessus.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: vrt.somme.as_entire_binding() },
+                    entree(7, guides),
                 ],
             });
             let affichage = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("view3d rendu affichage"),
                 layout: &self.disposition_affichage,
-                entries: &[wgpu::BindGroupEntry { binding: 0, resource: vrt.uniforme.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: vrt.somme.as_entire_binding() }],
+                entries: &[entree(0, &vrt.uniforme), entree(1, &vrt.somme), entree(2, ib), entree(3, guides)],
             });
+            vrt.debruitage = debruitage;
             vrt.groupes = Some((calcul, affichage));
             vrt._instances = Some((tampon_instances, tampon_dessus));
 
@@ -399,6 +438,8 @@ pub(crate) class Traceur {
             vue.rt_compteur.store(vrt.n, Ordering::Relaxed);
         }
         let vrt = self.vues.get_mut(&cle).expect("vue prete");
+        vrt.u.tailles[1] = vue.rt_max;
+        vrt.u.tailles[2] = vue.debruiteur as u32;
         queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
 
         // Oublie ce qui n'a pas servi depuis longtemps.
@@ -440,6 +481,23 @@ pub(crate) class Traceur {
         passe.dispatch_workgroups(v.taille.0.div_ceil(8), v.taille.1.div_ceil(8), 1);
     }
 
+    /// Debruite ce qui est accumule pour la vue `cle` (avant `afficher`) :
+    /// seulement s'il est demande et qu'il compte encore (loin du nombre vise).
+    pub(crate) fn debruiter(&self, encodeur: &mut wgpu::CommandEncoder, cle: u64) {
+        let Some(v) = self.vues.get(&cle) else { return };
+        let (n, vise) = (v.u.compte[2], v.u.tailles[1].max(1));
+        if v.u.tailles[2] == 0 || n == 0 || n >= vise || v.debruitage.len() != self.pas.len() + 1 {
+            return;
+        }
+        let mut passe = encodeur.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view3d debruiteur"), timestamp_writes: None });
+        let groupes = (v.taille.0.div_ceil(8), v.taille.1.div_ceil(8));
+        for (k, g) in v.debruitage.iter().enumerate() {
+            passe.set_pipeline(if k == 0 { &self.preparation } else { &self.atrous });
+            passe.set_bind_group(0, g, &[]);
+            passe.dispatch_workgroups(groupes.0, groupes.1, 1);
+        }
+    }
+
     /// Affiche la moyenne sur la place de la vue `cle` (viewport et rognage deja poses).
     pub(crate) fn afficher<'p>(&'p self, passe: &mut wgpu::RenderPass<'p>, cle: u64) {
         let Some(v) = self.vues.get(&cle) else { return };
@@ -478,4 +536,9 @@ pub(crate) class Traceur {
             })
             .collect()
     }
+}
+
+#[cfg(feature = "view3d")]
+fn entree(binding: u32, b: &wgpu::Buffer) -> wgpu::BindGroupEntry<'_> {
+    wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() }
 }

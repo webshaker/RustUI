@@ -521,6 +521,8 @@ pub class View3d {
     /// Rendu : echantillons par pixel vises, sol qui recoit les ombres.
     pub(crate) rt_max: u32,
     pub(crate) sol: bool,
+    /// Rendu : debruiter tant que les echantillons sont peu nombreux.
+    pub(crate) debruiteur: bool,
     /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
     /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
     pub(crate) rt_compteur: Arc<AtomicU32>,
@@ -556,6 +558,7 @@ pub class View3d {
             lavis: 0.3,
             rt_max: 256,
             sol: true,
+            debruiteur: true,
             rt_compteur: Arc::new(AtomicU32::new(0)),
             survol: true,
             pointeur: false,
@@ -787,6 +790,18 @@ pub class View3d {
         self.sol = on;
     }
 
+    /// Rendu `RayTraced` : debruiter l'image tant que les echantillons sont
+    /// peu nombreux (filtre qui respecte les aretes, guide par la normale, la
+    /// distance et la couleur des pieces), puis passer en douceur a l'image
+    /// accumulee brute a l'approche de `set_raytrace_samples` (oui par defaut).
+    pub fn set_raytrace_denoise(&mut self, on: bool) {
+        self.debruiteur = on;
+    }
+
+    pub fn raytrace_denoise(&self) -> bool {
+        self.debruiteur
+    }
+
     /// Rendu `RayTraced` : les echantillons par pixel deja accumules a l'ecran
     /// (0 pendant un geste).
     pub fn raytrace_progress(&self) -> u32 {
@@ -797,11 +812,10 @@ pub class View3d {
     }
 
     /// Comme `render`, avec `samples` echantillons par pixel en `RayTraced`
-    /// (une image de qualite : plus il y en a, moins il reste de bruit).
+    /// (plus il y en a, moins il reste de bruit ; le debruiteur, s'il est actif,
+    /// s'efface a l'approche de `set_raytrace_samples`, pas de `samples`).
     pub fn render_with_samples(&self, width: u32, height: u32, view: Option<StdView>, samples: u32) -> Result<Image, String> {
-        let mut v = self.clone();
-        v.rt_max = samples.max(1);
-        v.render(width, height, view)
+        self.rendre(width, height, view, samples)
     }
 
     /// Ce qui change le rendu `RayTraced` (l'accumulation repart de zero) :
@@ -975,12 +989,18 @@ pub class View3d {
     /// `None` : la camera actuelle. Coupe, styles, surbrillance et traits compris ;
     /// en `RayTraced`, `set_raytrace_samples` echantillons par pixel.
     pub fn render(&self, width: u32, height: u32, view: Option<StdView>) -> Result<Image, String> {
+        self.rendre(width, height, view, self.rt_max)
+    }
+
+    /// `render` avec `echantillons` par pixel en `RayTraced` ; le debruiteur
+    /// s'efface toujours a l'approche de `rt_max`.
+    fn rendre(&self, width: u32, height: u32, view: Option<StdView>, echantillons: u32) -> Result<Image, String> {
         let mut v = self.clone();
         if let Some(s) = view {
             v.camera.orienter(s);
             v.cadrer(width as f32 / height.max(1) as f32);
         }
-        let mut image = Gpu::hors_ecran(&v, width.max(1), height.max(1), self.rt_max)?;
+        let mut image = Gpu::hors_ecran(&v, width.max(1), height.max(1), echantillons.max(1))?;
         v.ecrire_lettres(&mut image, 0.0);
         Ok(image)
     }
@@ -2094,6 +2114,14 @@ mod tests {
         let reference = rendre(&v, 256);
         let (e4, e64) = (ecart(&rendre(&v, 4), &reference), ecart(&image, &reference));
         assert!(e64 < e4 * 0.5, "bruit a 4 : {e4}, a 64 : {e64}");
+        // Le debruiteur : bien moins de bruit a 8 ; rien a l'arrivee (256, l'image brute).
+        assert!(v.raytrace_denoise(), "oui par defaut");
+        let d8 = ecart(&rendre(&v, 8), &reference);
+        v.set_raytrace_denoise(false);
+        let b8 = ecart(&rendre(&v, 8), &reference);
+        assert_eq!(rendre(&v, 256).rgba, reference.rgba, "a 256 : l'image brute");
+        v.set_raytrace_denoise(true);
+        assert!(d8 < b8 * 0.7, "a 8 : debruite {d8}, brut {b8}");
         // Le fond la ou il n'y a rien ; le sol porte l'ombre (et rien sans lui).
         let [r, g, b, _] = image.pixel(3, 3);
         assert!((r as i32 - 204).abs() <= 3 && (b as i32 - 212).abs() <= 3, "le fond gris clair : {:?}", [r, g, b]);
@@ -2182,6 +2210,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Mesure (a la main) : l'ecart a une image de 2048 echantillons (brute),
+    /// avec et sans debruiteur, selon le nombre d'echantillons ; images dans
+    /// target/view3d-tests (debruite_8.png, brut_8.png, reference.png).
+    #[test]
+    #[ignore]
+    fn mesure_du_debruiteur() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(-1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        let t = v.add_mesh(tube());
+        v.set_instance(t, Instance { color: [0.3, 0.6, 0.9, 1.0], transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_view(StdView::Iso);
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let (l, h) = (800, 600);
+        v.set_raytrace_denoise(false);
+        let reference = v.render_with_samples(l, h, None, 2048).unwrap();
+        reference.save_png(dossier.join("reference.png")).unwrap();
+        let rmse = |a: &Image| (a.rgba.iter().zip(&reference.rgba).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.rgba.len() as f64).sqrt();
+        for spp in [1u32, 2, 4, 8, 16, 32, 64, 128, 256] {
+            v.set_raytrace_denoise(false);
+            let brut = v.render_with_samples(l, h, None, spp).unwrap();
+            v.set_raytrace_denoise(true);
+            let debruite = v.render_with_samples(l, h, None, spp).unwrap();
+            if spp == 8 {
+                brut.save_png(dossier.join("brut_8.png")).unwrap();
+                debruite.save_png(dossier.join("debruite_8.png")).unwrap();
+            }
+            eprintln!("{spp:4} echantillons : brut {:6.2}, debruite {:6.2}", rmse(&brut), rmse(&debruite));
         }
     }
 

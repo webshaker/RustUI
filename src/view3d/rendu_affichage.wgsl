@@ -19,12 +19,15 @@ struct Rt {
     // x : echantillons deja faits ; y : a faire maintenant ; z : total apres ;
     // w : 1 sol, 2 coupe, 4 cible sRGB.
     compte: vec4<u32>,
-    // x : instances.
+    // x : instances ; y : echantillons vises ; z : debruiteur (1 : oui).
     tailles: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> rt: Rt;
 @group(0) @binding(1) var<storage, read> somme: array<f32>;
+// Le debruiteur : son image (couleur divisee par l'albedo) et les guides.
+@group(0) @binding(2) var<storage, read> filtre: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> guides: array<u32>;
 
 struct PleinOut {
     @builtin(position) clip: vec4<f32>,
@@ -45,7 +48,14 @@ fn fs_afficher(v: PleinOut) -> @location(0) vec4<f32> {
     let x = min(u32(max(v.clip.x - rt.viewport.x, 0.0)), l - 1u);
     let y = min(u32(max(v.clip.y - rt.viewport.y, 0.0)), h - 1u);
     let i = y * l + x;
-    let c = vec3<f32>(somme[3u * i], somme[3u * i + 1u], somme[3u * i + 2u]) / f32(max(rt.compte.z, 1u));
+    var c = vec3<f32>(somme[3u * i], somme[3u * i + 1u], somme[3u * i + 2u]) / f32(max(rt.compte.z, 1u));
+    // Debruite tant que les echantillons sont peu nombreux, puis l'image
+    // brute a l'approche du nombre vise ; pas sur le fond.
+    if rt.tailles.z != 0u && bitcast<f32>(guides[4u * i + 1u]) >= 0.0 {
+        let part = 1.0 - smoothstep(0.25, 1.0, f32(rt.compte.z) / f32(max(rt.tailles.y, 1u)));
+        let a = max(unpack4x8unorm(guides[4u * i + 2u]).rgb, vec3<f32>(0.02));
+        c = mix(c, filtre[i].rgb * a, part);
+    }
     if (rt.compte.w & 4u) != 0u {
         return vec4<f32>(c, 1.0);
     }

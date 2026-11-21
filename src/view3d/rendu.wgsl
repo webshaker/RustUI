@@ -22,7 +22,7 @@ struct Rt {
     // x : echantillons deja faits ; y : a faire maintenant ; z : total apres ;
     // w : 1 sol, 2 coupe, 4 cible sRGB.
     compte: vec4<u32>,
-    // x : instances.
+    // x : instances ; y : echantillons vises ; z : debruiteur (1 : oui).
     tailles: vec4<u32>,
 };
 
@@ -57,6 +57,9 @@ struct Instance {
 @group(0) @binding(4) var<storage, read> instances: array<Instance>;
 @group(0) @binding(5) var<storage, read> dessus: array<Noeud>;
 @group(0) @binding(6) var<storage, read_write> somme: array<f32>;
+// Par pixel : normale (pack2x16snorm de l'octaedre), distance (f32), albedo
+// (pack4x8unorm), somme des carres de la luminance (f32) : pour le debruiteur.
+@group(0) @binding(7) var<storage, read_write> guides: array<u32>;
 
 const PI: f32 = 3.14159265;
 const SURBRILLANCE: vec3<f32> = vec3<f32>(1.0, 0.55, 0.1);
@@ -67,6 +70,11 @@ fn lineaire(c: vec3<f32>) -> vec3<f32> {
 
 // Hasard : PCG.
 var<private> graine: u32;
+// Le premier impact du dernier echantillon (guides du debruiteur) : normale,
+// distance (< 0 : rien touche, le fond), albedo.
+var<private> g_n: vec3<f32>;
+var<private> g_t: f32;
+var<private> g_albedo: vec3<f32>;
 
 fn hasard() -> f32 {
     graine = graine * 747796405u + 2891336453u;
@@ -297,6 +305,9 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
     var lumiere = vec3<f32>(0.0);
     var poids = vec3<f32>(1.0);
     let eps = rt.scene.x;
+    g_t = -1.0;
+    g_n = vec3<f32>(0.0, 0.0, 1.0);
+    g_albedo = rt.fond.rgb;
     for (var rebond = 0; rebond < 3; rebond = rebond + 1) {
         let t = lancer(o, d, 1e30, false);
         // Le sol (premier rayon seulement) : il ne recoit que les ombres.
@@ -312,6 +323,7 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
                 let ciel_vu = select(1.0, 0.0, cache(p + z * eps, lc));
                 let wc = rt.scene.w * 1.2;
                 let part = (ws * soleil_vu + wc * ciel_vu) / max(ws + wc, 1e-6);
+                g_t = ts;
                 return rt.fond.rgb * mix(1.0, part, rt.scene.y);
             }
         }
@@ -358,6 +370,11 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             n = n - 2.0 * dot(n, -d) * -d;
             n = normalize(n);
         }
+        if rebond == 0 {
+            g_t = t.t;
+            g_n = n;
+            g_albedo = albedo;
+        }
         let v = -d;
         let rugosite = clamp(inst.materiau.x, 0.03, 1.0);
         let a = rugosite * rugosite;
@@ -402,14 +419,31 @@ fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let i = id.y * l + id.x;
     var c = vec3<f32>(0.0);
+    var carres = 0.0;
     for (var k = 0u; k < rt.compte.y; k = k + 1u) {
         graine = melanger(i ^ melanger(rt.compte.x + k + 1u));
         let px = vec2<f32>(f32(id.x) + hasard(), f32(id.y) + hasard());
-        c = c + echantillon(px);
+        let e = echantillon(px);
+        c = c + e;
+        let y = dot(e, vec3<f32>(0.2126, 0.7152, 0.0722));
+        carres = carres + y * y;
+        // Les guides : le premier impact du tout premier echantillon.
+        if rt.compte.x == 0u && k == 0u {
+            let n = g_n / (abs(g_n.x) + abs(g_n.y) + abs(g_n.z));
+            var oct = n.xy;
+            if n.z < 0.0 {
+                oct = (1.0 - abs(n.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
+            }
+            guides[4u * i] = pack2x16snorm(oct);
+            guides[4u * i + 1u] = bitcast<u32>(g_t);
+            guides[4u * i + 2u] = pack4x8unorm(vec4<f32>(clamp(g_albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+        }
     }
     if rt.compte.x > 0u {
         c = c + vec3<f32>(somme[3u * i], somme[3u * i + 1u], somme[3u * i + 2u]);
+        carres = carres + bitcast<f32>(guides[4u * i + 3u]);
     }
+    guides[4u * i + 3u] = bitcast<u32>(carres);
     somme[3u * i] = c.x;
     somme[3u * i + 1u] = c.y;
     somme[3u * i + 2u] = c.z;
