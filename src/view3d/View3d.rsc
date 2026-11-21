@@ -228,9 +228,14 @@ pub enum Cursor {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderStyle {
-    /// Faces eclairees, le rendu habituel.
+    /// Faces eclairees, le rendu habituel (« Lissée », sans ombre portee).
     #[default]
     Shaded,
+    /// `Shaded` plus des ombres portees en temps reel (« Ombrée ») : le
+    /// soleil de `RayTraced`, ombres entre les pieces et sur le sol a z = 0
+    /// (`set_ground_shadows`), bords adoucis ; fluide pendant les gestes.
+    /// Les pieces pleines et opaques portent ombre ; fantomes et fils de fer non.
+    Shadowed,
     /// Dessin au crayon sur papier blanc : silhouettes et aretes vives en
     /// traits noirs d'epaisseur constante a l'ecran, legerement tremblés
     /// (tremblement attache a la scene : il ne grouille pas quand la camera
@@ -254,14 +259,15 @@ pub enum RenderStyle {
 #[cfg(feature = "view3d")]
 impl RenderStyle {
     /// Dans l'ordre de l'icone.
-    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Sketch, Self::RayTraced];
+    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Shadowed, Self::Sketch, Self::RayTraced];
 
     /// Le nom dans la liste de l'icone.
     pub(crate) fn nom(self) -> &'static str {
         match self {
-            Self::Shaded => "Ombré",
+            Self::Shaded => "Lissée",
+            Self::Shadowed => "Ombrée",
             Self::Sketch => "Croquis",
-            Self::RayTraced => "Rendu",
+            Self::RayTraced => "PathTracing",
         }
     }
 }
@@ -775,7 +781,7 @@ pub class View3d {
         self.rt_max = samples.max(1);
     }
 
-    /// Rendu `RayTraced` : le sol a z = 0, qui ne montre que les ombres des
+    /// Rendus `Shadowed` et `RayTraced` : le sol a z = 0, qui ne montre que les ombres des
     /// pieces (oui par defaut ; vu d'en dessous, il n'y est pas).
     pub fn set_ground_shadows(&mut self, on: bool) {
         self.sol = on;
@@ -2126,5 +2132,57 @@ mod tests {
         assert!(p[0] > 120 && p[1] < 60 && p[2] < 60, "la coupe en rouge : {p:?}");
         v.set_section(None);
         v.render_sheet(512).unwrap().save_png(dossier.join("rendu_planche.png")).unwrap();
+    }
+
+    /// Ombree : Lissee plus les ombres portees du soleil (sur le sol a z = 0
+    /// et entre les pieces) ; un fantome ne porte pas d'ombre ; sans sol, le
+    /// sol ne montre rien.
+    #[test]
+    fn rendu_ombre() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], edges: true, transform: (Mat4::from_translation(Vec3::new(-1.6, 0.0, 2.0)) * Mat4::from_scale(Vec3::new(1.0, 1.0, 2.0))).to_cols_array_2d(), ..Default::default() });
+        let t = v.add_mesh(tube());
+        v.set_instance(t, Instance { color: [0.3, 0.6, 0.9, 1.0], transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_view(StdView::Iso);
+        let rendre = |v: &View3d| match v.render(480, 360, None) {
+            Ok(i) => Some(i),
+            Err(e) if e.contains("adaptateur") => None,
+            Err(e) => panic!("{e}"),
+        };
+        let Some(lisse) = rendre(&v) else {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        };
+        v.set_render_style(RenderStyle::Shadowed);
+        let image = rendre(&v).unwrap();
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        image.save_png(dossier.join("ombre.png")).unwrap();
+        let differents = |a: &Image, b: &Image| a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| (*p as i32 - *q as i32).abs() > 20)).count();
+        assert_eq!(rendre(&v).unwrap().rgba, image.rgba, "la meme image deux fois");
+        let ombres = differents(&image, &lisse);
+        assert!(ombres > 3000, "des ombres : {ombres} pixels");
+        // Le fond la ou il n'y a rien.
+        assert_eq!(image.pixel(3, 3), lisse.pixel(3, 3), "le fond");
+        // Sans sol : moins de pixels changent (seulement sur les pieces).
+        v.set_ground_shadows(false);
+        let sans_sol = rendre(&v).unwrap();
+        let sur_pieces = differents(&sans_sol, &lisse);
+        assert!(sur_pieces > 200 && sur_pieces + 2000 < ombres, "sur les pieces : {sur_pieces}, en tout : {ombres}");
+        v.set_ground_shadows(true);
+        // Un fantome ne porte pas d'ombre : la sienne disparait du sol.
+        let mut i = v.instance(t).unwrap();
+        i.style = Style::Ghost(0.3);
+        v.set_instance(t, i);
+        let fantome = rendre(&v).unwrap();
+        fantome.save_png(dossier.join("ombre_fantome.png")).unwrap();
+        v.set_render_style(RenderStyle::Shaded);
+        let fantome_lisse = rendre(&v).unwrap();
+        v.set_render_style(RenderStyle::Shadowed);
+        assert!(differents(&fantome, &fantome_lisse) + 1000 < ombres, "sans l'ombre du tube");
+        i.style = Style::Solid;
+        v.set_instance(t, i);
+        v.render_sheet(512).unwrap().save_png(dossier.join("ombre_planche.png")).unwrap();
     }
 }

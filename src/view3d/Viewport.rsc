@@ -1167,7 +1167,8 @@ mod tests {
         assert_eq!((s.x + s.width + ECART_ICONES, s.y), (f.x, f.y), "a gauche du fond");
         assert!(pl.cadre_style.x >= 0.0 && pl.cadre_style.x + pl.cadre_style.width <= B.width);
         assert_eq!(pl.styles.len(), RenderStyle::ALL.len());
-        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[1].1)), Some(CibleCoin::Style(RenderStyle::Sketch)));
+        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[2].1)), Some(CibleCoin::Style(RenderStyle::Sketch)));
+        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[1].1)), Some(CibleCoin::Style(RenderStyle::Shadowed)));
         assert_eq!(cible_coin(&pl, Some(Menu::Fond), centre(pl.styles[1].1)), None, "la liste fermee");
         // Le style seul : en haut a droite.
         let pl = places_du_coin(B, false, true);
@@ -1244,7 +1245,7 @@ mod tests {
         };
         let pl = places_du_coin(B, true, true);
         let (sur_fond, sur_style) = (centre(icone(&pl, Menu::Fond)), centre(icone(&pl, Menu::Style)));
-        let (blanc, croquis, milieu) = (centre(pl.pastilles[4].1), centre(pl.styles[1].1), Point::new(200.0, 150.0));
+        let (blanc, croquis, milieu) = (centre(pl.pastilles[4].1), centre(pl.styles[2].1), Point::new(200.0, 150.0));
         // Ferme : un clic au milieu va a la vue ; l'emplacement du blanc aussi.
         assert!(designe(&clic(&mut envoyer, &mut arbre, milieu)));
         assert!(designe(&clic(&mut envoyer, &mut arbre, blanc)));
@@ -1371,6 +1372,7 @@ mod tests {
         assert_eq!(texte_du_compteur(&vue), None);
         assert_eq!(vue.raytrace_progress(), 0);
         // La liste des styles le propose.
-        assert_eq!(RenderStyle::ALL.last().map(|s| s.nom()), Some("Rendu"));
+        let noms: Vec<_> = RenderStyle::ALL.iter().map(|s| s.nom()).collect();
+        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "PathTracing"]);
     }
 }

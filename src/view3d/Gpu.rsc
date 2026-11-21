@@ -64,6 +64,24 @@ struct Uniforme {
     croquis: [f32; 4],
     // Le coin de la place dans la cible (pixels physiques).
     origine: [f32; 4],
+    // Ombree : la vue du soleil, les ombres, le sol, le soleil.
+    vue_soleil: [[f32; 4]; 4],
+    ombres: [f32; 4],
+    sol: [f32; 4],
+    soleil: [f32; 4],
+}
+
+/// Cote de la carte des ombres (texels).
+#[cfg(feature = "view3d")]
+const CARTE: u32 = 2048;
+
+/// La carte des ombres du rendu Ombree (une seule, partagee par les vues :
+/// chacune la refait juste avant sa passe) et le groupe qui la lit.
+#[cfg(feature = "view3d")]
+struct Ombres {
+    _texture: wgpu::Texture,
+    vue: wgpu::TextureView,
+    groupe: wgpu::BindGroup,
 }
 
 /// Format des normales du rendu croquis.
@@ -170,10 +188,14 @@ struct MaillageGpu {
 }
 
 #[cfg(feature = "view3d")]
+#[derive(Clone)]
 enum Appel {
     /// `croquis` : avec le pipeline des faces du croquis (deux cibles) ;
-    /// `profondeur` : la profondeur seule (rendu : l'image vient du traceur).
-    Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, croquis: bool, profondeur: bool, instance: u32 },
+    /// `profondeur` : la profondeur seule (rendu : l'image vient du traceur) ;
+    /// `ombree` : avec les ombres portees (rendu Ombree).
+    Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, croquis: bool, profondeur: bool, ombree: bool, instance: u32 },
+    /// Le sol qui recoit les ombres (rendu Ombree).
+    Sol,
     Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
     Traits { premier: u32, sommets: u32, instance: u32 },
     Reperes { sommets: u32 },
@@ -197,6 +219,9 @@ struct Cible {
     /// Rendu (lancer de rayons) : les faces opaques, pour la profondeur
     /// seule, avant `appels` (par-dessus l'image du traceur).
     rendu: Option<Vec<Appel>>,
+    /// Rendu Ombree : les faces qui portent ombre, dessinees dans la carte
+    /// des ombres avant la passe.
+    ombres: Option<Vec<Appel>>,
     /// Ou dessiner, en pixels physiques (x, y, largeur, hauteur).
     viewport: [f32; 4],
     vu: u64,
@@ -224,6 +249,10 @@ pub(crate) class Gpu {
     traceur: Option<super::Traceur>,
     /// Le GPU du rendu hors fenetre (son accumulation ne s'affiche pas).
     hors_ecran: bool,
+    ombre: wgpu::RenderPipeline,
+    faces_ombrees: wgpu::RenderPipeline,
+    sol: wgpu::RenderPipeline,
+    ombres: Ombres,
 
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
@@ -382,7 +411,99 @@ pub(crate) class Gpu {
             }),
             multiview: None,
         });
+        // Ombree : la carte des ombres (profondeur vue du soleil, Z droit :
+        // 0 pres, effacee a 1, `Less`), lue par une comparaison filtree.
+        let disposition_ombre = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view3d ombres"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry { binding: 3, visibility: wgpu::ShaderStages::FRAGMENT, ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison), count: None },
+            ],
+        });
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("view3d carte des ombres"),
+            size: wgpu::Extent3d { width: CARTE, height: CARTE, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let vue_carte = texture.create_view(&Default::default());
+        let echantillonneur = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("view3d ombres"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let groupe_ombres = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view3d ombres"),
+            layout: &disposition_ombre,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&vue_carte) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&echantillonneur) },
+            ],
+        });
+        let ombre = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d carte des ombres"),
+            layout: Some(&agencement),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_ombre", buffers: &faces_tampons },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState { constant: 0, slope_scale: 1.5, clamp: 0.0 },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: "fs_ombre", targets: &[] }),
+            multiview: None,
+        });
+        let agencement_ombres = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d ombree"), bind_group_layouts: &[&disposition, &disposition_ombre], push_constant_ranges: &[] });
+        let faces_ombrees = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d faces ombrees"),
+            layout: Some(&agencement_ombres),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_face", buffers: &faces_tampons },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_face_ombre",
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview: None,
+        });
+        // Le sol : derriere les pieces (profondeur lue, pas ecrite : la grille passe ensuite).
+        let sol = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d sol"),
+            layout: Some(&agencement_ombres),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_sol", buffers: &[] },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_sol",
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview: None,
+        });
         Gpu {
+            ombre,
+            faces_ombrees,
+            sol,
+            ombres: Ombres { _texture: texture, vue: vue_carte, groupe: groupe_ombres },
             faces_croquis,
             contours,
             disposition_croquis,
@@ -487,6 +608,9 @@ pub(crate) class Gpu {
                     false
                 }
             };
+        // Ombree : seulement s'il y a des pieces (la carte est cadree sur elles).
+        let boite = vue.boite();
+        let ombree = vue.style_rendu == super::RenderStyle::Shadowed && boite.is_some();
         let camera = vue.camera;
         let oeil = camera.oeil();
         let mut instances: Vec<InstanceGpu> = vec![];
@@ -519,7 +643,7 @@ pub(crate) class Gpu {
                 let loin = (centre - oeil).length();
                 for (n, mc) in g.morceaux.iter().enumerate() {
                     if mc.opaques.is_some() {
-                        let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, croquis: croquis && !tout_translucide, profondeur: rendu && !tout_translucide, instance: faces };
+                        let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, croquis: croquis && !tout_translucide, profondeur: rendu && !tout_translucide, ombree: ombree && !tout_translucide, instance: faces };
                         if tout_translucide {
                             translucides.push((loin, appel));
                         } else {
@@ -527,7 +651,7 @@ pub(crate) class Gpu {
                         }
                     }
                     if mc.translucides.is_some() {
-                        translucides.push((loin, Appel::Faces { maillage: k, morceau: n, translucides: true, passe_translucide: true, croquis: false, profondeur: false, instance: faces }));
+                        translucides.push((loin, Appel::Faces { maillage: k, morceau: n, translucides: true, passe_translucide: true, croquis: false, profondeur: false, ombree: false, instance: faces }));
                     }
                 }
             }
@@ -568,6 +692,11 @@ pub(crate) class Gpu {
             }
         }
         translucides.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Ombree : les opaques portent ombre (carte des ombres d'abord) ; le
+        // sol, vu d'en dessus seulement, apres eux.
+        let porteurs = ombree.then(|| opaques.clone());
+        let au_dessus = if camera.ortho { camera.avant().z < -1e-3 } else { oeil.z > 0.0 };
+        let sol = ombree && vue.sol && au_dessus;
         // En croquis, les opaques font leur propre passe (avec les normales).
         let (mut appels, premiers, profondeurs) = if croquis {
             (vec![], Some(opaques), None)
@@ -576,6 +705,9 @@ pub(crate) class Gpu {
         } else {
             (opaques, None, None)
         };
+        if sol {
+            appels.push(Appel::Sol);
+        }
         appels.extend(traits);
         appels.extend(translucides.into_iter().map(|(_, a)| a));
 
@@ -654,7 +786,41 @@ pub(crate) class Gpu {
             }
             None => ([0.0; 4], [0.0; 4], 0.0),
         };
+        // Ombree : la carte cadree sur les pieces et sur leur ombre au sol
+        // (leurs coins projetes a z = 0 le long du soleil), vue du soleil.
+        let soleil = camera.soleil();
+        let (vue_soleil, ombres, sol_u) = match boite.filter(|_| ombree) {
+            Some((a, b)) => {
+                let centre = (a + b) * 0.5;
+                let diagonale = (b - a).length().max(1e-6);
+                let haut = if soleil.z.abs() > 0.99 { Vec3::Y } else { Vec3::Z };
+                let regard = Mat4::look_at_rh(centre + soleil * diagonale, centre, haut);
+                let (mut mn, mut mx) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for k in 0..8 {
+                    let c = Vec3::new(if k & 1 == 0 { a.x } else { b.x }, if k & 2 == 0 { a.y } else { b.y }, if k & 4 == 0 { a.z } else { b.z });
+                    let au_sol = if vue.sol && c.z > 0.0 { c - soleil * (c.z / soleil.z.max(0.1)) } else { c };
+                    for p in [c, au_sol] {
+                        let q = regard.transform_point3(p);
+                        (mn, mx) = (mn.min(q), mx.max(q));
+                    }
+                }
+                let marge = (mx - mn).max_element() * 0.02 + 1e-4;
+                let (mn, mx) = (mn - Vec3::splat(marge), mx + Vec3::splat(marge));
+                let projection = Mat4::orthographic_rh(mn.x, mx.x, mn.y, mx.y, -mx.z, -mn.z);
+                let etendue = (mx.x - mn.x).max(mx.y - mn.y);
+                let texel = etendue / CARTE as f32;
+                // Flou d'environ trois texels : bords doux, sans escalier.
+                let flou = 3.0 / CARTE as f32;
+                let sol_u = [centre.x, centre.y, diagonale * 1.5, if sol { 0.45 } else { 0.0 }];
+                ((projection * regard).to_cols_array_2d(), [1.0, texel, flou, 0.45], sol_u)
+            }
+            None => (Mat4::IDENTITY.to_cols_array_2d(), [0.0; 4], [0.0; 4]),
+        };
         let u = Uniforme {
+            vue_soleil,
+            ombres,
+            sol: sol_u,
+            soleil: soleil.extend(0.0).into(),
             view_proj: vue_proj.to_cols_array_2d(),
             eye: oeil.extend(1.0).into(),
             forward: camera.avant().extend(0.0).into(),
@@ -684,7 +850,7 @@ pub(crate) class Gpu {
                 layout: &self.disposition,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforme.as_entire_binding() }],
             });
-            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, rendu: None, viewport, vu: image });
+            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, rendu: None, ombres: None, viewport, vu: image });
         }
         let cible = self.cibles.get_mut(&cle).expect("cible creee");
         queue.write_buffer(&cible.uniforme, 0, bytemuck::bytes_of(&u));
@@ -703,6 +869,7 @@ pub(crate) class Gpu {
         cible.appels = appels;
         cible.croquis = premiers;
         cible.rendu = profondeurs;
+        cible.ombres = porteurs;
         cible.viewport = viewport;
         cible.vu = image;
 
@@ -806,6 +973,34 @@ pub(crate) class Gpu {
             self.dessiner(&mut passe, c, &c.appels);
             return;
         }
+        // Ombree : la carte des ombres d'abord (toute la carte, vue du soleil).
+        if let Some(porteurs) = &c.ombres {
+            let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("view3d carte des ombres"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.ombres.vue,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            passe.set_bind_group(0, &c.groupe, &[]);
+            passe.set_pipeline(&self.ombre);
+            if let Some(instances) = &c.instances {
+                for appel in porteurs {
+                    let Appel::Faces { maillage, morceau, instance, .. } = appel else { continue };
+                    let Some(mc) = self.maillages.get(maillage).and_then(|g| g.morceaux.get(*morceau)) else { continue };
+                    let Some((indices, n)) = &mc.opaques else { continue };
+                    passe.set_vertex_buffer(0, mc.sommets.slice(..));
+                    passe.set_vertex_buffer(1, mc.couleurs.slice(..));
+                    passe.set_vertex_buffer(2, instances.slice(..));
+                    passe.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                    passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
+                }
+            }
+        }
         let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("view3d"),
             color_attachments: &[couleur(charge_ou_efface)],
@@ -826,7 +1021,7 @@ pub(crate) class Gpu {
         passe.set_bind_group(0, &c.groupe, &[]);
         for appel in appels {
             match appel {
-                Appel::Faces { maillage, morceau, translucides, passe_translucide, croquis, profondeur, instance } => {
+                Appel::Faces { maillage, morceau, translucides, passe_translucide, croquis, profondeur, ombree, instance } => {
                     let Some(mc) = self.maillages.get(maillage).and_then(|g| g.morceaux.get(*morceau)) else { continue };
                     let Some((indices, n)) = (if *translucides { &mc.translucides } else { &mc.opaques }) else { continue };
                     passe.set_pipeline(if *profondeur {
@@ -835,15 +1030,25 @@ pub(crate) class Gpu {
                         &self.faces_croquis
                     } else if *passe_translucide {
                         &self.translucides
+                    } else if *ombree {
+                        &self.faces_ombrees
                     } else {
                         &self.faces
                     });
+                    if *ombree {
+                        passe.set_bind_group(1, &self.ombres.groupe, &[]);
+                    }
                     passe.set_vertex_buffer(0, mc.sommets.slice(..));
                     passe.set_vertex_buffer(1, mc.couleurs.slice(..));
                     let Some(instances) = instances else { continue };
                     passe.set_vertex_buffer(2, instances.slice(..));
                     passe.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
+                }
+                Appel::Sol => {
+                    passe.set_pipeline(&self.sol);
+                    passe.set_bind_group(1, &self.ombres.groupe, &[]);
+                    passe.draw(0..6, 0..1);
                 }
                 Appel::Aretes { maillage, sommets, instance } => {
                     let Some(a) = self.maillages.get(maillage).and_then(|g| g.aretes.as_ref()) else { continue };

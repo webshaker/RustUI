@@ -30,6 +30,16 @@ struct Frame {
     sketch: vec4<f32>,
     // xy : le coin de la place dans la cible, en pixels physiques.
     origin: vec4<f32>,
+    // Rendu Ombree (Shadowed) : du monde vers la carte des ombres (vue du
+    // soleil, profondeur 0 pres du soleil, 1 au loin) ;
+    sun_view_proj: mat4x4<f32>,
+    // x : ombres actives ; y : taille d'un texel de la carte (unites du
+    // monde) ; z : rayon du flou (en uv de la carte) ; w : force de l'ombre.
+    shadow: vec4<f32>,
+    // Sol qui recoit les ombres : xy son centre, z sa demi-largeur, w force (0 : pas de sol).
+    ground: vec4<f32>,
+    // xyz : vers le soleil.
+    sun: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -115,6 +125,11 @@ fn fs_face(v: FaceOut, @builtin(front_facing) devant: bool) -> @location(0) vec4
     if coupe(v.world, v.params) {
         discard;
     }
+    return teinte_face(v, devant, 1.0);
+}
+
+// La couleur d'une face ; `soleil` : la part du soleil qui l'atteint (1 en Shaded).
+fn teinte_face(v: FaceOut, devant: bool, soleil: f32) -> vec4<f32> {
     var base = lineaire(v.color.rgb);
     if v.params.y > 0.5 {
         base = mix(base, lineaire(SURBRILLANCE), 0.45);
@@ -130,7 +145,107 @@ fn fs_face(v: FaceOut, @builtin(front_facing) devant: bool) -> @location(0) vec4
     // Lumiere liee a la camera, un peu en haut a gauche : les faces d un
     // cube vu en iso ne se confondent pas. Des deux cotes de la face.
     let d = abs(dot(normalize(v.normal), frame.light.xyz));
-    return sortie(base * (0.28 + 0.72 * d), alpha);
+    return sortie(base * (0.28 + 0.72 * d) * mix(1.0 - frame.shadow.w, 1.0, soleil), alpha);
+}
+
+// ---------------------------------------------------------------------------
+// Rendu Ombree (frame.shadow.x) : une carte des ombres vue du soleil (passe
+// de profondeur seule, vs_ombre), lue avec un flou (PCF) par les faces
+// opaques (fs_face_ombre) et par le sol a z = 0 (vs_sol / fs_sol).
+
+@group(1) @binding(2) var carte_ombres: texture_depth_2d;
+@group(1) @binding(3) var comparaison: sampler_comparison;
+
+struct OmbreOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) params: vec4<f32>,
+};
+
+@vertex
+fn vs_ombre(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>, inst: Instance) -> OmbreOut {
+    let m = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+    let w = m * vec4<f32>(pos, 1.0);
+    var o: OmbreOut;
+    o.clip = frame.sun_view_proj * w;
+    o.world = w.xyz;
+    o.params = inst.params;
+    return o;
+}
+
+// Ce que la coupe enleve ne porte pas d'ombre.
+@fragment
+fn fs_ombre(v: OmbreOut) {
+    if coupe(v.world, v.params) {
+        discard;
+    }
+}
+
+const DISQUE: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
+    vec2<f32>(-0.942, -0.399), vec2<f32>(0.946, -0.769), vec2<f32>(-0.094, -0.929), vec2<f32>(0.345, 0.294),
+    vec2<f32>(-0.916, 0.458), vec2<f32>(-0.815, -0.879), vec2<f32>(-0.383, 0.277), vec2<f32>(0.975, 0.756),
+    vec2<f32>(0.443, -0.975), vec2<f32>(0.537, -0.474), vec2<f32>(-0.265, -0.419), vec2<f32>(0.792, 0.191),
+    vec2<f32>(-0.242, 0.997), vec2<f32>(-0.814, 0.914), vec2<f32>(0.200, 0.786), vec2<f32>(0.144, -0.141),
+);
+
+// La part du soleil qui atteint `p` (0 : a l'ombre), `n` tournee vers l'observateur.
+fn visibilite_soleil(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let face = smoothstep(0.0, 0.12, dot(n, frame.sun.xyz));
+    if face <= 0.0 {
+        return 0.0;
+    }
+    // Decalage le long de la normale (plus le texel est grand, plus loin) : pas d'acne.
+    let q = p + n * frame.shadow.y * 1.5;
+    let c = frame.sun_view_proj * vec4<f32>(q, 1.0);
+    let uv = c.xy * vec2<f32>(0.5, -0.5) + 0.5;
+    if any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0)) || c.z > 1.0 {
+        return face;
+    }
+    let z = c.z - 0.0005;
+    var disque = DISQUE;
+    var s = 0.0;
+    for (var i = 0; i < 16; i = i + 1) {
+        s = s + textureSampleCompareLevel(carte_ombres, comparaison, uv + disque[i] * frame.shadow.z, z);
+    }
+    return face * s / 16.0;
+}
+
+@fragment
+fn fs_face_ombre(v: FaceOut, @builtin(front_facing) devant: bool) -> @location(0) vec4<f32> {
+    if coupe(v.world, v.params) {
+        discard;
+    }
+    var n = normalize(v.normal);
+    if !devant {
+        n = -n;
+    }
+    return teinte_face(v, devant, visibilite_soleil(v.world, n));
+}
+
+struct SolOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+};
+
+// Le sol : un carre a z = 0 autour des pieces (deux triangles).
+@vertex
+fn vs_sol(@builtin(vertex_index) i: u32) -> SolOut {
+    var coins = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
+    let w = vec3<f32>(frame.ground.xy + coins[i] * frame.ground.z, 0.0);
+    var o: SolOut;
+    o.clip = frame.view_proj * vec4<f32>(w, 1.0);
+    o.world = w;
+    return o;
+}
+
+// Le sol ne montre que l'ombre : du noir, plus ou moins transparent.
+@fragment
+fn fs_sol(v: SolOut) -> @location(0) vec4<f32> {
+    let ombre = 1.0 - visibilite_soleil(v.world, vec3<f32>(0.0, 0.0, 1.0));
+    if ombre <= 0.002 {
+        discard;
+    }
+    return vec4<f32>(0.0, 0.0, 0.0, ombre * frame.ground.w);
 }
 
 struct TraitOut {

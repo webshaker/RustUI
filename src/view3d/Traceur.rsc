@@ -338,16 +338,7 @@ pub(crate) class Traceur {
                 }
                 None => ([0.0; 4], [0.0; 4], false),
             };
-            // Le soleil : derriere l'epaule gauche de l'observateur, a 50 degres
-            // au-dessus de l'horizon (les ombres tombent en arriere, a droite).
-            let plat = |v: Vec3| Vec3::new(v.x, v.y, 0.0).normalize_or_zero();
-            let mut horizontal = plat(-camera.avant()) * 0.55 + plat(-camera.droite()) * 0.85;
-            if horizontal.length_squared() < 1e-6 {
-                horizontal = plat(-camera.haut()) * 0.55 + plat(-camera.droite()) * 0.85;
-            }
-            let (e, ze) = (50f32.to_radians().cos(), 50f32.to_radians().sin());
-            let horizontal = if horizontal.normalize_or_zero() == Vec3::ZERO { Vec3::X } else { horizontal.normalize() };
-            let soleil = (horizontal * e + Vec3::Z * ze).normalize();
+            let soleil = camera.soleil();
             let diagonale = vue.boite().map(|(a, b)| (b - a).length()).unwrap_or(rayon * 2.0).max(1e-6);
             let drapeaux = (vue.sol as u32) | ((coupe as u32) << 1) | ((srgb as u32) << 2);
             vrt.u = UniformeRt {
