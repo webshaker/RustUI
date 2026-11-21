@@ -34,6 +34,8 @@ pub(crate) enum Sortie {
     Outil(NavTool),
     /// Un fond choisi a l'icone du coin (`set_background_picker`).
     Fond(super::BackgroundPreset),
+    /// Un style de rendu choisi a l'icone du coin (`set_render_style_picker`).
+    Style(super::RenderStyle),
 }
 
 #[cfg(feature = "view3d")]
@@ -146,79 +148,136 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
     }
 }
 
-/// Le cote de l'icone du choix du fond, sa marge au coin, le cote d'une pastille.
+/// Le cote d'une icone du coin, sa marge au coin, l'ecart entre deux icones,
+/// le cote d'une pastille de fond.
 #[cfg(feature = "view3d")]
 const ICONE: f32 = 26.0;
 #[cfg(feature = "view3d")]
 const MARGE_ICONE: f32 = 8.0;
 #[cfg(feature = "view3d")]
+const ECART_ICONES: f32 = 6.0;
+#[cfg(feature = "view3d")]
 const PASTILLE: f32 = 20.0;
+/// La liste des styles : largeur, hauteur d'une ligne, taille du texte.
+#[cfg(feature = "view3d")]
+const LISTE: f32 = 96.0;
+#[cfg(feature = "view3d")]
+const LIGNE: f32 = 24.0;
+#[cfg(feature = "view3d")]
+const TEXTE: f32 = 13.0;
 
-/// Ce qui est sous le curseur dans le choix du fond.
+/// Les menus du coin.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    Fond,
+    Style,
+}
+
+/// Ce qui est sous le curseur dans le coin.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum CibleFond {
-    Icone,
+enum CibleCoin {
+    Icone(Menu),
     Pastille(super::BackgroundPreset),
-    /// Le cadre des pastilles, entre elles.
+    Style(super::RenderStyle),
+    /// Le cadre d'un menu ouvert, entre ses choix.
     Cadre,
 }
 
-/// L'icone (en haut a droite de `b`), le cadre des pastilles dessous, et chaque pastille.
+/// Les icones (de droite a gauche : le fond, puis le style), et sous chacune
+/// son menu.
 #[cfg(feature = "view3d")]
-fn places_du_choix(b: Rectangle) -> (Rectangle, Rectangle, Vec<(super::BackgroundPreset, Rectangle)>) {
-    let icone = Rectangle { x: b.x + b.width - MARGE_ICONE - ICONE, y: b.y + MARGE_ICONE, width: ICONE, height: ICONE };
-    let n = super::BackgroundPreset::ALL.len() as f32;
+struct PlacesCoin {
+    icones: Vec<(Menu, Rectangle)>,
+    cadre_fond: Rectangle,
+    pastilles: Vec<(super::BackgroundPreset, Rectangle)>,
+    cadre_style: Rectangle,
+    styles: Vec<(super::RenderStyle, Rectangle)>,
+}
+
+#[cfg(feature = "view3d")]
+fn places_du_coin(b: Rectangle, fond: bool, style: bool) -> PlacesCoin {
+    let y = b.y + MARGE_ICONE;
+    let mut droite = b.x + b.width - MARGE_ICONE;
+    let mut icones = vec![];
+    for (menu, montre) in [(Menu::Fond, fond), (Menu::Style, style)] {
+        if montre {
+            icones.push((menu, Rectangle { x: droite - ICONE, y, width: ICONE, height: ICONE }));
+            droite -= ICONE + ECART_ICONES;
+        }
+    }
+    let icone = |m: Menu| icones.iter().find(|(k, _)| *k == m).map(|(_, r)| *r).unwrap_or(Rectangle { x: b.x + b.width - MARGE_ICONE - ICONE, y, width: ICONE, height: ICONE });
+    let f = icone(Menu::Fond);
     let pas = PASTILLE + 6.0;
-    let cadre = Rectangle { x: icone.x, y: icone.y + ICONE + 4.0, width: ICONE, height: n * pas };
+    let cadre_fond = Rectangle { x: f.x, y: f.y + ICONE + 4.0, width: ICONE, height: super::BackgroundPreset::ALL.len() as f32 * pas };
     let pastilles = super::BackgroundPreset::ALL
         .into_iter()
         .enumerate()
-        .map(|(i, p)| (p, Rectangle { x: cadre.x + (ICONE - PASTILLE) * 0.5, y: cadre.y + 3.0 + i as f32 * pas, width: PASTILLE, height: PASTILLE }))
+        .map(|(i, p)| (p, Rectangle { x: cadre_fond.x + (ICONE - PASTILLE) * 0.5, y: cadre_fond.y + 3.0 + i as f32 * pas, width: PASTILLE, height: PASTILLE }))
         .collect();
-    (icone, cadre, pastilles)
+    // La liste des styles sous son icone, alignee sur son bord droit (elle reste dans la vue).
+    let s = icone(Menu::Style);
+    let cadre_style = Rectangle { x: s.x + ICONE - LISTE, y: s.y + ICONE + 4.0, width: LISTE, height: super::RenderStyle::ALL.len() as f32 * LIGNE + 6.0 };
+    let styles = super::RenderStyle::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, st)| (*st, Rectangle { x: cadre_style.x + 3.0, y: cadre_style.y + 3.0 + i as f32 * LIGNE, width: LISTE - 6.0, height: LIGNE }))
+        .collect();
+    PlacesCoin { icones, cadre_fond, pastilles, cadre_style, styles }
 }
 
 #[cfg(feature = "view3d")]
-fn cible_fond(b: Rectangle, ouvert: bool, p: Point) -> Option<CibleFond> {
-    let (icone, cadre, pastilles) = places_du_choix(b);
-    if icone.contains(p) {
-        return Some(CibleFond::Icone);
+fn cible_coin(pl: &PlacesCoin, ouvert: Option<Menu>, p: Point) -> Option<CibleCoin> {
+    if let Some((m, _)) = pl.icones.iter().find(|(_, r)| r.contains(p)) {
+        return Some(CibleCoin::Icone(*m));
     }
-    if !ouvert {
-        return None;
+    match ouvert {
+        Some(Menu::Fond) => {
+            if let Some((f, _)) = pl.pastilles.iter().find(|(_, r)| r.contains(p)) {
+                return Some(CibleCoin::Pastille(*f));
+            }
+            pl.cadre_fond.contains(p).then_some(CibleCoin::Cadre)
+        }
+        Some(Menu::Style) => {
+            if let Some((s, _)) = pl.styles.iter().find(|(_, r)| r.contains(p)) {
+                return Some(CibleCoin::Style(*s));
+            }
+            pl.cadre_style.contains(p).then_some(CibleCoin::Cadre)
+        }
+        None => None,
     }
-    if let Some((preset, _)) = pastilles.iter().find(|(_, r)| r.contains(p)) {
-        return Some(CibleFond::Pastille(*preset));
-    }
-    cadre.contains(p).then_some(CibleFond::Cadre)
 }
 
-/// Ouvert ou ferme.
+/// Le menu ouvert, s'il y en a un.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Default)]
-pub(crate) struct EtatFond {
-    pub(crate) ouvert: bool,
+pub(crate) struct EtatCoin {
+    ouvert: Option<Menu>,
 }
 
-/// Le choix du fond (`View3d::set_background_picker`) : une icone en haut a
-/// droite de la vue ; un clic ouvre une colonne de pastilles dessous ; en
-/// choisir une envoie `Sortie::Fond`. Un clic ailleurs, ou Echap, referme
-/// sans rien changer (ce clic-la n'atteint pas la vue). Ailleurs, la vue
-/// recoit tout.
+/// Les icones du coin haut droit de la vue : le fond
+/// (`View3d::set_background_picker`, une colonne de pastilles) et, a sa
+/// gauche, le style de rendu (`set_render_style_picker`, une liste). Un clic
+/// sur une icone ouvre (ou referme) son menu ; un choix envoie `Sortie::Fond`
+/// ou `Sortie::Style` et referme. Un clic ailleurs, ou Echap, referme sans
+/// rien changer (ce clic-la n'atteint pas la vue). Ailleurs, la vue recoit tout.
 #[cfg(feature = "view3d")]
-pub(crate) struct ChoixFond {
-    pub(crate) fond: [f32; 4],
+pub(crate) struct Coin {
+    /// Le fond actuel, si son icone est montree.
+    pub(crate) fond: Option<[f32; 4]>,
+    /// Le style actuel, si son icone est montree.
+    pub(crate) style: Option<super::RenderStyle>,
 }
 
 #[cfg(feature = "view3d")]
-impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for ChoixFond {
+impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for Coin {
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
-        iced::advanced::widget::tree::Tag::of::<EtatFond>()
+        iced::advanced::widget::tree::Tag::of::<EtatCoin>()
     }
 
     fn state(&self) -> iced::advanced::widget::tree::State {
-        iced::advanced::widget::tree::State::new(EtatFond::default())
+        iced::advanced::widget::tree::State::new(EtatCoin::default())
     }
 
     fn size(&self) -> iced::Size<Length> {
@@ -240,29 +299,34 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for ChoixFond {
         shell: &mut Shell<'_, Sortie>,
         _: &Rectangle,
     ) -> event::Status {
-        let etat = tree.state.downcast_mut::<EtatFond>();
-        let b = layout.bounds();
+        let etat = tree.state.downcast_mut::<EtatCoin>();
+        let places = places_du_coin(layout.bounds(), self.fond.is_some(), self.style.is_some());
+        let cible = cursor.position().and_then(|p| cible_coin(&places, etat.ouvert, p));
         match event {
             iced::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
-                let cible = cursor.position().and_then(|p| cible_fond(b, etat.ouvert, p));
+                let gauche = bouton == mouse::Button::Left;
                 match cible {
-                    Some(CibleFond::Icone) if bouton == mouse::Button::Left => etat.ouvert = !etat.ouvert,
-                    Some(CibleFond::Pastille(p)) if bouton == mouse::Button::Left => {
-                        etat.ouvert = false;
-                        shell.publish(Sortie::Fond(p));
+                    Some(CibleCoin::Icone(m)) if gauche => etat.ouvert = if etat.ouvert == Some(m) { None } else { Some(m) },
+                    Some(CibleCoin::Pastille(f)) if gauche => {
+                        etat.ouvert = None;
+                        shell.publish(Sortie::Fond(f));
+                    }
+                    Some(CibleCoin::Style(s)) if gauche => {
+                        etat.ouvert = None;
+                        shell.publish(Sortie::Style(s));
                     }
                     Some(_) => {}
                     // Ferme : le clic est a la vue. Ouvert : il referme, seulement.
-                    None if !etat.ouvert => return event::Status::Ignored,
-                    None => etat.ouvert = false,
+                    None if etat.ouvert.is_none() => return event::Status::Ignored,
+                    None => etat.ouvert = None,
                 }
                 shell.invalidate_layout();
                 event::Status::Captured
             }
-            // Le lacher qui suit un clic sur l'icone ne va pas a la vue non plus.
-            iced::Event::Mouse(mouse::Event::ButtonReleased(_)) if cursor.position().is_some_and(|p| cible_fond(b, etat.ouvert, p).is_some()) => event::Status::Captured,
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) if etat.ouvert => {
-                etat.ouvert = false;
+            // Le lacher qui suit un clic dans le coin ne va pas a la vue non plus.
+            iced::Event::Mouse(mouse::Event::ButtonReleased(_)) if cible.is_some() => event::Status::Captured,
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) if etat.ouvert.is_some() => {
+                etat.ouvert = None;
                 event::Status::Captured
             }
             _ => event::Status::Ignored,
@@ -270,11 +334,12 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for ChoixFond {
     }
 
     fn mouse_interaction(&self, tree: &iced::advanced::widget::Tree, layout: iced::advanced::Layout<'_>, cursor: mouse::Cursor, _: &Rectangle, _: &iced::Renderer) -> mouse::Interaction {
-        let ouvert = tree.state.downcast_ref::<EtatFond>().ouvert;
-        match cursor.position().and_then(|p| cible_fond(layout.bounds(), ouvert, p)) {
-            Some(CibleFond::Icone | CibleFond::Pastille(_)) => mouse::Interaction::Pointer,
+        let ouvert = tree.state.downcast_ref::<EtatCoin>().ouvert;
+        let places = places_du_coin(layout.bounds(), self.fond.is_some(), self.style.is_some());
+        match cursor.position().and_then(|p| cible_coin(&places, ouvert, p)) {
+            Some(CibleCoin::Icone(_) | CibleCoin::Pastille(_) | CibleCoin::Style(_)) => mouse::Interaction::Pointer,
             // Sur le cadre : rien pour la vue dessous (pas de survol a travers).
-            Some(CibleFond::Cadre) => mouse::Interaction::Idle,
+            Some(CibleCoin::Cadre) => mouse::Interaction::Idle,
             None => mouse::Interaction::None,
         }
     }
@@ -287,15 +352,16 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for ChoixFond {
         _: &iced::advanced::renderer::Style,
         layout: iced::advanced::Layout<'_>,
         cursor: mouse::Cursor,
-        _: &Rectangle,
+        viewport: &Rectangle,
     ) {
         use iced::advanced::Renderer as _;
         use iced::advanced::renderer::Quad;
+        use iced::advanced::text::{self, Renderer as _};
         use iced::{Background, Border, Color};
-        let ouvert = tree.state.downcast_ref::<EtatFond>().ouvert;
+        let ouvert = tree.state.downcast_ref::<EtatCoin>().ouvert;
         let b = layout.bounds();
-        let (icone, cadre, pastilles) = places_du_choix(b);
-        let survol = cursor.position().and_then(|p| cible_fond(b, ouvert, p));
+        let places = places_du_coin(b, self.fond.is_some(), self.style.is_some());
+        let survol = cursor.position().and_then(|p| cible_coin(&places, ouvert, p));
         let quad = |r: Rectangle, fond: Color, bord: Color, largeur: f32, rayon: f32| {
             (Quad { bounds: r, border: Border { color: bord, width: largeur, radius: rayon.into() }, ..Default::default() }, Background::Color(fond))
         };
@@ -303,36 +369,75 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for ChoixFond {
         let plaque = Color::from_rgba8(30, 30, 34, 0.82);
         let plaque_survol = Color::from_rgba8(60, 60, 66, 0.9);
         let bord = Color::from_rgba8(170, 170, 178, 0.7);
+        let gris = Color::from_rgb8(150, 150, 156);
         let accent = Color::from_rgb8(90, 160, 255);
         let mut quads = vec![];
-        let sur_icone = survol == Some(CibleFond::Icone) || ouvert;
-        quads.push(quad(icone, if sur_icone { plaque_survol } else { plaque }, bord, 1.0, 6.0));
-        // L'icone : trois pastilles (sombre, grise, claire) en triangle.
-        let d = 10.0;
-        for (dx, dy, g) in [(4.0, 4.0, 20u8), (12.0, 4.0, 128), (8.0, 12.0, 245)] {
-            let r = Rectangle { x: icone.x + dx, y: icone.y + dy, width: d, height: d };
-            quads.push(quad(r, Color::from_rgb8(g, g, g), Color::from_rgb8(150, 150, 156), 1.0, d * 0.5));
-        }
-        if ouvert {
-            quads.push(quad(cadre, plaque, bord, 1.0, 6.0));
-            let actuel = self.fond;
-            for (p, r) in pastilles {
-                let [cr, cg, cb, _] = p.color();
-                let choisi = p.color() == actuel;
-                let (couleur_bord, largeur) = if choisi {
-                    (accent, 2.0)
-                } else if survol == Some(CibleFond::Pastille(p)) {
-                    (Color::WHITE, 2.0)
-                } else {
-                    (Color::from_rgb8(150, 150, 156), 1.0)
-                };
-                quads.push(quad(r, Color::from_rgb(cr, cg, cb), couleur_bord, largeur, PASTILLE * 0.5));
+        let mut textes = vec![];
+        for (menu, r) in &places.icones {
+            let actif = survol == Some(CibleCoin::Icone(*menu)) || ouvert == Some(*menu);
+            quads.push(quad(*r, if actif { plaque_survol } else { plaque }, bord, 1.0, 6.0));
+            match menu {
+                // Trois pastilles (sombre, grise, claire) en triangle.
+                Menu::Fond => {
+                    let d = 10.0;
+                    for (dx, dy, g) in [(4.0, 4.0, 20u8), (12.0, 4.0, 128), (8.0, 12.0, 245)] {
+                        quads.push(quad(Rectangle { x: r.x + dx, y: r.y + dy, width: d, height: d }, Color::from_rgb8(g, g, g), gris, 1.0, d * 0.5));
+                    }
+                }
+                // Deux carres : l'un plein (ombre), l'autre au trait (croquis).
+                Menu::Style => {
+                    let c = 11.0;
+                    quads.push(quad(Rectangle { x: r.x + 5.0, y: r.y + 10.0, width: c, height: c }, Color::from_rgb8(140, 140, 148), gris, 1.0, 1.5));
+                    quads.push(quad(Rectangle { x: r.x + 10.0, y: r.y + 5.0, width: c, height: c }, Color::TRANSPARENT, Color::from_rgb8(235, 235, 240), 1.5, 1.5));
+                }
             }
+        }
+        match ouvert {
+            Some(Menu::Fond) if self.fond.is_some() => {
+                quads.push(quad(places.cadre_fond, plaque, bord, 1.0, 6.0));
+                for (p, r) in &places.pastilles {
+                    let [cr, cg, cb, _] = p.color();
+                    let (couleur_bord, largeur) = if Some(p.color()) == self.fond {
+                        (accent, 2.0)
+                    } else if survol == Some(CibleCoin::Pastille(*p)) {
+                        (Color::WHITE, 2.0)
+                    } else {
+                        (gris, 1.0)
+                    };
+                    quads.push(quad(*r, Color::from_rgb(cr, cg, cb), couleur_bord, largeur, PASTILLE * 0.5));
+                }
+            }
+            Some(Menu::Style) if self.style.is_some() => {
+                quads.push(quad(places.cadre_style, plaque, bord, 1.0, 6.0));
+                for (s, r) in &places.styles {
+                    if Some(*s) == self.style {
+                        quads.push(quad(*r, Color { a: 0.35, ..accent }, accent, 1.0, 4.0));
+                    } else if survol == Some(CibleCoin::Style(*s)) {
+                        quads.push(quad(*r, plaque_survol, Color::TRANSPARENT, 0.0, 4.0));
+                    }
+                    textes.push((s.nom(), Point::new(r.x + 8.0, r.y + r.height * 0.5), r.width - 10.0));
+                }
+            }
+            _ => {}
         }
         // Un calque a part : au-dessus du dessin du shader.
         renderer.with_layer(b, |renderer| {
             for (q, f) in quads {
                 renderer.fill_quad(q, f);
+            }
+            for (contenu, p, largeur) in textes {
+                let t = text::Text {
+                    content: contenu.to_string(),
+                    bounds: iced::Size::new(largeur, LIGNE),
+                    size: iced::Pixels(TEXTE),
+                    line_height: text::LineHeight::default(),
+                    font: renderer.default_font(),
+                    horizontal_alignment: iced::alignment::Horizontal::Left,
+                    vertical_alignment: iced::alignment::Vertical::Center,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                };
+                renderer.fill_text(t, p, Color::from_rgb8(235, 235, 240), *viewport);
             }
         });
     }
@@ -344,15 +449,15 @@ pub(crate) class Programme {
 
     /// Le widget, sur toute la place, sur le fond de la vue.
     pub(crate) fn element<'a>(vue: &View3d) -> Element<'a, Sortie> {
-        let [r, g, b, a] = vue.fond;
+        let [r, g, b, a] = vue.fond_effectif();
         let dessin: Element<'a, Sortie> = iced::widget::shader(Programme { vue: vue.clone() }).width(Length::Fill).height(Length::Fill).into();
-        // Par-dessus le dessin : les noms des axes infinis (du texte), puis l'icone du fond.
+        // Par-dessus le dessin : les noms des axes infinis (du texte), puis les icones du coin.
         let mut calques = vec![dessin];
         if vue.axes && vue.style_axes == super::AxesStyle::SketchUp && vue.lettres_axes {
             calques.push(Element::new(Lettres { vue: vue.clone() }));
         }
-        if vue.selecteur_fond {
-            calques.push(Element::new(ChoixFond { fond: vue.fond }));
+        if vue.selecteur_fond || vue.selecteur_style {
+            calques.push(Element::new(Coin { fond: vue.selecteur_fond.then_some(vue.fond), style: vue.selecteur_style.then_some(vue.style_rendu) }));
         }
         let dessin = if calques.len() > 1 { iced::widget::Stack::with_children(calques).into() } else { calques.remove(0) };
         iced::widget::container(dessin)
@@ -961,26 +1066,49 @@ mod tests {
         assert_eq!(curseur(&vue, &etat, c), mouse::Interaction::ResizingDiagonallyDown);
     }
 
+    fn centre(r: Rectangle) -> Point {
+        Point::new(r.x + r.width * 0.5, r.y + r.height * 0.5)
+    }
+
+    fn icone(pl: &PlacesCoin, m: Menu) -> Rectangle {
+        pl.icones.iter().find(|(k, _)| *k == m).map(|(_, r)| *r).expect("icone montree")
+    }
+
     #[test]
-    fn places_du_choix_du_fond() {
-        use crate::view3d::BackgroundPreset;
-        let (icone, cadre, pastilles) = places_du_choix(B);
-        assert_eq!((icone.x + icone.width, icone.y), (B.width - MARGE_ICONE, MARGE_ICONE), "en haut a droite");
-        assert_eq!(pastilles.len(), 6);
-        assert!(pastilles.iter().all(|(_, r)| r.x >= cadre.x && r.x + r.width <= cadre.x + cadre.width && r.y >= cadre.y && r.y + r.height <= cadre.y + cadre.height));
-        let centre = |r: Rectangle| Point::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
-        assert_eq!(cible_fond(B, false, centre(icone)), Some(CibleFond::Icone));
-        assert_eq!(cible_fond(B, false, centre(pastilles[4].1)), None, "ferme : pas de pastilles");
-        assert_eq!(cible_fond(B, true, centre(pastilles[4].1)), Some(CibleFond::Pastille(BackgroundPreset::White)));
-        assert_eq!(cible_fond(B, true, Point::new(200.0, 150.0)), None);
-        // Les fonds proposes, et le fond par defaut parmi eux.
+    fn places_du_coin_et_reglages() {
+        use crate::view3d::{BackgroundPreset, RenderStyle};
+        // Le fond seul : en haut a droite.
+        let pl = places_du_coin(B, true, false);
+        let f = icone(&pl, Menu::Fond);
+        assert_eq!((f.x + f.width, f.y), (B.width - MARGE_ICONE, MARGE_ICONE), "en haut a droite");
+        assert_eq!(pl.pastilles.len(), 6);
+        assert!(pl.pastilles.iter().all(|(_, r)| r.x >= pl.cadre_fond.x && r.x + r.width <= pl.cadre_fond.x + pl.cadre_fond.width && r.y >= pl.cadre_fond.y && r.y + r.height <= pl.cadre_fond.y + pl.cadre_fond.height));
+        assert_eq!(cible_coin(&pl, None, centre(f)), Some(CibleCoin::Icone(Menu::Fond)));
+        assert_eq!(cible_coin(&pl, None, centre(pl.pastilles[4].1)), None, "ferme : pas de pastilles");
+        assert_eq!(cible_coin(&pl, Some(Menu::Fond), centre(pl.pastilles[4].1)), Some(CibleCoin::Pastille(BackgroundPreset::White)));
+        assert_eq!(cible_coin(&pl, Some(Menu::Fond), Point::new(200.0, 150.0)), None);
+        // Les deux : le style a gauche du fond, sans chevauchement ; sa liste dans la vue.
+        let pl = places_du_coin(B, true, true);
+        let (f, s) = (icone(&pl, Menu::Fond), icone(&pl, Menu::Style));
+        assert_eq!((f.x + f.width, f.y), (B.width - MARGE_ICONE, MARGE_ICONE));
+        assert_eq!((s.x + s.width + ECART_ICONES, s.y), (f.x, f.y), "a gauche du fond");
+        assert!(pl.cadre_style.x >= 0.0 && pl.cadre_style.x + pl.cadre_style.width <= B.width);
+        assert_eq!(pl.styles.len(), RenderStyle::ALL.len());
+        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[1].1)), Some(CibleCoin::Style(RenderStyle::Sketch)));
+        assert_eq!(cible_coin(&pl, Some(Menu::Fond), centre(pl.styles[1].1)), None, "la liste fermee");
+        // Le style seul : en haut a droite.
+        let pl = places_du_coin(B, false, true);
+        assert_eq!(icone(&pl, Menu::Style).x + ICONE, B.width - MARGE_ICONE);
+
+        // Les reglages.
         let mut v = View3d::new();
         assert_eq!(v.background_preset(), Some(BackgroundPreset::Black));
         v.set_background_preset(BackgroundPreset::Navy);
         assert_eq!(v.background(), BackgroundPreset::Navy.color());
         v.set_background([0.5, 0.2, 0.1, 1.0]);
         assert_eq!(v.background_preset(), None);
-        assert!(!v.selecteur_fond, "pas d'icone par defaut");
+        assert!(!v.selecteur_fond && !v.selecteur_style, "pas d'icones par defaut");
+        assert_eq!(v.render_style(), RenderStyle::Shaded);
         // Clair ou sombre, pour la grille et les lettres.
         let clairs: Vec<bool> = BackgroundPreset::ALL
             .into_iter()
@@ -992,26 +1120,40 @@ mod tests {
         assert_eq!(clairs, [false, false, false, true, true, false]);
         // La grille se detache de chaque fond (sa couleur melangee au fond).
         v.show_grid(Some(10.0));
+        let ecart = |v: &View3d| {
+            let c = v.tous_les_traits()[0].color;
+            let f = v.fond_effectif();
+            let vu = super::super::luminance([0, 1, 2, 3].map(|k| c[k] * c[3] + f[k] * (1.0 - c[3])));
+            (vu - super::super::luminance(f)).abs()
+        };
         for p in BackgroundPreset::ALL {
             v.set_background_preset(p);
-            let c = v.tous_les_traits()[0].color;
-            let f = p.color();
-            let vu = super::super::luminance([0, 1, 2, 3].map(|k| c[k] * c[3] + f[k] * (1.0 - c[3])));
-            let ecart = (vu - super::super::luminance(f)).abs();
-            assert!(ecart > 0.12, "{p:?} : grille a {ecart} du fond");
+            assert!(ecart(&v) > 0.12, "{p:?} : grille a {} du fond", ecart(&v));
         }
+        // Croquis : le papier quel que soit le fond, une grille bleu clair.
+        v.set_background_preset(BackgroundPreset::Black);
+        v.set_render_style(RenderStyle::Sketch);
+        assert_eq!(v.render_style(), RenderStyle::Sketch);
+        assert_eq!(v.fond_effectif(), super::super::PAPIER);
+        assert!(v.fond_clair());
+        let c = v.tous_les_traits()[0].color;
+        assert!(c[2] > c[0] + 0.3, "grille bleue : {c:?}");
+        assert!(ecart(&v) > 0.12, "grille sur le papier : {}", ecart(&v));
+        v.set_sketch_wash(3.0);
+        assert_eq!(v.lavis, 1.0);
     }
 
-    /// Par la vue entiere (le dessin, l'icone par-dessus) : un clic sur
-    /// l'icone ou une pastille n'atteint pas la vue ; une pastille envoie le
-    /// fond ; ouvert, un clic ailleurs ou Echap referme seulement.
+    /// Par la vue entiere (le dessin, le coin par-dessus) : un clic sur une
+    /// icone ou un choix n'atteint pas la vue ; un choix envoie le fond ou
+    /// le style ; ouvert, un clic ailleurs ou Echap referme seulement.
     #[cfg(feature = "testing")]
     #[test]
-    fn choix_du_fond_par_l_icone() {
-        use crate::view3d::BackgroundPreset;
+    fn choix_du_fond_et_du_style_par_le_coin() {
+        use crate::view3d::{BackgroundPreset, RenderStyle};
         use iced::advanced::widget::Tree;
         let mut vue = scene(Navigation::SketchUp);
         vue.set_background_picker(true);
+        vue.set_render_style_picker(true);
         let element = Programme::element(&vue);
         let renderer = crate::testing::capture::moteur();
         let (mut arbre, racine) = crate::testing::capture::disposer(&element, &renderer, B.width as u32, B.height as u32);
@@ -1027,34 +1169,45 @@ mod tests {
             s.extend(envoyer(arbre, iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), p));
             s
         };
-        let (icone, _, pastilles) = places_du_choix(B);
-        let centre = |r: Rectangle| Point::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
-        let (sur_icone, blanc, milieu) = (centre(icone), centre(pastilles[4].1), Point::new(200.0, 150.0));
+        let pl = places_du_coin(B, true, true);
+        let (sur_fond, sur_style) = (centre(icone(&pl, Menu::Fond)), centre(icone(&pl, Menu::Style)));
+        let (blanc, croquis, milieu) = (centre(pl.pastilles[4].1), centre(pl.styles[1].1), Point::new(200.0, 150.0));
         // Ferme : un clic au milieu va a la vue ; l'emplacement du blanc aussi.
         assert!(designe(&clic(&mut envoyer, &mut arbre, milieu)));
         assert!(designe(&clic(&mut envoyer, &mut arbre, blanc)));
         // L'icone ouvre, sans que la vue le voie ; le blanc envoie le fond et referme.
-        assert!(clic(&mut envoyer, &mut arbre, sur_icone).is_empty());
+        assert!(clic(&mut envoyer, &mut arbre, sur_fond).is_empty());
         let s = clic(&mut envoyer, &mut arbre, blanc);
         assert!(matches!(s.as_slice(), [Sortie::Fond(BackgroundPreset::White)]), "{s:?}");
         assert!(designe(&clic(&mut envoyer, &mut arbre, blanc)), "referme");
+        // Le style : la liste s'ouvre, « Croquis » l'envoie.
+        assert!(designe(&clic(&mut envoyer, &mut arbre, croquis)), "ferme : a la vue");
+        assert!(clic(&mut envoyer, &mut arbre, sur_style).is_empty());
+        let s = clic(&mut envoyer, &mut arbre, croquis);
+        assert!(matches!(s.as_slice(), [Sortie::Style(RenderStyle::Sketch)]), "{s:?}");
+        // Un menu ouvert, l'autre icone passe a l'autre menu.
+        clic(&mut envoyer, &mut arbre, sur_style);
+        assert!(clic(&mut envoyer, &mut arbre, sur_fond).is_empty());
+        assert!(matches!(clic(&mut envoyer, &mut arbre, blanc).as_slice(), [Sortie::Fond(_)]));
         // Ouvert, un clic ailleurs referme seulement ; le suivant va a la vue.
-        clic(&mut envoyer, &mut arbre, sur_icone);
+        clic(&mut envoyer, &mut arbre, sur_fond);
         assert!(clic(&mut envoyer, &mut arbre, milieu).is_empty());
         assert!(designe(&clic(&mut envoyer, &mut arbre, milieu)));
         // Echap referme.
-        clic(&mut envoyer, &mut arbre, sur_icone);
+        clic(&mut envoyer, &mut arbre, sur_style);
         envoyer(&mut arbre, iced::Event::Keyboard(touche_nommee(keyboard::key::Named::Escape)), milieu);
-        assert!(designe(&clic(&mut envoyer, &mut arbre, blanc)));
-        // La main sur l'icone ; ailleurs, le curseur de la vue.
+        assert!(designe(&clic(&mut envoyer, &mut arbre, croquis)));
+        // La main sur les icones ; ailleurs, le curseur de la vue.
         let main = |arbre: &Tree, p: Point| element_curseur(&Programme::element(&vue), arbre, &racine, &renderer, p);
-        assert_eq!(main(&arbre, sur_icone), mouse::Interaction::Pointer);
+        assert_eq!(main(&arbre, sur_fond), mouse::Interaction::Pointer);
+        assert_eq!(main(&arbre, sur_style), mouse::Interaction::Pointer);
         assert_ne!(main(&arbre, milieu), mouse::Interaction::Pointer);
-        // Sans l'icone : rien au coin.
+        // Sans les icones : rien au coin.
         vue.set_background_picker(false);
+        vue.set_render_style_picker(false);
         let sans = Programme::element(&vue);
         let (arbre2, racine2) = crate::testing::capture::disposer(&sans, &renderer, B.width as u32, B.height as u32);
-        assert_ne!(element_curseur(&sans, &arbre2, &racine2, &renderer, sur_icone), mouse::Interaction::Pointer);
+        assert_ne!(element_curseur(&sans, &arbre2, &racine2, &renderer, sur_fond), mouse::Interaction::Pointer);
     }
 
     #[cfg(feature = "testing")]
@@ -1062,38 +1215,57 @@ mod tests {
         e.as_widget().mouse_interaction(arbre, iced::advanced::Layout::new(racine), mouse::Cursor::Available(p), &B, renderer)
     }
 
-    /// L'icone fermee, puis ouverte : les pastilles a leur place, de leur
-    /// couleur, le fond actuel cerne de bleu.
+    /// Les icones fermees, puis chaque menu ouvert : les pastilles de leur
+    /// couleur, le fond actuel cerne de bleu ; les noms des styles, l'actuel
+    /// sur fond bleu.
     #[cfg(feature = "testing")]
     #[test]
-    fn dessin_du_choix_du_fond() {
-        use crate::view3d::BackgroundPreset;
-        let choix: Element<'_, Sortie> = Element::new(ChoixFond { fond: BackgroundPreset::Charcoal.color() });
+    fn dessin_du_coin() {
+        use crate::view3d::{BackgroundPreset, RenderStyle};
+        let coin: Element<'_, Sortie> = Element::new(Coin { fond: Some(BackgroundPreset::Charcoal.color()), style: Some(RenderStyle::Shaded) });
         let renderer = crate::testing::capture::moteur();
-        let (mut arbre, racine) = crate::testing::capture::disposer(&choix, &renderer, B.width as u32, B.height as u32);
-        let (icone, _, pastilles) = places_du_choix(B);
-        let centre = |r: Rectangle| Point::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
-        let ferme = crate::testing::capture::rendre_arbre(&choix, &arbre, &racine, crate::testing::capture::moteur(), mouse::Cursor::Unavailable);
+        let (mut arbre, racine) = crate::testing::capture::disposer(&coin, &renderer, B.width as u32, B.height as u32);
+        let pl = places_du_coin(B, true, true);
+        let (f, s) = (icone(&pl, Menu::Fond), icone(&pl, Menu::Style));
+        let rendre = |coin: &Element<'_, Sortie>, arbre: &iced::advanced::widget::Tree| crate::testing::capture::rendre_arbre(coin, arbre, &racine, crate::testing::capture::moteur(), mouse::Cursor::Unavailable);
         let px = |image: &tiny_skia::Pixmap, p: Point| image.pixel(p.x as u32, p.y as u32).map(|c| [c.red(), c.green(), c.blue()]).unwrap_or_default();
-        assert_ne!(px(&ferme, Point::new(icone.x + 13.0, icone.y + 17.0)), px(&ferme, Point::new(200.0, 150.0)), "l'icone se voit");
-        assert_eq!(px(&ferme, centre(pastilles[4].1)), px(&ferme, Point::new(200.0, 150.0)), "ferme : pas de pastilles");
-        // Ouvert par un clic.
-        let mut choix = choix;
-        let mut sorties = vec![];
-        let mut shell = Shell::new(&mut sorties);
-        choix.as_widget_mut().on_event(&mut arbre, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), iced::advanced::Layout::new(&racine), mouse::Cursor::Available(centre(icone)), &renderer, &mut iced::advanced::clipboard::Null, &mut shell, &B);
-        let ouvert = crate::testing::capture::rendre_arbre(&choix, &arbre, &racine, crate::testing::capture::moteur(), mouse::Cursor::Unavailable);
+        let ferme = rendre(&coin, &arbre);
+        let vide = px(&ferme, Point::new(200.0, 150.0));
+        assert_ne!(px(&ferme, Point::new(f.x + 13.0, f.y + 17.0)), vide, "l'icone du fond se voit");
+        assert_ne!(px(&ferme, Point::new(s.x + 8.0, s.y + 16.0)), vide, "l'icone du style se voit");
+        assert_eq!(px(&ferme, centre(pl.pastilles[4].1)), vide, "ferme : pas de pastilles");
+        let mut coin = coin;
+        let ouvrir = |coin: &mut Element<'_, Sortie>, arbre: &mut iced::advanced::widget::Tree, p: Point| {
+            let mut sorties = vec![];
+            let mut shell = Shell::new(&mut sorties);
+            coin.as_widget_mut().on_event(arbre, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), iced::advanced::Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut iced::advanced::clipboard::Null, &mut shell, &B);
+        };
+        // Le fond.
+        ouvrir(&mut coin, &mut arbre, centre(f));
+        let image = rendre(&coin, &arbre);
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
-            ouvert.save_png(std::path::Path::new(&d).join("choix_du_fond.png")).unwrap();
+            image.save_png(std::path::Path::new(&d).join("coin_fond.png")).unwrap();
         }
-        for (p, r) in &pastilles {
+        for (p, r) in &pl.pastilles {
             let [cr, cg, cb, _] = p.color();
             let attendu = [cr, cg, cb].map(|v| (v * 255.0).round() as i32);
-            let vu = px(&ouvert, centre(*r)).map(i32::from);
+            let vu = px(&image, centre(*r)).map(i32::from);
             assert!((0..3).all(|k| (vu[k] - attendu[k]).abs() <= 3), "{p:?} : {vu:?} au lieu de {attendu:?}");
         }
-        // Le fond actuel : un anneau bleu.
-        let anneau = px(&ouvert, Point::new(pastilles[1].1.x + 1.0, pastilles[1].1.y + PASTILLE * 0.5));
+        let anneau = px(&image, Point::new(pl.pastilles[1].1.x + 1.0, pl.pastilles[1].1.y + PASTILLE * 0.5));
         assert!(anneau[2] > 200 && anneau[0] < 150, "anneau du fond actuel : {anneau:?}");
+        // Le style : la liste remplace les pastilles.
+        ouvrir(&mut coin, &mut arbre, centre(s));
+        let image = rendre(&coin, &arbre);
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            image.save_png(std::path::Path::new(&d).join("coin_style.png")).unwrap();
+        }
+        assert_eq!(px(&image, centre(pl.pastilles[4].1)), vide, "plus de pastilles");
+        for (st, r) in &pl.styles {
+            let clairs = (0..r.width as u32).flat_map(|i| (0..r.height as u32).map(move |j| (i, j))).filter(|&(i, j)| px(&image, Point::new(r.x + i as f32, r.y + j as f32))[1] > 180).count();
+            assert!(clairs > 15, "{st:?} : le nom s'ecrit ({clairs} pixels clairs)");
+        }
+        let actuel = px(&image, Point::new(pl.styles[0].1.x + 3.0, pl.styles[0].1.y + 3.0));
+        assert!(actuel[2] > actuel[0] + 30, "le style actuel sur fond bleu : {actuel:?}");
     }
 }

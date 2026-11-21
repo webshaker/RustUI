@@ -954,13 +954,14 @@ mod tests {
     #[cfg(feature = "view3d")]
     #[test]
     fn la_camera_d_une_vue_3d_n_est_pas_une_action() {
-        use crate::view3d::{BackgroundPreset, Camera, Sortie, View3d, View3dEvent};
+        use crate::view3d::{BackgroundPreset, Camera, RenderStyle, Sortie, View3d, View3dEvent};
         #[derive(Default)]
         struct Doc3 {
             vue: View3d,
             actions: u32,
             clics: u32,
             fond: Option<BackgroundPreset>,
+            style: Option<RenderStyle>,
         }
         let mut w = Window::new("Essai", 800.0, 600.0);
         w.around_actions(|d: &mut Doc3, action| {
@@ -971,6 +972,7 @@ mod tests {
             p.add_view3d(&d.vue, |d: &mut Doc3| &mut d.vue, |d, ev| match ev {
                 View3dEvent::Picked { .. } => d.clics += 1,
                 View3dEvent::BackgroundChanged(f) => d.fond = Some(f),
+                View3dEvent::RenderStyleChanged(s) => d.style = Some(s),
                 _ => {}
             });
         });
@@ -987,6 +989,9 @@ mod tests {
         let _ = m.mise_a_jour(Msg::Direct(0, Payload(std::sync::Arc::new(fond))));
         assert_eq!(m.doc.vue.background_preset(), Some(BackgroundPreset::LightGrey));
         assert_eq!((m.doc.fond, m.doc.actions), (Some(BackgroundPreset::LightGrey), 1));
+        // De meme pour le style de rendu.
+        let _ = m.mise_a_jour(Msg::Direct(0, Payload(std::sync::Arc::new(Sortie::Style(RenderStyle::Sketch)))));
+        assert_eq!((m.doc.vue.render_style(), m.doc.style, m.doc.actions), (RenderStyle::Sketch, Some(RenderStyle::Sketch), 1));
     }
 
     #[derive(Default)]

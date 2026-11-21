@@ -221,6 +221,44 @@ pub enum Cursor {
     Crosshair,
 }
 
+/// Le style de rendu de la vue (`View3d::set_render_style`), a l'ecran comme
+/// dans `render` et `render_sheet`. D'autres viendront : un `match` dessus
+/// garde un bras `_`.
+#[cfg(feature = "view3d")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderStyle {
+    /// Faces eclairees, le rendu habituel.
+    #[default]
+    Shaded,
+    /// Dessin au crayon sur papier blanc : silhouettes et aretes vives en
+    /// traits noirs d'epaisseur constante a l'ecran, legerement tremblés
+    /// (tremblement attache a la scene : il ne grouille pas quand la camera
+    /// bouge) ; hachures bleues par paliers selon l'eclairage, attachees a
+    /// l'objet ; papier legerement texture (a la place du fond) ; grille en
+    /// bleu clair ; couleurs en lavis (`set_sketch_wash`). Fantomes,
+    /// surbrillance, traits par-dessus et reperes : comme en `Shaded`.
+    Sketch,
+}
+
+#[cfg(feature = "view3d")]
+impl RenderStyle {
+    /// Dans l'ordre de l'icone.
+    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Sketch];
+
+    /// Le nom dans la liste de l'icone.
+    pub(crate) fn nom(self) -> &'static str {
+        match self {
+            Self::Shaded => "Ombré",
+            Self::Sketch => "Croquis",
+        }
+    }
+}
+
+/// La couleur du papier du rendu `Sketch` (sRGB).
+#[cfg(feature = "view3d")]
+pub(crate) const PAPIER: [f32; 4] = [0.965, 0.955, 0.925, 1.0];
+
 /// Les fonds proposes par l'icone du coin de la vue (`View3d::set_background_picker`),
 /// ou fixes par l'application (`View3d::set_background_preset`). La grille et
 /// les noms des axes prennent un gris lisible sur chacun.
@@ -370,6 +408,10 @@ pub enum View3dEvent {
     /// la vue du document. Pour le retenir d'une session a l'autre. Hors
     /// `around_actions`.
     BackgroundChanged(BackgroundPreset),
+    /// L'utilisateur a choisi un style de rendu par l'icone du coin
+    /// (`set_render_style_picker`) ; deja range dans la vue du document,
+    /// comme `BackgroundChanged`. Hors `around_actions`.
+    RenderStyleChanged(RenderStyle),
 }
 
 /// Couleurs par sommet, partagees avec l'affichage.
@@ -435,6 +477,9 @@ pub class View3d {
     pub(crate) camera: Camera,
     pub(crate) fond: [f32; 4],
     pub(crate) selecteur_fond: bool,
+    pub(crate) style_rendu: RenderStyle,
+    pub(crate) selecteur_style: bool,
+    pub(crate) lavis: f32,
     pub(crate) survol: bool,
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
@@ -462,6 +507,9 @@ pub class View3d {
             camera: Camera::new(),
             fond: BackgroundPreset::Black.color(),
             selecteur_fond: false,
+            style_rendu: RenderStyle::Shaded,
+            selecteur_style: false,
+            lavis: 0.3,
             survol: true,
             pointeur: false,
             cles_navigation: true,
@@ -646,10 +694,37 @@ pub class View3d {
         self.selecteur_fond = on;
     }
 
-    /// Le fond est-il clair (luminance au-dessus de 0,5) ? La grille, les
-    /// noms des axes passent alors en gris fonce.
+    /// Le style de rendu (`Shaded` par defaut), aussi pour `render` et `render_sheet`.
+    pub fn set_render_style(&mut self, style: RenderStyle) {
+        self.style_rendu = style;
+    }
+
+    pub fn render_style(&self) -> RenderStyle {
+        self.style_rendu
+    }
+
+    /// Une icone dans le coin haut droit (non par defaut), a gauche de celle
+    /// du fond s'il y en a une : un clic ouvre la liste des styles ; en
+    /// choisir un change le style (`View3dEvent::RenderStyleChanged`).
+    pub fn set_render_style_picker(&mut self, on: bool) {
+        self.selecteur_style = on;
+    }
+
+    /// Rendu `Sketch` : la part de la couleur des pieces (instance, couleurs
+    /// par sommet) dans le papier, de 0 (noir et blanc) a 1 ; 0,3 par defaut.
+    pub fn set_sketch_wash(&mut self, wash: f32) {
+        self.lavis = wash.clamp(0.0, 1.0);
+    }
+
+    /// Le fond tel qu'on le voit : le papier en `Sketch`.
+    pub(crate) fn fond_effectif(&self) -> [f32; 4] {
+        if self.style_rendu == RenderStyle::Sketch { PAPIER } else { self.fond }
+    }
+
+    /// Le fond (tel qu'on le voit) est-il clair (luminance au-dessus de
+    /// 0,5) ? La grille, les noms des axes passent alors en gris fonce.
     pub(crate) fn fond_clair(&self) -> bool {
-        luminance(self.fond) > 0.5
+        luminance(self.fond_effectif()) > 0.5
     }
 
     /// Envoyer `View3dEvent::Hovered` (oui par defaut ; chaque mouvement de
@@ -824,7 +899,7 @@ pub class View3d {
     /// case porte son nom, son orientation, et les dimensions de la scene.
     pub fn render_sheet(&self, size: u32) -> Result<Image, String> {
         let t = (size / 2).max(16);
-        let fond = Image::octets(self.fond);
+        let fond = Image::octets(self.fond_effectif());
         let mut planche = Image::new(2 * t, 2 * t, fond);
         let cases = [
             (StdView::Iso, false, "ISO"),
@@ -950,7 +1025,9 @@ pub class View3d {
             let sur_un_axe = |v: f32| self.axes && self.style_axes == AxesStyle::SketchUp && v.abs() < pas * 0.5;
             // Un gris lisible sur le fond : moyen sur un fond sombre, clair sur
             // un gris moyen, fonce sur un fond clair.
-            let c = match luminance(self.fond) {
+            let c = match luminance(self.fond_effectif()) {
+                // Le croquis : des traits de construction bleu clair.
+                _ if self.style_rendu == RenderStyle::Sketch => [0.38, 0.58, 0.9, 0.55],
                 l if l < 0.15 => [0.4, 0.4, 0.45, 0.5],
                 l if l < 0.3 => [0.56, 0.56, 0.6, 0.5],
                 l if l < 0.6 => [0.78, 0.78, 0.82, 0.55],
@@ -1777,5 +1854,102 @@ mod tests {
             }
             assert!(cube > 1000, "{nom} : le cube se voit");
         }
+    }
+
+    /// Un tube (cylindre a 48 facettes, normales lissees) : une surface courbe,
+    /// sans arete vive entre ses facettes.
+    fn tube() -> MeshData {
+        let n = 48;
+        let mut positions = vec![];
+        let mut normals = vec![];
+        for k in 0..n {
+            let a = k as f32 / n as f32 * std::f32::consts::TAU;
+            for z in [-1.0, 1.0] {
+                positions.push([a.cos(), a.sin(), z]);
+                normals.push([a.cos(), a.sin(), 0.0]);
+            }
+        }
+        let mut indices = vec![];
+        for k in 0..n as u32 {
+            let (a, b) = (2 * k, 2 * ((k + 1) % n as u32));
+            indices.extend([a, b, b + 1, a, b + 1, a + 1]);
+        }
+        MeshData { positions, indices, normals: Some(normals), ..Default::default() }
+    }
+
+    /// Croquis : papier, traits noirs aux silhouettes et aux aretes vives (pas
+    /// entre les facettes d'un tube), hachures bleues sur les faces sombres ;
+    /// fantome et repere par-dessus comme en `Shaded` ; la meme image deux
+    /// fois (le tremblement ne change pas tout seul).
+    #[test]
+    fn rendu_croquis() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], edges: true, transform: Mat4::from_translation(Vec3::new(-1.6, 0.0, 0.0)).to_cols_array_2d(), ..Default::default() });
+        let t = v.add_mesh(tube());
+        v.set_instance(t, Instance { color: [0.75, 0.7, 0.6, 1.0], transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 0.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_render_style(RenderStyle::Sketch);
+        v.show_grid(Some(1.0));
+        v.set_view(StdView::Iso);
+        let image = match v.render(480, 360, None) {
+            Ok(i) => i,
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test du rendu saute : {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        image.save_png(dossier.join("croquis.png")).unwrap();
+        assert_eq!(v.render(480, 360, None).unwrap().rgba, image.rgba, "la meme image deux fois");
+        let compter = |image: &Image, f: &dyn Fn([u8; 4]) -> bool| (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))).filter(|&(x, y)| f(image.pixel(x, y))).count();
+        let encre = |p: [u8; 4]| p[0] < 90 && p[1] < 90 && p[2] < 100;
+        let hachure = |p: [u8; 4]| p[2] as i32 > p[0] as i32 + 25 && p[0] < 150;
+        // Le papier (presque blanc, chaud) dans le coin, sans grille la.
+        let [r, g, b, _] = image.pixel(2, 357);
+        assert!(r > 220 && b > 200 && r >= b, "le papier : {:?}", [r, g, b]);
+        // Les traits et les hachures, en noir et blanc (lavis nul) : pas de bleu
+        // venu de la couleur du tube.
+        v.set_sketch_wash(0.0);
+        let nb = v.render(480, 360, None).unwrap();
+        nb.save_png(dossier.join("croquis_nb.png")).unwrap();
+        let (traits, hachures) = (compter(&nb, &encre), compter(&nb, &hachure));
+        assert!(traits > 400, "silhouettes et aretes vives : {traits} pixels");
+        assert!(hachures > 1500, "hachures : {hachures} pixels");
+        // Rien de cela en Shaded.
+        v.set_render_style(RenderStyle::Shaded);
+        v.set_background_preset(BackgroundPreset::White);
+        let ombre = v.render(480, 360, None).unwrap();
+        assert!(compter(&ombre, &hachure) < hachures / 10, "pas de hachures en Shaded");
+        v.set_render_style(RenderStyle::Sketch);
+        v.set_sketch_wash(0.3);
+
+        // Un repere, la surbrillance et un fantome restent dessines comme en Shaded.
+        let haut = Vec3::new(-1.6, 0.0, 1.0);
+        let (centre, rayon) = v.sphere();
+        let vp = v.camera.projection(480.0 / 360.0, centre, rayon) * v.camera.vue();
+        let c = vp * haut.extend(1.0);
+        let (px, py) = (((c.x / c.w + 1.0) * 240.0) as u32, ((1.0 - c.y / c.w) * 180.0) as u32);
+        let avant = image.pixel(px, py);
+        v.set_markers(vec![Marker { position: haut.into(), size_px: 12.0, color: [0.0, 1.0, 0.0, 1.0], ..Default::default() }]);
+        let p = v.render(480, 360, None).unwrap().pixel(px, py);
+        assert!(p[1] > 200 && p[0] < 80, "le repere vert sur le dessus du bloc : {p:?}");
+        v.set_markers(vec![]);
+        let mut i = v.instance(bloc).unwrap();
+        i.highlight = true;
+        v.set_instance(bloc, i);
+        let p = v.render(480, 360, None).unwrap().pixel(px, py);
+        assert!(p[0] as i32 - p[2] as i32 > avant[0] as i32 - avant[2] as i32 + 20, "surbrillance : {p:?} au lieu de {avant:?}");
+        i.highlight = false;
+        i.style = Style::Ghost(0.5);
+        v.set_instance(bloc, i);
+        let fantome = v.render(480, 360, None).unwrap();
+        fantome.save_png(dossier.join("croquis_fantome.png")).unwrap();
+        let p = fantome.pixel(px, py);
+        assert!(p != avant && (p[0] as i32 - 230).abs() > 15, "le fantome se voit sur le papier : {p:?}");
+
+        let planche = v.render_sheet(512).unwrap();
+        planche.save_png(dossier.join("croquis_planche.png")).unwrap();
+        assert!(compter(&planche, &encre) > 400, "la planche aussi en croquis");
     }
 }

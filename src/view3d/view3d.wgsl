@@ -22,6 +22,14 @@ struct Frame {
     flags: vec4<f32>,
     // xy : la place en pixels physiques ; z : pixels physiques par pixel logique.
     size: vec4<f32>,
+    // Ajouts (une extension qui declare la structure sans eux lit toujours
+    // le debut) : l'inverse de view_proj ;
+    inv_view_proj: mat4x4<f32>,
+    // croquis : x rendu Sketch ; y lavis (0 a 1) ; z ecart des hachures (pixels
+    // logiques) ; w pas du tremblement des traits (unites du monde).
+    sketch: vec4<f32>,
+    // xy : le coin de la place dans la cible, en pixels physiques.
+    origin: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -62,6 +70,9 @@ struct FaceOut {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec4<f32>,
     @location(3) params: vec4<f32>,
+    // Dans le repere de l'objet (hachures du croquis, attachees a l'objet).
+    @location(4) local: vec3<f32>,
+    @location(5) local_normal: vec3<f32>,
 };
 
 fn face(pos: vec3<f32>, normal: vec3<f32>, color: vec4<f32>, inst: Instance) -> FaceOut {
@@ -74,6 +85,8 @@ fn face(pos: vec3<f32>, normal: vec3<f32>, color: vec4<f32>, inst: Instance) -> 
     o.normal = n * normal;
     o.color = color * inst.tint;
     o.params = inst.params;
+    o.local = pos;
+    o.local_normal = normal;
     return o;
 }
 
@@ -299,4 +312,242 @@ fn fs_dessus_cache(v: DessusOut) -> @location(0) vec4<f32> {
         discard;
     }
     return sortie(lineaire(v.color.rgb), v.color.a);
+}
+
+// ---------------------------------------------------------------------------
+// Rendu Croquis (frame.sketch.x) : les faces opaques ecrivent la couleur
+// (papier, lavis, hachures) et leur normale (cible 1) ; puis une passe plein
+// ecran trace silhouettes et aretes vives d'apres la profondeur et les
+// normales, et met le papier la ou il n'y a rien.
+
+const PAPIER: vec3<f32> = vec3<f32>(0.965, 0.955, 0.925);
+const CRAYON_BLEU: vec3<f32> = vec3<f32>(0.16, 0.25, 0.52);
+const ENCRE: vec3<f32> = vec3<f32>(0.08, 0.08, 0.1);
+
+fn hachage2(p: vec2<f32>) -> f32 {
+    var q = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    q = q + dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+}
+
+fn hachage3(p: vec3<f32>) -> f32 {
+    var q = fract(p * 0.1031);
+    q = q + dot(q, q.zyx + 31.32);
+    return fract((q.x + q.y) * q.z);
+}
+
+// Bruit de valeur, de 0 a 1.
+fn bruit2(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hachage2(i);
+    let b = hachage2(i + vec2<f32>(1.0, 0.0));
+    let c = hachage2(i + vec2<f32>(0.0, 1.0));
+    let d = hachage2(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn bruit3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let x0 = mix(hachage3(i), hachage3(i + vec3<f32>(1.0, 0.0, 0.0)), u.x);
+    let x1 = mix(hachage3(i + vec3<f32>(0.0, 1.0, 0.0)), hachage3(i + vec3<f32>(1.0, 1.0, 0.0)), u.x);
+    let x2 = mix(hachage3(i + vec3<f32>(0.0, 0.0, 1.0)), hachage3(i + vec3<f32>(1.0, 0.0, 1.0)), u.x);
+    let x3 = mix(hachage3(i + vec3<f32>(0.0, 1.0, 1.0)), hachage3(i + vec3<f32>(1.0, 1.0, 1.0)), u.x);
+    return mix(mix(x0, x1, u.y), mix(x2, x3, u.y), u.z);
+}
+
+// Le papier sous un pixel (lineaire) : grain fin, taches larges, fibres.
+fn papier(px: vec2<f32>) -> vec3<f32> {
+    let p = px / max(frame.size.z, 1.0);
+    let grain = bruit2(p / 1.7) * 0.45 + bruit2(p / 9.0) * 0.35 + bruit2(p * vec2<f32>(0.06, 0.7)) * 0.2;
+    return lineaire(PAPIER) * (0.955 + 0.045 * grain);
+}
+
+// Un jeu de hachures le long de la coordonnee c (unites de l'objet) : des
+// droites c = k * s, s une puissance de 2 choisie pour un ecart d'environ
+// frame.sketch.z pixels logiques. Entre deux octaves, une droite sur deux
+// s'efface en fondu : rien ne saute au zoom, et les droites restent attachees
+// a l'objet. Trait d'un peu plus d'un pixel.
+fn hachure(c: f32) -> f32 {
+    let fw = max(fwidth(c), 1e-12);
+    let l = log2(fw * frame.sketch.z * frame.size.z);
+    let s = exp2(floor(l));
+    let u = c / s;
+    let n = round(u);
+    let d = abs(u - n) * s / fw;
+    let demi = 0.55 * frame.size.z;
+    let net = 1.0 - smoothstep(demi - 0.5, demi + 0.5, d);
+    let impair = fract(n * 0.5) > 0.25;
+    return net * select(1.0, 1.0 - fract(l), impair);
+}
+
+struct CroquisOut {
+    @location(0) color: vec4<f32>,
+    @location(1) normal: vec4<f32>,
+};
+
+@fragment
+fn fs_face_croquis(v: FaceOut, @builtin(front_facing) devant: bool) -> CroquisOut {
+    // Les hachures d'abord (derivees : avant tout discard). Projection
+    // triplanaire dans le repere de l'objet : elles le suivent.
+    // Trois directions : une diagonale, l'autre, puis une troisieme (plus sombre).
+    let q = v.local * 0.7071;
+    var w = pow(abs(v.local_normal), vec3<f32>(4.0));
+    w = w / max(w.x + w.y + w.z, 1e-6);
+    let h1 = w.x * hachure(q.y + q.z) + w.y * hachure(q.x + q.z) + w.z * hachure(q.x + q.y);
+    let h2 = w.x * hachure(q.y - q.z) + w.y * hachure(q.x - q.z) + w.z * hachure(q.x - q.y);
+    let h3 = w.x * hachure(v.local.z) + w.y * hachure(v.local.x) + w.z * hachure(v.local.y);
+    if coupe(v.world, v.params) {
+        discard;
+    }
+    let n = normalize(v.normal);
+    var o: CroquisOut;
+    o.normal = vec4<f32>(select(-n, n, devant) * 0.5 + 0.5, 1.0);
+    let teinte = lineaire(v.color.rgb);
+    let fond = papier(v.clip.xy);
+    // La matiere coupee : un aplat lave, d'une normale a soi (un trait la cerne).
+    if !devant && frame.flags.x > 0.5 && v.params.x < 0.5 {
+        var c = teinte * 0.45;
+        if frame.cap.a >= 0.0 {
+            c = lineaire(frame.cap.rgb);
+        }
+        o.normal = vec4<f32>(normalize(frame.section.xyz) * 0.5 + 0.5, 1.0);
+        o.color = sortie(mix(fond, c, 0.5), 1.0);
+        return o;
+    }
+    // Paliers d'ombre : un jeu, deux croises, puis plus serre.
+    let ombre = 1.0 - (0.28 + 0.72 * abs(dot(n, frame.light.xyz)));
+    let paliers = vec3<f32>(smoothstep(0.2, 0.23, ombre), smoothstep(0.38, 0.41, ombre), smoothstep(0.54, 0.57, ombre));
+    let h = max(max(h1 * paliers.x, h2 * paliers.y), h3 * paliers.z);
+    let surface = fond * mix(vec3<f32>(1.0), teinte, frame.sketch.y);
+    var c = mix(surface, lineaire(CRAYON_BLEU), h * 0.8);
+    // La surbrillance par-dessus le lavis : franche, comme en Shaded.
+    if v.params.y > 0.5 {
+        c = mix(c, lineaire(SURBRILLANCE), 0.45);
+    }
+    o.color = sortie(c, 1.0);
+    return o;
+}
+
+@group(1) @binding(0) var profondeurs: texture_depth_2d;
+@group(1) @binding(1) var normales: texture_2d<f32>;
+
+struct PleinOut {
+    @builtin(position) clip: vec4<f32>,
+};
+
+// Un triangle qui couvre toute la place.
+@vertex
+fn vs_plein(@builtin(vertex_index) i: u32) -> PleinOut {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    var o: PleinOut;
+    o.clip = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+    return o;
+}
+
+fn charger_z(p: vec2<i32>) -> f32 {
+    let t = vec2<i32>(textureDimensions(profondeurs));
+    return textureLoad(profondeurs, clamp(p, vec2<i32>(0), t - 1), 0);
+}
+
+fn charger_n(p: vec2<i32>) -> vec3<f32> {
+    let t = vec2<i32>(textureDimensions(normales));
+    return textureLoad(normales, clamp(p, vec2<i32>(0), t - 1), 0).xyz * 2.0 - 1.0;
+}
+
+// Le point de la scene sous le centre du pixel p, a la profondeur z.
+fn monde(p: vec2<i32>, z: f32) -> vec3<f32> {
+    let c = vec2<f32>(p) + 0.5;
+    let ndc = vec2<f32>((c.x - frame.origin.x) / frame.size.x * 2.0 - 1.0, 1.0 - (c.y - frame.origin.y) / frame.size.y * 2.0);
+    let w = frame.inv_view_proj * vec4<f32>(ndc, z, 1.0);
+    return w.xyz / w.w;
+}
+
+// Une grandeur qui varie lineairement a l'ecran sur un plan : l'eloignement
+// en orthographique, son inverse en perspective.
+fn eloignement(p: vec2<i32>, z: f32) -> f32 {
+    let d = dot(monde(p, z) - frame.eye.xyz, frame.forward.xyz);
+    if frame.flags.z > 0.5 {
+        return d;
+    }
+    return 1.0 / max(d, 1e-9);
+}
+
+// Force d'un trait en c (pixels) : bord de la piece sur le papier, saut de
+// profondeur (laplacien), pli (saut des normales), sur quatre directions a r pixels.
+fn arete(c: vec2<f32>, r: f32) -> f32 {
+    var axes = array<vec2<f32>, 4>(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.7071, 0.7071), vec2<f32>(0.7071, -0.7071));
+    let pc = vec2<i32>(floor(c));
+    let zc = charger_z(pc);
+    let vide = zc <= 0.0;
+    var dc = 0.0;
+    var nc = vec3<f32>(0.0);
+    if !vide {
+        dc = eloignement(pc, zc);
+        nc = charger_n(pc);
+    }
+    var e = 0.0;
+    for (var k = 0; k < 4; k = k + 1) {
+        let o = axes[k] * r;
+        let pa = vec2<i32>(floor(c + o));
+        let pb = vec2<i32>(floor(c - o));
+        let za = charger_z(pa);
+        let zb = charger_z(pb);
+        if (za <= 0.0) != vide || (zb <= 0.0) != vide {
+            e = 1.0;
+            continue;
+        }
+        if vide {
+            continue;
+        }
+        let lap = abs(eloignement(pa, za) + eloignement(pb, zb) - 2.0 * dc) / max(abs(dc), 1e-12);
+        e = max(e, smoothstep(0.015, 0.04, lap));
+        // Pli : un saut de la normale (sa derivee seconde), pas une normale
+        // qui tourne vite sur une surface courbe vue en rasant.
+        let pli = length(charger_n(pa) + charger_n(pb) - 2.0 * nc);
+        e = max(e, smoothstep(0.35, 0.6, pli));
+    }
+    return e;
+}
+
+@fragment
+fn fs_contours(v: PleinOut) -> @location(0) vec4<f32> {
+    var voisins = array<vec2<f32>, 8>(
+        vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
+        vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0)
+    );
+    let px = v.clip.xy;
+    let r = max(1.0, round(frame.size.z));
+    let ici = vec2<i32>(floor(px));
+    let z = charger_z(ici);
+    // L'ancre du tremblement : le point de la scene sous le pixel, ou sous un
+    // voisin (au bord d'une piece) ; rien sur le papier loin des pieces.
+    var ancre = ici;
+    var za = z;
+    if za <= 0.0 {
+        for (var k = 0; k < 8; k = k + 1) {
+            let p = vec2<i32>(floor(px + voisins[k] * 2.0 * r));
+            let zp = charger_z(p);
+            if zp > 0.0 {
+                ancre = p;
+                za = zp;
+                break;
+            }
+        }
+    }
+    var e = 0.0;
+    if za > 0.0 {
+        let a = monde(ancre, za) / max(frame.sketch.w, 1e-9);
+        let j = vec2<f32>(bruit3(a), bruit3(a + vec3<f32>(17.3, 5.1, 9.7))) - 0.5;
+        let pression = 0.65 + 0.35 * bruit3(a * 2.3 + vec3<f32>(3.1, 7.7, 1.3));
+        e = arete(px + j * 1.5 * frame.size.z, r) * pression;
+    }
+    let encre = lineaire(ENCRE);
+    if z <= 0.0 {
+        return sortie(mix(papier(px), encre, e), 1.0);
+    }
+    return sortie(encre, e);
 }
