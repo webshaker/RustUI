@@ -2134,6 +2134,57 @@ mod tests {
         v.render_sheet(512).unwrap().save_png(dossier.join("rendu_planche.png")).unwrap();
     }
 
+    /// Mesure (a lancer a la main, en release) : le temps jusqu'a une image
+    /// propre en `RayTraced`, a l'ecran, sur une sphere de 250 000 triangles
+    /// en 1600 x 1000. A 60 images par seconde, une image coute au moins
+    /// 16,7 ms : le temps estime est la somme des max(16,7, duree).
+    /// `cargo test --release --features "view3d testing" --lib mesure_du_rendu -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_du_rendu() {
+        let (nu, nv) = (500usize, 250usize);
+        let mut positions = vec![];
+        for j in 0..=nv {
+            for i in 0..=nu {
+                let (t, p) = (i as f32 / nu as f32 * std::f32::consts::TAU, j as f32 / nv as f32 * std::f32::consts::PI);
+                positions.push([p.sin() * t.cos() * 2.0, p.sin() * t.sin() * 2.0, p.cos() * 2.0 + 2.0]);
+            }
+        }
+        let mut indices = vec![];
+        let ligne = nu as u32 + 1;
+        for j in 0..nv as u32 {
+            for i in 0..nu as u32 {
+                let (a, b) = (j * ligne + i, (j + 1) * ligne + i);
+                indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        let normals = Some(positions.iter().map(|p: &[f32; 3]| Vec3::new(p[0], p[1], p[2] - 2.0).normalize().into()).collect());
+        let mut v = View3d::new();
+        let s = v.add_mesh(MeshData { positions, indices, normals, colors: None });
+        v.set_instance(s, Instance { color: [0.8, 0.8, 0.8, 1.0], ..Default::default() });
+        v.set_view(StdView::Iso);
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_raytrace_samples(256);
+        for _ in 0..2 {
+            let images = super::super::gpu::mesurer_a_l_ecran(&v, 1600, 1000).unwrap();
+            let total: f64 = images.iter().skip(1).map(|(_, ms)| ms.max(1000.0 / 60.0)).sum();
+            let gpu: f64 = images.iter().skip(1).map(|(_, ms)| ms).sum();
+            let n = images.last().map(|i| i.0).unwrap_or(0);
+            let pire = images.iter().skip(1).map(|i| i.1).fold(0.0, f64::max);
+            eprintln!("{n} echantillons en {} images : {total:.0} ms a 60 Hz ({gpu:.0} ms de calcul, pire image {pire:.1} ms)", images.len() - 1);
+            for k in [8u32, 16, 64] {
+                let mut t = 0.0;
+                for (c, ms) in images.iter().skip(1) {
+                    t += ms.max(1000.0 / 60.0);
+                    if *c >= k {
+                        eprintln!("  {k} echantillons apres {t:.0} ms");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Ombree : Lissee plus les ombres portees du soleil (sur le sol a z = 0
     /// et entre les pieces) ; un fantome ne porte pas d'ombre ; sans sol, le
     /// sol ne montre rien.

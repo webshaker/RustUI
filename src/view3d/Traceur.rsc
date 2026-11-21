@@ -29,11 +29,20 @@ const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view
 #[cfg(feature = "view3d")]
 const SOURCE_AFFICHAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu_affichage.wgsl"));
 
-/// Echantillons par pixel a chaque image a l'ecran, et par envoi hors fenetre.
+/// Echantillons par pixel a l'ecran : a la premiere image (avant toute
+/// mesure), puis autant que `BUDGET_IMAGE_MS` en permet (au plus `MAX_PAR_IMAGE`).
 #[cfg(feature = "view3d")]
 const PAR_IMAGE: u32 = 2;
 #[cfg(feature = "view3d")]
+const BUDGET_IMAGE_MS: f64 = 10.0;
+#[cfg(feature = "view3d")]
+const MAX_PAR_IMAGE: u32 = 128;
+/// Hors fenetre : le premier envoi, puis autant que `BUDGET_ENVOI_MS` en
+/// permet (un envoi trop long ferait abandonner le pilote).
+#[cfg(feature = "view3d")]
 const PAR_ENVOI: u32 = 4;
+#[cfg(feature = "view3d")]
+const BUDGET_ENVOI_MS: f64 = 60.0;
 
 #[cfg(feature = "view3d")]
 #[repr(C)]
@@ -108,6 +117,8 @@ struct VueRt {
     /// Echantillons accumules, et a ajouter a cette image.
     n: u32,
     a_faire: u32,
+    /// Duree mesuree d'un echantillon (ms, moyenne glissante ; 0 : pas encore).
+    cout: f64,
     vu: u64,
 }
 
@@ -242,6 +253,7 @@ pub(crate) class Traceur {
             u: bytemuck::Zeroable::zeroed(),
             signature: signature.wrapping_add(1),
             n: 0,
+            cout: 0.0,
             a_faire: 0,
             vu: image,
         });
@@ -360,11 +372,33 @@ pub(crate) class Traceur {
             return false;
         }
         if !hors_ecran {
-            vrt.a_faire = PAR_IMAGE.min(vue.rt_max.saturating_sub(vrt.n));
-            vrt.u.compte = [vrt.n, vrt.a_faire, vrt.n + vrt.a_faire, vrt.u.compte[3]];
-            vrt.n += vrt.a_faire;
+            // Autant d'echantillons que le budget de l'image en permet, d'apres
+            // la duree mesuree des precedents : envoyes ici et attendus (iced
+            // ne demande pas la mesure du temps au GPU) ; l'image n'affiche
+            // ensuite que la moyenne.
+            let k = if vrt.cout > 0.0 { (BUDGET_IMAGE_MS / vrt.cout) as u32 } else { PAR_IMAGE };
+            let k = k.clamp(1, MAX_PAR_IMAGE).min(vue.rt_max.saturating_sub(vrt.n));
+            if k > 0 {
+                vrt.a_faire = k;
+                vrt.u.compte = [vrt.n, k, vrt.n + k, vrt.u.compte[3]];
+                queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
+                let debut = std::time::Instant::now();
+                let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu") });
+                self.lancer(&mut e, cle);
+                queue.submit([e.finish()]);
+                device.poll(wgpu::Maintain::Wait);
+                let ms = debut.elapsed().as_secs_f64() * 1000.0 / k as f64;
+                let vrt = self.vues.get_mut(&cle).expect("vue prete");
+                // Vite a la hausse (ne pas deborder), en douceur a la baisse.
+                vrt.cout = if vrt.cout <= 0.0 || ms > vrt.cout { ms } else { 0.7 * vrt.cout + 0.3 * ms };
+                vrt.n += k;
+            }
+            let vrt = self.vues.get_mut(&cle).expect("vue prete");
+            vrt.a_faire = 0;
+            vrt.u.compte = [vrt.n, 0, vrt.n, vrt.u.compte[3]];
             vue.rt_compteur.store(vrt.n, Ordering::Relaxed);
         }
+        let vrt = self.vues.get_mut(&cle).expect("vue prete");
         queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
 
         // Oublie ce qui n'a pas servi depuis longtemps.
@@ -384,8 +418,13 @@ pub(crate) class Traceur {
         v.n
     }
 
-    pub(crate) fn par_envoi() -> u32 {
-        PAR_ENVOI
+    /// Hors fenetre : les echantillons du prochain envoi, d'apres la duree
+    /// (ms) du precedent de `k` echantillons (`None` : le premier).
+    pub(crate) fn par_envoi(precedent: Option<(u32, f64)>) -> u32 {
+        match precedent {
+            Some((k, ms)) if k > 0 && ms > 0.0 => ((BUDGET_ENVOI_MS / (ms / k as f64)) as u32).clamp(1, 256),
+            _ => PAR_ENVOI,
+        }
     }
 
     /// Ajoute les echantillons prevus a la somme de la vue `cle`.

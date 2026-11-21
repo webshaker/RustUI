@@ -1127,14 +1127,16 @@ pub(crate) class Gpu {
         if gpu.cibles.get(&cle).is_some_and(|c| c.rendu.is_some())
             && let Some(t) = gpu.traceur.as_mut()
         {
-            let mut n = 0;
+            let (mut n, mut precedent) = (0, None);
             while n < echantillons {
-                let k = super::Traceur::par_envoi().min(echantillons - n);
+                let k = super::Traceur::par_envoi(precedent).min(echantillons - n);
                 n = t.lot(queue, cle, k);
+                let debut = std::time::Instant::now();
                 let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu") });
                 t.lancer(&mut e, cle);
                 queue.submit([e.finish()]);
                 device.poll(wgpu::Maintain::Wait);
+                precedent = Some((k, debut.elapsed().as_secs_f64() * 1000.0));
             }
             t.lot(queue, cle, 0);
         }
@@ -1566,4 +1568,46 @@ fn axes_infinis(camera: &Camera, vue_proj: Mat4, plans: (f32, f32), taille: [f32
         }
     }
     morceaux
+}
+
+/// Mesure du rendu `RayTraced` a l'ecran, sans fenetre : le chemin du widget
+/// (`preparer` puis `passe`, accumulation affichee) image par image, sur un
+/// peripherique a soi. Rend, par image, le compte d'echantillons et sa duree
+/// (ms, attente du GPU comprise), jusqu'a `rt_max` (ou 4000 images).
+#[cfg(all(test, feature = "view3d"))]
+pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Result<Vec<(u32, f64)>, String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
+        .ok_or("view3d : aucun adaptateur graphique")?;
+    // Comme iced : sans option (pas de mesure du temps par le GPU).
+    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default() }, None))
+        .map_err(|e| e.to_string())?;
+    let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT_IMAGE,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let cible = texture.create_view(&Default::default());
+    gpu.profondeur(&device, largeur, hauteur);
+    let mut images = vec![];
+    for _ in 0..4000 {
+        let t = std::time::Instant::now();
+        gpu.preparer(&device, &queue, vue, 1, [0.0, 0.0, largeur as f32, hauteur as f32], 1.0);
+        let mut e = device.create_command_encoder(&Default::default());
+        gpu.passe(&mut e, &cible, 1, [0, 0, largeur, hauteur], Some(wgpu::Color::BLACK));
+        queue.submit([e.finish()]);
+        device.poll(wgpu::Maintain::Wait);
+        let n = vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed);
+        images.push((n, t.elapsed().as_secs_f64() * 1000.0));
+        if n == u32::MAX || n >= vue.rt_max {
+            break;
+        }
+    }
+    Ok(images)
 }
