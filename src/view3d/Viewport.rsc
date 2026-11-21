@@ -148,6 +148,70 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
     }
 }
 
+/// Le texte du compteur du rendu.
+#[cfg(feature = "view3d")]
+pub(crate) fn texte_du_compteur(vue: &View3d) -> Option<String> {
+    match vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) {
+        u32::MAX => None,
+        0 => Some("…".to_string()),
+        n => Some(format!("{} / {}", n.min(vue.rt_max), vue.rt_max)),
+    }
+}
+
+/// Le rendu (`RenderStyle::RayTraced`) : le nombre d'echantillons deja
+/// accumules, petit et discret en bas a droite ; sans evenement ni curseur.
+#[cfg(feature = "view3d")]
+pub(crate) struct Compteur {
+    pub(crate) vue: View3d,
+}
+
+#[cfg(feature = "view3d")]
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Compteur {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::text::{self, Renderer as _};
+        let Some(contenu) = texte_du_compteur(&self.vue) else { return };
+        let b = layout.bounds();
+        let (l, h) = (8.0 + 7.0 * contenu.chars().count() as f32, 18.0);
+        let r = Rectangle { x: b.x + b.width - MARGE_ICONE - l, y: b.y + b.height - MARGE_ICONE - h, width: l, height: h };
+        renderer.with_layer(b, |renderer| {
+            renderer.fill_quad(
+                iced::advanced::renderer::Quad { bounds: r, border: iced::Border { radius: 4.0.into(), ..Default::default() }, ..Default::default() },
+                iced::Background::Color(iced::Color::from_rgba8(20, 20, 24, 0.55)),
+            );
+            let t = text::Text {
+                content: contenu,
+                bounds: iced::Size::new(l, h),
+                size: iced::Pixels(11.0),
+                line_height: text::LineHeight::default(),
+                font: renderer.default_font(),
+                horizontal_alignment: iced::alignment::Horizontal::Center,
+                vertical_alignment: iced::alignment::Vertical::Center,
+                shaping: text::Shaping::Advanced,
+                wrapping: text::Wrapping::None,
+            };
+            renderer.fill_text(t, Point::new(r.x + l * 0.5, r.y + h * 0.5), iced::Color::from_rgba8(225, 225, 230, 0.85), *viewport);
+        });
+    }
+}
+
 /// Le cote d'une icone du coin, sa marge au coin, l'ecart entre deux icones,
 /// le cote d'une pastille de fond.
 #[cfg(feature = "view3d")]
@@ -456,6 +520,9 @@ pub(crate) class Programme {
         if vue.axes && vue.style_axes == super::AxesStyle::SketchUp && vue.lettres_axes {
             calques.push(Element::new(Lettres { vue: vue.clone() }));
         }
+        if vue.style_rendu == super::RenderStyle::RayTraced {
+            calques.push(Element::new(Compteur { vue: vue.clone() }));
+        }
         if vue.selecteur_fond || vue.selecteur_style {
             calques.push(Element::new(Coin { fond: vue.selecteur_fond.then_some(vue.fond), style: vue.selecteur_style.then_some(vue.style_rendu) }));
         }
@@ -561,6 +628,12 @@ pub(crate) class Programme {
                 etat.ailleurs = false;
             }
             match event {
+                // Rendu : une image de plus tant que l'accumulation n'est pas finie.
+                shader::Event::RedrawRequested(_) => {
+                    if self.vue.style_rendu == super::RenderStyle::RayTraced && self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) < self.vue.rt_max {
+                        shell.request_redraw(iced::window::RedrawRequest::NextFrame);
+                    }
+                }
                 shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
                     etat.touches = m;
                     // Pour l'application, curseur sur la vue (meme apres un
@@ -1267,5 +1340,37 @@ mod tests {
         }
         let actuel = px(&image, Point::new(pl.styles[0].1.x + 3.0, pl.styles[0].1.y + 3.0));
         assert!(actuel[2] > actuel[0] + 30, "le style actuel sur fond bleu : {actuel:?}");
+    }
+
+    /// Rendu : une image de plus est demandee tant que l'accumulation n'est
+    /// pas finie (ni en Shaded, ni sur une carte sans rendu) ; le compteur.
+    #[test]
+    fn rendu_progressif_et_compteur() {
+        use crate::view3d::RenderStyle;
+        use std::sync::atomic::Ordering;
+        let mut vue = scene(Navigation::SketchUp);
+        let redemande = |vue: &View3d| {
+            let mut sorties = vec![];
+            let mut shell = Shell::new(&mut sorties);
+            let _ = Programme { vue: vue.clone() }.update(&mut Etat3d::default(), shader::Event::RedrawRequested(Instant::now()), B, mouse::Cursor::Unavailable, &mut shell);
+            shell.redraw_request().is_some()
+        };
+        assert!(!redemande(&vue), "Shaded : rien");
+        vue.set_render_style(RenderStyle::RayTraced);
+        vue.set_raytrace_samples(64);
+        assert!(redemande(&vue), "a zero : encore");
+        assert_eq!(texte_du_compteur(&vue).as_deref(), Some("…"));
+        vue.rt_compteur.store(10, Ordering::Relaxed);
+        assert!(redemande(&vue));
+        assert_eq!(texte_du_compteur(&vue).as_deref(), Some("10 / 64"));
+        assert_eq!(vue.raytrace_progress(), 10);
+        vue.rt_compteur.store(64, Ordering::Relaxed);
+        assert!(!redemande(&vue), "fini : la carte se repose");
+        vue.rt_compteur.store(u32::MAX, Ordering::Relaxed);
+        assert!(!redemande(&vue), "carte sans rendu");
+        assert_eq!(texte_du_compteur(&vue), None);
+        assert_eq!(vue.raytrace_progress(), 0);
+        // La liste des styles le propose.
+        assert_eq!(RenderStyle::ALL.last().map(|s| s.nom()), Some("Rendu"));
     }
 }

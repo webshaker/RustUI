@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "view3d")]
 use std::sync::Arc;
 #[cfg(feature = "view3d")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 #[cfg(feature = "view3d")]
 use glam::{Mat3, Mat4, Vec3};
@@ -239,19 +239,50 @@ pub enum RenderStyle {
     /// bleu clair ; couleurs en lavis (`set_sketch_wash`). Fantomes,
     /// surbrillance, traits par-dessus et reperes : comme en `Shaded`.
     Sketch,
+    /// Lancer de rayons progressif sur la carte graphique : ciel en degrade,
+    /// soleil etendu (ombres douces), deux rebonds, matiere par piece
+    /// (`set_instance_material`), sol a z = 0 qui ne recoit que les ombres
+    /// (`set_ground_shadows`). Pendant un geste, la vue reste en `Shaded`
+    /// (fluide) ; a l'arret, l'image s'affine jusqu'a `set_raytrace_samples`
+    /// echantillons par pixel, puis le calcul s'arrete (compteur en bas a
+    /// droite). Les pieces pleines et opaques sont tracees ; fantomes,
+    /// surbrillance, traits par-dessus, reperes, grille et axes : comme en
+    /// `Shaded`, par-dessus.
+    RayTraced,
 }
 
 #[cfg(feature = "view3d")]
 impl RenderStyle {
     /// Dans l'ordre de l'icone.
-    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Sketch];
+    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Sketch, Self::RayTraced];
 
     /// Le nom dans la liste de l'icone.
     pub(crate) fn nom(self) -> &'static str {
         match self {
             Self::Shaded => "Ombré",
             Self::Sketch => "Croquis",
+            Self::RayTraced => "Rendu",
         }
+    }
+}
+
+/// La matiere d'une piece pour `RenderStyle::RayTraced` (`View3d::set_instance_material`) :
+/// un plastique. `roughness` : 0 poli (reflets nets) a 1 mat ; `specular` :
+/// la force du reflet, 0 (aucun) a 1 (0,5 : un plastique ordinaire). Par
+/// exemple TPU mat `{ roughness: 0.85, specular: 0.3 }`, ASA satine
+/// `{ 0.45, 0.5 }`, PETG brillant `{ 0.12, 0.7 }`. L'albedo reste la couleur
+/// (par sommet, sinon celle de l'instance).
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Material {
+    pub roughness: f32,
+    pub specular: f32,
+}
+
+#[cfg(feature = "view3d")]
+impl Default for Material {
+    fn default() -> Self {
+        Material { roughness: 0.5, specular: 0.5 }
     }
 }
 
@@ -439,6 +470,7 @@ pub(crate) struct Maillage {
     /// Change quand seules les couleurs changent.
     pub(crate) version_couleurs: u64,
     pub(crate) instance: Instance,
+    pub(crate) materiau: Material,
     pub(crate) etiquette: u64,
 }
 
@@ -480,6 +512,12 @@ pub class View3d {
     pub(crate) style_rendu: RenderStyle,
     pub(crate) selecteur_style: bool,
     pub(crate) lavis: f32,
+    /// Rendu : echantillons par pixel vises, sol qui recoit les ombres.
+    pub(crate) rt_max: u32,
+    pub(crate) sol: bool,
+    /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
+    /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
+    pub(crate) rt_compteur: Arc<AtomicU32>,
     pub(crate) survol: bool,
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
@@ -510,6 +548,9 @@ pub class View3d {
             style_rendu: RenderStyle::Shaded,
             selecteur_style: false,
             lavis: 0.3,
+            rt_max: 256,
+            sol: true,
+            rt_compteur: Arc::new(AtomicU32::new(0)),
             survol: true,
             pointeur: false,
             cles_navigation: true,
@@ -532,7 +573,7 @@ pub class View3d {
             instance.color = [1.0; 4];
         }
         let (geometrie, couleurs) = Self::verifier(data);
-        self.maillages.insert(id, Maillage { geometrie, couleurs, version: version(), version_couleurs: version(), instance, etiquette: 0 });
+        self.maillages.insert(id, Maillage { geometrie, couleurs, version: version(), version_couleurs: version(), instance, materiau: Material::default(), etiquette: 0 });
         id
     }
 
@@ -716,6 +757,61 @@ pub class View3d {
         self.lavis = wash.clamp(0.0, 1.0);
     }
 
+    /// Rendu `RayTraced` : la matiere d'une piece (`Material::default()` sinon).
+    pub fn set_instance_material(&mut self, id: MeshId, material: Material) {
+        if let Some(m) = self.maillages.get_mut(&id) {
+            m.materiau = material;
+        }
+    }
+
+    pub fn instance_material(&self, id: MeshId) -> Option<Material> {
+        self.maillages.get(&id).map(|m| m.materiau)
+    }
+
+    /// Rendu `RayTraced` : les echantillons par pixel ou l'image s'arrete de
+    /// s'affiner a l'ecran, et ceux de `render` et `render_sheet` (256 par
+    /// defaut, au moins 1).
+    pub fn set_raytrace_samples(&mut self, samples: u32) {
+        self.rt_max = samples.max(1);
+    }
+
+    /// Rendu `RayTraced` : le sol a z = 0, qui ne montre que les ombres des
+    /// pieces (oui par defaut ; vu d'en dessous, il n'y est pas).
+    pub fn set_ground_shadows(&mut self, on: bool) {
+        self.sol = on;
+    }
+
+    /// Rendu `RayTraced` : les echantillons par pixel deja accumules a l'ecran
+    /// (0 pendant un geste).
+    pub fn raytrace_progress(&self) -> u32 {
+        match self.rt_compteur.load(Ordering::Relaxed) {
+            u32::MAX => 0,
+            n => n,
+        }
+    }
+
+    /// Comme `render`, avec `samples` echantillons par pixel en `RayTraced`
+    /// (une image de qualite : plus il y en a, moins il reste de bruit).
+    pub fn render_with_samples(&self, width: u32, height: u32, view: Option<StdView>, samples: u32) -> Result<Image, String> {
+        let mut v = self.clone();
+        v.rt_max = samples.max(1);
+        v.render(width, height, view)
+    }
+
+    /// Ce qui change le rendu `RayTraced` (l'accumulation repart de zero) :
+    /// camera, fond, coupe, sol, et pour chaque piece sa geometrie, ses
+    /// couleurs, son instance et sa matiere.
+    pub(crate) fn signature_rt(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}{:?}{:?}{}", self.camera, self.fond, self.coupe, self.sol).hash(&mut h);
+        for (id, m) in &self.maillages {
+            (id.0, m.version, m.version_couleurs).hash(&mut h);
+            format!("{:?}{:?}", m.instance, m.materiau).hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Le fond tel qu'on le voit : le papier en `Sketch`.
     pub(crate) fn fond_effectif(&self) -> [f32; 4] {
         if self.style_rendu == RenderStyle::Sketch { PAPIER } else { self.fond }
@@ -870,14 +966,15 @@ pub class View3d {
 
     /// Dessine la scene hors fenetre, `width` x `height` pixels. `view` :
     /// oriente et cadre sur cette vue standard (sur une copie de la camera) ;
-    /// `None` : la camera actuelle. Coupe, styles, surbrillance et traits compris.
+    /// `None` : la camera actuelle. Coupe, styles, surbrillance et traits compris ;
+    /// en `RayTraced`, `set_raytrace_samples` echantillons par pixel.
     pub fn render(&self, width: u32, height: u32, view: Option<StdView>) -> Result<Image, String> {
         let mut v = self.clone();
         if let Some(s) = view {
             v.camera.orienter(s);
             v.cadrer(width as f32 / height.max(1) as f32);
         }
-        let mut image = Gpu::hors_ecran(&v, width.max(1), height.max(1))?;
+        let mut image = Gpu::hors_ecran(&v, width.max(1), height.max(1), self.rt_max)?;
         v.ecrire_lettres(&mut image, 0.0);
         Ok(image)
     }
@@ -917,7 +1014,7 @@ pub class View3d {
             v.camera.ortho = ortho;
             v.camera.orienter(vue);
             v.cadrer(1.0);
-            let mut image = Gpu::hors_ecran(&v, t, t)?;
+            let mut image = Gpu::hors_ecran(&v, t, t, self.rt_max)?;
             v.ecrire_lettres(&mut image, (8 + 7 * echelle) as f32);
             image.texte(6, 6, nom, echelle, [255, 255, 255, 255]);
             if let Some(d) = &dimensions {
@@ -1951,5 +2048,83 @@ mod tests {
         let planche = v.render_sheet(512).unwrap();
         planche.save_png(dossier.join("croquis_planche.png")).unwrap();
         assert!(compter(&planche, &encre) > 400, "la planche aussi en croquis");
+    }
+
+    /// Rendu : le ciel et le soleil eclairent, le sol montre l'ombre ; la
+    /// meme image a chaque fois (hasard fixe) ; plus d'echantillons, moins de bruit.
+    #[test]
+    fn rendu_lancer_de_rayons() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], edges: true, transform: Mat4::from_translation(Vec3::new(-1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        let t = v.add_mesh(tube());
+        v.set_instance(t, Instance { color: [0.3, 0.6, 0.9, 1.0], transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(t, Material { roughness: 0.9, specular: 0.2 });
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_view(StdView::Iso);
+        let image = match v.render_with_samples(480, 360, None, 64) {
+            Ok(i) => i,
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test du rendu saute : {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        image.save_png(dossier.join("rendu.png")).unwrap();
+        let rendre = |v: &View3d, spp: u32| v.render_with_samples(480, 360, None, spp).unwrap();
+        let ecart = |a: &Image, b: &Image| a.rgba.iter().zip(&b.rgba).map(|(x, y)| (*x as i32 - *y as i32).unsigned_abs() as u64).sum::<u64>() as f64 / a.rgba.len() as f64;
+        let differents = |a: &Image, b: &Image| a.rgba.chunks(4).zip(b.rgba.chunks(4)).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| (*p as i32 - *q as i32).abs() > 20)).count();
+        let pixel = |v: &View3d, p: Vec3| {
+            let (centre, rayon) = v.sphere();
+            let c = v.camera.projection(480.0 / 360.0, centre, rayon) * v.camera.vue() * p.extend(1.0);
+            (((c.x / c.w + 1.0) * 240.0) as u32, ((1.0 - c.y / c.w) * 180.0) as u32)
+        };
+        // Le meme hasard a chaque fois.
+        assert_eq!(rendre(&v, 64).rgba, image.rgba, "la meme image deux fois");
+        // Plus d'echantillons, moins de bruit (par rapport a 256).
+        let reference = rendre(&v, 256);
+        let (e4, e64) = (ecart(&rendre(&v, 4), &reference), ecart(&image, &reference));
+        assert!(e64 < e4 * 0.5, "bruit a 4 : {e4}, a 64 : {e64}");
+        // Le fond la ou il n'y a rien ; le sol porte l'ombre (et rien sans lui).
+        let [r, g, b, _] = image.pixel(3, 3);
+        assert!((r as i32 - 204).abs() <= 3 && (b as i32 - 212).abs() <= 3, "le fond gris clair : {:?}", [r, g, b]);
+        v.set_ground_shadows(false);
+        let sans_sol = rendre(&v, 64);
+        let ombre = differents(&image, &sans_sol);
+        assert!(ombre > 3000, "l'ombre au sol : {ombre} pixels");
+        v.set_ground_shadows(true);
+        // La matiere change l'image du bloc.
+        v.set_instance_material(bloc, Material { roughness: 1.0, specular: 0.0 });
+        let mat = rendre(&v, 64);
+        assert!(differents(&image, &mat) > 300, "brillant ou mat : {} pixels", differents(&image, &mat));
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        // Par-dessus : un repere ; un fantome (pas trace : son ombre disparait).
+        let dessus = pixel(&v, Vec3::new(-1.6, 0.0, 2.0));
+        v.set_markers(vec![Marker { position: [-1.6, 0.0, 2.0], size_px: 12.0, color: [0.0, 1.0, 0.0, 1.0], ..Default::default() }]);
+        let p = rendre(&v, 4).pixel(dessus.0, dessus.1);
+        assert!(p[1] > 200 && p[0] < 80, "le repere vert : {p:?}");
+        v.set_markers(vec![]);
+        let mut i = v.instance(t).unwrap();
+        i.style = Style::Ghost(0.4);
+        v.set_instance(t, i);
+        let fantome = rendre(&v, 64);
+        fantome.save_png(dossier.join("rendu_fantome.png")).unwrap();
+        let (x, y) = pixel(&v, Vec3::new(1.6, 0.0, 1.0));
+        assert_ne!(fantome.pixel(x, y), image.pixel(x, y), "le tube en fantome");
+        i.style = Style::Solid;
+        v.set_instance(t, i);
+        // La coupe : la matiere coupee, en aplat rouge (eclaire), au milieu du bloc.
+        v.set_section(Some(Plane { point: [0.0; 3], normal: [0.0, -1.0, 0.0], cap_color: Some([1.0, 0.0, 0.0, 1.0]) }));
+        let mut face = v.clone();
+        face.camera.orienter(StdView::Front);
+        face.cadrer(480.0 / 360.0);
+        let (x, y) = pixel(&face, Vec3::new(-1.6, 0.0, 1.0));
+        let p = rendre(&face, 16).pixel(x, y);
+        assert!(p[0] > 120 && p[1] < 60 && p[2] < 60, "la coupe en rouge : {p:?}");
+        v.set_section(None);
+        v.render_sheet(512).unwrap().save_png(dossier.join("rendu_planche.png")).unwrap();
     }
 }

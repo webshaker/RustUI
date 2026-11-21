@@ -1,0 +1,417 @@
+// Rendu de RustUI (RenderStyle::RayTraced) : lancer de rayons progressif.
+// Un compute shader ajoute des echantillons a une somme par pixel (couleurs
+// deja compressees, 0 a 1) ; une passe plein ecran l'affiche (somme / nombre).
+// Ciel en degrade, soleil etendu (ombres douces), deux rebonds, plastique a
+// rugosite ; sol a z = 0 qui ne recoit que les ombres.
+
+struct Rt {
+    // Du pixel (coordonnees normalisees, profondeur) a la scene.
+    inv_view_proj: mat4x4<f32>,
+    // La place dans la cible (pixels physiques) : x, y, largeur, hauteur.
+    viewport: vec4<f32>,
+    // Le fond (lineaire), la ou les rayons ne touchent rien.
+    fond: vec4<f32>,
+    // Coupe : normale (vers ce qui disparait), w = -dot(normale, point).
+    section: vec4<f32>,
+    // Couleur des coupes ; a < 0 : la couleur de la piece assombrie.
+    cap: vec4<f32>,
+    // Vers le soleil (xyz) ; w : cosinus de son demi-angle.
+    soleil: vec4<f32>,
+    // x : decalage des rayons ; y : force de l'ombre au sol ; z : eclairement du soleil ; w : ciel.
+    scene: vec4<f32>,
+    // x : echantillons deja faits ; y : a faire maintenant ; z : total apres ;
+    // w : 1 sol, 2 coupe, 4 cible sRGB.
+    compte: vec4<u32>,
+    // x : instances.
+    tailles: vec4<u32>,
+};
+
+struct Noeud {
+    min: vec3<f32>,
+    premier: u32,
+    max: vec3<f32>,
+    nombre: u32,
+};
+
+struct Sommet {
+    p: vec3<f32>,
+    couleur: u32,
+    n: vec3<f32>,
+    rien: u32,
+};
+
+struct Instance {
+    // De la scene au repere de l'objet.
+    inv: mat4x4<f32>,
+    teinte: vec4<f32>,
+    // x : rugosite ; y : speculaire ; z : surbrillance ; w : hors coupe.
+    materiau: vec4<f32>,
+    // x : premier noeud ; y : premier triangle ; z : premier sommet.
+    decalages: vec4<u32>,
+};
+
+@group(0) @binding(0) var<uniform> rt: Rt;
+@group(0) @binding(1) var<storage, read> noeuds: array<Noeud>;
+@group(0) @binding(2) var<storage, read> triangles: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> sommets: array<Sommet>;
+@group(0) @binding(4) var<storage, read> instances: array<Instance>;
+@group(0) @binding(5) var<storage, read> dessus: array<Noeud>;
+@group(0) @binding(6) var<storage, read_write> somme: array<f32>;
+
+const PI: f32 = 3.14159265;
+const SURBRILLANCE: vec3<f32> = vec3<f32>(1.0, 0.55, 0.1);
+
+fn lineaire(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
+}
+
+// Hasard : PCG.
+var<private> graine: u32;
+
+fn hasard() -> f32 {
+    graine = graine * 747796405u + 2891336453u;
+    var w = ((graine >> ((graine >> 28u) + 4u)) ^ graine) * 277803737u;
+    w = (w >> 22u) ^ w;
+    return f32(w) / 4294967296.0;
+}
+
+fn melanger(x: u32) -> u32 {
+    var v = x * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return (v >> 22u) ^ v;
+}
+
+// Une base autour de n.
+fn base(n: vec3<f32>) -> mat3x3<f32> {
+    let s = select(-1.0, 1.0, n.z >= 0.0);
+    let a = -1.0 / (s + n.z);
+    let b = n.x * n.y * a;
+    return mat3x3<f32>(vec3<f32>(1.0 + s * n.x * n.x * a, s * b, -s * n.x), vec3<f32>(b, s + n.y * n.y * a, -n.y), n);
+}
+
+fn cosinus_hemisphere(n: vec3<f32>) -> vec3<f32> {
+    let u = hasard();
+    let v = hasard();
+    let r = sqrt(u);
+    let phi = 2.0 * PI * v;
+    return base(n) * vec3<f32>(r * cos(phi), r * sin(phi), sqrt(max(0.0, 1.0 - u)));
+}
+
+// Une direction dans le cone de demi-angle de cosinus c autour de d.
+fn dans_le_cone(d: vec3<f32>, c: f32) -> vec3<f32> {
+    let u = hasard();
+    let v = hasard();
+    let z = 1.0 - u * (1.0 - c);
+    let r = sqrt(max(0.0, 1.0 - z * z));
+    let phi = 2.0 * PI * v;
+    return base(d) * vec3<f32>(r * cos(phi), r * sin(phi), z);
+}
+
+fn ciel(d: vec3<f32>) -> vec3<f32> {
+    let h = d.z;
+    if h < 0.0 {
+        return vec3<f32>(0.32, 0.31, 0.3) * rt.scene.w;
+    }
+    let zenith = vec3<f32>(0.42, 0.56, 0.85);
+    let horizon = vec3<f32>(0.9, 0.92, 0.95);
+    return mix(horizon, zenith, sqrt(h)) * rt.scene.w;
+}
+
+fn coupe(p: vec3<f32>, hors_coupe: f32) -> bool {
+    return (rt.compte.w & 2u) != 0u && hors_coupe < 0.5 && dot(rt.section.xyz, p) + rt.section.w > 0.0;
+}
+
+// Boite contre rayon (inverse de la direction) : distance d'entree, ou -1.
+fn boite(n: Noeud, o: vec3<f32>, inv: vec3<f32>, tmax: f32) -> f32 {
+    let t0 = (n.min - o) * inv;
+    let t1 = (n.max - o) * inv;
+    let a = min(t0, t1);
+    let b = max(t0, t1);
+    let entree = max(max(a.x, a.y), max(a.z, 0.0));
+    let sortie = min(min(b.x, b.y), min(b.z, tmax));
+    if entree <= sortie {
+        return entree;
+    }
+    return -1.0;
+}
+
+struct Touche {
+    t: f32,
+    instance: u32,
+    triangle: u32,
+    u: f32,
+    v: f32,
+};
+
+// Les triangles d'une instance. `ow`, `dw` : le rayon dans la scene (pour la coupe).
+fn dans_l_instance(k: u32, ow: vec3<f32>, dw: vec3<f32>, meilleur: ptr<function, Touche>, ombre: bool) -> bool {
+    let inst = instances[k];
+    let o = (inst.inv * vec4<f32>(ow, 1.0)).xyz;
+    let d = (inst.inv * vec4<f32>(dw, 0.0)).xyz;
+    let inv = 1.0 / d;
+    var pile: array<u32, 40>;
+    var haut = 1u;
+    pile[0] = inst.decalages.x;
+    var trouve = false;
+    loop {
+        if haut == 0u {
+            break;
+        }
+        haut = haut - 1u;
+        let n = noeuds[pile[haut]];
+        if boite(n, o, inv, (*meilleur).t) < 0.0 {
+            continue;
+        }
+        if n.nombre == 0u {
+            let a = inst.decalages.x + n.premier;
+            let ea = boite(noeuds[a], o, inv, (*meilleur).t);
+            let eb = boite(noeuds[a + 1u], o, inv, (*meilleur).t);
+            // Le plus proche en dernier : depile le premier.
+            if ea >= 0.0 && eb >= 0.0 {
+                if ea < eb {
+                    pile[haut] = a + 1u;
+                    pile[haut + 1u] = a;
+                } else {
+                    pile[haut] = a;
+                    pile[haut + 1u] = a + 1u;
+                }
+                haut = min(haut + 2u, 39u);
+            } else if ea >= 0.0 {
+                pile[haut] = a;
+                haut = haut + 1u;
+            } else if eb >= 0.0 {
+                pile[haut] = a + 1u;
+                haut = haut + 1u;
+            }
+            continue;
+        }
+        for (var j = 0u; j < n.nombre; j = j + 1u) {
+            let it = inst.decalages.y + n.premier + j;
+            let tri = triangles[it];
+            let p0 = sommets[inst.decalages.z + tri.x].p;
+            let p1 = sommets[inst.decalages.z + tri.y].p;
+            let p2 = sommets[inst.decalages.z + tri.z].p;
+            let e1 = p1 - p0;
+            let e2 = p2 - p0;
+            let q = cross(d, e2);
+            let det = dot(e1, q);
+            if abs(det) < 1e-20 {
+                continue;
+            }
+            let f = 1.0 / det;
+            let s = o - p0;
+            let u = f * dot(s, q);
+            if u < 0.0 || u > 1.0 {
+                continue;
+            }
+            let r = cross(s, e1);
+            let v = f * dot(d, r);
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = f * dot(e2, r);
+            if t <= rt.scene.x || t >= (*meilleur).t {
+                continue;
+            }
+            if coupe(ow + dw * t, inst.materiau.w) {
+                continue;
+            }
+            *meilleur = Touche(t, k, it, u, v);
+            trouve = true;
+            if ombre {
+                return true;
+            }
+        }
+    }
+    return trouve;
+}
+
+// Le plus proche le long du rayon (ou le premier, pour une ombre).
+fn lancer(o: vec3<f32>, d: vec3<f32>, tmax: f32, ombre: bool) -> Touche {
+    var meilleur = Touche(tmax, 0xffffffffu, 0u, 0.0, 0.0);
+    if rt.tailles.x == 0u {
+        return meilleur;
+    }
+    let inv = 1.0 / d;
+    var pile: array<u32, 32>;
+    var haut = 1u;
+    pile[0] = 0u;
+    loop {
+        if haut == 0u {
+            break;
+        }
+        haut = haut - 1u;
+        let n = dessus[pile[haut]];
+        if boite(n, o, inv, meilleur.t) < 0.0 {
+            continue;
+        }
+        if n.nombre == 0u {
+            pile[haut] = n.premier;
+            pile[haut + 1u] = n.premier + 1u;
+            haut = min(haut + 2u, 31u);
+            continue;
+        }
+        for (var j = 0u; j < n.nombre; j = j + 1u) {
+            if dans_l_instance(n.premier + j, o, d, &meilleur, ombre) && ombre {
+                return meilleur;
+            }
+        }
+    }
+    return meilleur;
+}
+
+fn cache(o: vec3<f32>, d: vec3<f32>) -> bool {
+    return lancer(o, d, 1e30, true).instance != 0xffffffffu;
+}
+
+// Microfacettes (GGX, Smith) : le terme speculaire pour l, normalise.
+fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, a: f32, f0: f32) -> f32 {
+    let h = normalize(v + l);
+    let nh = max(dot(n, h), 0.0);
+    let nv = max(dot(n, v), 1e-4);
+    let nl = max(dot(n, l), 1e-4);
+    let a2 = a * a;
+    let dd = nh * nh * (a2 - 1.0) + 1.0;
+    let dist = a2 / (PI * dd * dd);
+    let k = a * 0.5;
+    let g = (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+    let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+    return dist * g * f / (4.0 * nv * nl);
+}
+
+fn aces(x: vec3<f32>) -> vec3<f32> {
+    return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn deballer(c: u32) -> vec3<f32> {
+    return vec3<f32>(f32(c & 255u), f32((c >> 8u) & 255u), f32((c >> 16u) & 255u)) / 255.0;
+}
+
+// Un echantillon du pixel : la couleur deja compressee (0 a 1).
+fn echantillon(px: vec2<f32>) -> vec3<f32> {
+    let ndc = vec2<f32>(px.x / rt.viewport.z * 2.0 - 1.0, 1.0 - px.y / rt.viewport.w * 2.0);
+    let a = rt.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
+    let b = rt.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
+    var o = a.xyz / a.w;
+    var d = normalize(b.xyz / b.w - o);
+    var lumiere = vec3<f32>(0.0);
+    var poids = vec3<f32>(1.0);
+    let eps = rt.scene.x;
+    for (var rebond = 0; rebond < 3; rebond = rebond + 1) {
+        let t = lancer(o, d, 1e30, false);
+        // Le sol (premier rayon seulement) : il ne recoit que les ombres.
+        if rebond == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > 0.0 {
+            let ts = -o.z / d.z;
+            if ts < t.t {
+                let p = o + d * ts;
+                let z = vec3<f32>(0.0, 0.0, 1.0);
+                let ls = dans_le_cone(rt.soleil.xyz, rt.soleil.w);
+                let ws = rt.scene.z * max(ls.z, 0.0);
+                let soleil_vu = select(1.0, 0.0, cache(p + z * eps, ls));
+                let lc = cosinus_hemisphere(z);
+                let ciel_vu = select(1.0, 0.0, cache(p + z * eps, lc));
+                let wc = rt.scene.w * 1.2;
+                let part = (ws * soleil_vu + wc * ciel_vu) / max(ws + wc, 1e-6);
+                return rt.fond.rgb * mix(1.0, part, rt.scene.y);
+            }
+        }
+        if t.instance == 0xffffffffu {
+            if rebond == 0 {
+                return rt.fond.rgb;
+            }
+            lumiere = lumiere + poids * ciel(d);
+            break;
+        }
+        let inst = instances[t.instance];
+        let tri = triangles[t.triangle];
+        let s0 = sommets[inst.decalages.z + tri.x];
+        let s1 = sommets[inst.decalages.z + tri.y];
+        let s2 = sommets[inst.decalages.z + tri.z];
+        let w = 1.0 - t.u - t.v;
+        // Vers la scene : la transposee de l'inverse.
+        let m = mat3x3<f32>(inst.inv[0].xyz, inst.inv[1].xyz, inst.inv[2].xyz);
+        let ng = normalize(cross(s1.p - s0.p, s2.p - s0.p) * m);
+        var n = s0.n * w + s1.n * t.u + s2.n * t.v;
+        if dot(n, n) < 1e-12 {
+            n = ng;
+        } else {
+            n = normalize(n * m);
+        }
+        var albedo = lineaire(deballer(s0.couleur) * w + deballer(s1.couleur) * t.u + deballer(s2.couleur) * t.v) * lineaire(inst.teinte.rgb);
+        if inst.materiau.z > 0.5 {
+            albedo = mix(albedo, lineaire(SURBRILLANCE), 0.45);
+        }
+        let p = o + d * t.t;
+        // Vu par l'arriere : a travers la coupe, la matiere coupee ; sinon la face retournee.
+        if dot(ng, d) > 0.0 {
+            n = -n;
+            if (rt.compte.w & 2u) != 0u && inst.materiau.w < 0.5 {
+                n = normalize(rt.section.xyz);
+                if rt.cap.a >= 0.0 {
+                    albedo = lineaire(rt.cap.rgb);
+                } else {
+                    albedo = albedo * 0.45;
+                }
+            }
+        }
+        if dot(n, -d) < 0.0 {
+            n = n - 2.0 * dot(n, -d) * -d;
+            n = normalize(n);
+        }
+        let v = -d;
+        let rugosite = clamp(inst.materiau.x, 0.03, 1.0);
+        let a = rugosite * rugosite;
+        let f0 = 0.08 * clamp(inst.materiau.y, 0.0, 1.0);
+        let po = p + n * eps;
+        // Le soleil.
+        let l = dans_le_cone(rt.soleil.xyz, rt.soleil.w);
+        let nl = dot(n, l);
+        if nl > 0.0 && !cache(po, l) {
+            let fv = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+            let brdf = albedo * (1.0 - fv) / PI + vec3<f32>(ggx(n, v, l, a, f0));
+            lumiere = lumiere + poids * brdf * rt.scene.z * nl;
+        }
+        // Le rebond : speculaire avec la probabilite de Fresnel, sinon diffus.
+        let fv = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+        if hasard() < fv {
+            // Une microfacette tiree autour de n (GGX).
+            let u1 = hasard();
+            let u2 = hasard();
+            let ct = sqrt((1.0 - u1) / (1.0 + (a * a - 1.0) * u1));
+            let st = sqrt(max(0.0, 1.0 - ct * ct));
+            let h = base(n) * vec3<f32>(st * cos(2.0 * PI * u2), st * sin(2.0 * PI * u2), ct);
+            d = reflect(-v, h);
+            if dot(d, n) <= 0.0 {
+                break;
+            }
+        } else {
+            d = cosinus_hemisphere(n);
+            poids = poids * albedo;
+        }
+        o = po;
+    }
+    return aces(lumiere);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
+    let l = u32(rt.viewport.z);
+    let h = u32(rt.viewport.w);
+    if id.x >= l || id.y >= h {
+        return;
+    }
+    let i = id.y * l + id.x;
+    var c = vec3<f32>(0.0);
+    for (var k = 0u; k < rt.compte.y; k = k + 1u) {
+        graine = melanger(i ^ melanger(rt.compte.x + k + 1u));
+        let px = vec2<f32>(f32(id.x) + hasard(), f32(id.y) + hasard());
+        c = c + echantillon(px);
+    }
+    if rt.compte.x > 0u {
+        c = c + vec3<f32>(somme[3u * i], somme[3u * i + 1u], somme[3u * i + 2u]);
+    }
+    somme[3u * i] = c.x;
+    somme[3u * i + 1u] = c.y;
+    somme[3u * i + 2u] = c.z;
+}
+

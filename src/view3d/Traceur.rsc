@@ -1,0 +1,451 @@
+//! Le rendu `RenderStyle::RayTraced` sur le GPU : lancer de rayons
+//! progressif par un compute shader (`rendu.wgsl`), sans dependance de plus.
+//!
+//! Chaque maillage a son arbre de boites (`Bvh`), construit sur le CPU une
+//! fois par version de sa geometrie ; les maillages d'une vue sont mis bout
+//! a bout dans trois tampons (reconstruits quand l'ensemble change). Un petit
+//! arbre au-dessus reunit les instances avec leur transform (refait a chaque
+//! changement : bouger une piece ne reconstruit pas son arbre). Les
+//! echantillons s'ajoutent dans une somme par pixel ; elle repart de zero
+//! quand la signature de la vue change (`View3d::signature_rt`).
+
+#[cfg(feature = "view3d")]
+use std::collections::HashMap;
+#[cfg(feature = "view3d")]
+use std::sync::atomic::Ordering;
+
+#[cfg(feature = "view3d")]
+use glam::{Mat4, Vec3};
+#[cfg(feature = "view3d")]
+use iced::widget::shader::wgpu;
+#[cfg(feature = "view3d")]
+use wgpu::util::DeviceExt;
+
+#[cfg(feature = "view3d")]
+use super::{Bvh, Geometrie, MeshId, NoeudGpu, Style, View3d};
+
+#[cfg(feature = "view3d")]
+const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu.wgsl"));
+#[cfg(feature = "view3d")]
+const SOURCE_AFFICHAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu_affichage.wgsl"));
+
+/// Echantillons par pixel a chaque image a l'ecran, et par envoi hors fenetre.
+#[cfg(feature = "view3d")]
+const PAR_IMAGE: u32 = 2;
+#[cfg(feature = "view3d")]
+const PAR_ENVOI: u32 = 4;
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct UniformeRt {
+    inv_view_proj: [[f32; 4]; 4],
+    viewport: [f32; 4],
+    fond: [f32; 4],
+    section: [f32; 4],
+    cap: [f32; 4],
+    soleil: [f32; 4],
+    scene: [f32; 4],
+    compte: [u32; 4],
+    tailles: [u32; 4],
+}
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct SommetRt {
+    p: [f32; 3],
+    couleur: u32,
+    n: [f32; 3],
+    rien: u32,
+}
+
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct InstanceRt {
+    inv: [[f32; 4]; 4],
+    teinte: [f32; 4],
+    materiau: [f32; 4],
+    decalages: [u32; 4],
+}
+
+/// Un maillage pret pour les rayons (sur le CPU).
+#[cfg(feature = "view3d")]
+struct MaillageRt {
+    version: u64,
+    version_couleurs: u64,
+    noeuds: Vec<NoeudGpu>,
+    /// Les triangles dans l'ordre des feuilles.
+    triangles: Vec<[u32; 4]>,
+    sommets: Vec<SommetRt>,
+    vu: u64,
+}
+
+/// Les maillages d'une vue, bout a bout sur le GPU.
+#[cfg(feature = "view3d")]
+struct SceneRt {
+    cle: Vec<(MeshId, u64, u64)>,
+    noeuds: wgpu::Buffer,
+    triangles: wgpu::Buffer,
+    sommets: wgpu::Buffer,
+    /// Premier noeud, premier triangle, premier sommet de chaque maillage.
+    decalages: HashMap<MeshId, [u32; 3]>,
+}
+
+/// L'etat d'une vue : sa scene, sa somme, ou en est l'accumulation.
+#[cfg(feature = "view3d")]
+struct VueRt {
+    scene: Option<SceneRt>,
+    uniforme: wgpu::Buffer,
+    somme: wgpu::Buffer,
+    taille: (u32, u32),
+    groupes: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
+    /// Garde vivants les tampons des groupes.
+    _instances: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    u: UniformeRt,
+    signature: u64,
+    /// Echantillons accumules, et a ajouter a cette image.
+    n: u32,
+    a_faire: u32,
+    vu: u64,
+}
+
+#[cfg(feature = "view3d")]
+fn tampon(device: &wgpu::Device, nom: &str, octets: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
+    // Jamais vide (un tampon de stockage lie doit avoir une taille).
+    let octets = if octets.is_empty() { &[0u8; 32][..] } else { octets };
+    device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(nom), contents: octets, usage })
+}
+
+#[cfg(feature = "view3d")]
+fn emballer(c: [f32; 4]) -> u32 {
+    let o = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+    o(c[0]) | (o(c[1]) << 8) | (o(c[2]) << 16) | (o(c[3]) << 24)
+}
+
+#[cfg(feature = "view3d")]
+pub(crate) class Traceur {
+    calcul: wgpu::ComputePipeline,
+    disposition_calcul: wgpu::BindGroupLayout,
+    affichage: wgpu::RenderPipeline,
+    disposition_affichage: wgpu::BindGroupLayout,
+    maillages: HashMap<(u64, MeshId), MaillageRt>,
+    vues: HashMap<u64, VueRt>,
+    image: u64,
+    limite: u64,
+    /// La cible encode le sRGB elle-meme.
+    srgb: bool,
+
+    /// `None` si la carte n'a pas ce qu'il faut (stockage, compute).
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Self> {
+        let limites = device.limits();
+        if limites.max_storage_buffers_per_shader_stage < 6 || limites.max_compute_invocations_per_workgroup < 64 || limites.max_compute_workgroups_per_dimension == 0 {
+            return None;
+        }
+        let stockage = |binding: u32, lecture: bool, visibilite: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: visibilite,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: lecture }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let uniforme = |visibilite: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: visibilite,
+            ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let c = wgpu::ShaderStages::COMPUTE;
+        let disposition_calcul = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view3d rendu"),
+            entries: &[uniforme(c), stockage(1, true, c), stockage(2, true, c), stockage(3, true, c), stockage(4, true, c), stockage(5, true, c), stockage(6, false, c)],
+        });
+        let f = wgpu::ShaderStages::FRAGMENT;
+        let disposition_affichage = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("view3d rendu affichage"), entries: &[uniforme(f), stockage(1, true, f)] });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu"), source: wgpu::ShaderSource::Wgsl(SOURCE.into()) });
+        let agencement = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d rendu"), bind_group_layouts: &[&disposition_calcul], push_constant_ranges: &[] });
+        let calcul = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d rendu"), layout: Some(&agencement), module: &module, entry_point: "cs_rendu" });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu affichage"), source: wgpu::ShaderSource::Wgsl(SOURCE_AFFICHAGE.into()) });
+        let agencement = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d rendu affichage"), bind_group_layouts: &[&disposition_affichage], push_constant_ranges: &[] });
+        let affichage = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d rendu affichage"),
+            layout: Some(&agencement),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_plein", buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: "fs_afficher", targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            multiview: None,
+        });
+        Some(Traceur {
+            calcul,
+            disposition_calcul,
+            affichage,
+            disposition_affichage,
+            maillages: HashMap::new(),
+            vues: HashMap::new(),
+            image: 0,
+            limite: limites.max_storage_buffer_binding_size as u64,
+            srgb: format.is_srgb(),
+        })
+    }
+
+    /// Les pieces tracees : pleines, opaques, non vides.
+    fn tracees(vue: &View3d) -> impl Iterator<Item = (&MeshId, &super::Maillage)> {
+        vue.maillages.iter().filter(|(_, m)| m.instance.style == Style::Solid && m.instance.color[3] >= 0.999 && !m.geometrie.indices.is_empty())
+    }
+
+    /// Prepare la vue `cle` pour cette image. Rend `false` quand il faut la
+    /// dessiner en `Shaded` (elle vient de changer : geste en cours, ou trop
+    /// grande pour la carte). `hors_ecran` : repartir de zero sans attendre
+    /// (les echantillons viennent ensuite par `lot`) ; sinon, publier le
+    /// compte dans `vue.rt_compteur`.
+    pub(crate) fn preparer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, viewport: [f32; 4], hors_ecran: bool) -> bool {
+        let srgb = self.srgb;
+        self.image += 1;
+        let image = self.image;
+        let (l, h) = (viewport[2].round().max(1.0) as u32, viewport[3].round().max(1.0) as u32);
+        let octets = l as u64 * h as u64 * 12;
+        if octets > self.limite {
+            vue.rt_compteur.store(u32::MAX, Ordering::Relaxed);
+            return false;
+        }
+
+        // Les maillages : arbre a chaque nouvelle geometrie, sommets a chaque nouvelle couleur.
+        for (id, m) in Self::tracees(vue) {
+            let k = (vue.id, *id);
+            let a_jour = self.maillages.get(&k).is_some_and(|r| r.version == m.version);
+            if !a_jour {
+                self.maillages.insert(k, Self::maillage(&m.geometrie, m.couleurs.as_deref().map(|c| c.as_slice()), m.version, m.version_couleurs));
+            }
+            let r = self.maillages.get_mut(&k).expect("maillage pret");
+            if r.version_couleurs != m.version_couleurs {
+                r.sommets = Self::sommets(&m.geometrie, m.couleurs.as_deref().map(|c| c.as_slice()));
+                r.version_couleurs = m.version_couleurs;
+            }
+            r.vu = image;
+        }
+
+        let signature = {
+            use std::hash::{Hash, Hasher};
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            (vue.signature_rt(), l, h, srgb).hash(&mut s);
+            s.finish()
+        };
+        let vrt = self.vues.entry(cle).or_insert_with(|| VueRt {
+            scene: None,
+            uniforme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu"), size: std::mem::size_of::<UniformeRt>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+            somme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: 12, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
+            taille: (0, 0),
+            groupes: None,
+            _instances: None,
+            u: bytemuck::Zeroable::zeroed(),
+            signature: signature.wrapping_add(1),
+            n: 0,
+            a_faire: 0,
+            vu: image,
+        });
+        vrt.vu = image;
+        let change = vrt.signature != signature;
+        if change || hors_ecran {
+            vrt.signature = signature;
+            vrt.n = 0;
+            vrt.a_faire = 0;
+            // La geometrie bout a bout, si l'ensemble a change.
+            let cle_scene: Vec<(MeshId, u64, u64)> = Self::tracees(vue).map(|(id, m)| (*id, m.version, m.version_couleurs)).collect();
+            if vrt.scene.as_ref().is_none_or(|s| s.cle != cle_scene) {
+                let (mut noeuds, mut triangles, mut sommets) = (vec![], vec![], vec![]);
+                let mut decalages = HashMap::new();
+                for (id, _, _) in &cle_scene {
+                    let r = &self.maillages[&(vue.id, *id)];
+                    decalages.insert(*id, [noeuds.len() as u32, triangles.len() as u32, sommets.len() as u32]);
+                    noeuds.extend_from_slice(&r.noeuds);
+                    triangles.extend_from_slice(&r.triangles);
+                    sommets.extend_from_slice(&r.sommets);
+                }
+                let s = wgpu::BufferUsages::STORAGE;
+                vrt.scene = Some(SceneRt {
+                    cle: cle_scene,
+                    noeuds: tampon(device, "view3d rendu noeuds", bytemuck::cast_slice(&noeuds), s),
+                    triangles: tampon(device, "view3d rendu triangles", bytemuck::cast_slice(&triangles), s),
+                    sommets: tampon(device, "view3d rendu sommets", bytemuck::cast_slice(&sommets), s),
+                    decalages,
+                });
+            }
+            let scene = vrt.scene.as_ref().expect("scene prete");
+            // Les instances et leur arbre.
+            let mut instances = vec![];
+            let mut boites = vec![];
+            for (id, m) in Self::tracees(vue) {
+                let i = &m.instance;
+                let modele = Mat4::from_cols_array_2d(&i.transform);
+                let (a, b) = (m.geometrie.min, m.geometrie.max);
+                let (mut mn, mut mx) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for k in 0..8 {
+                    let c = Vec3::new(if k & 1 == 0 { a.x } else { b.x }, if k & 2 == 0 { a.y } else { b.y }, if k & 4 == 0 { a.z } else { b.z });
+                    let p = modele.transform_point3(c);
+                    mn = mn.min(p);
+                    mx = mx.max(p);
+                }
+                boites.push((mn, mx));
+                let d = scene.decalages[id];
+                instances.push(InstanceRt {
+                    inv: modele.inverse().to_cols_array_2d(),
+                    teinte: i.color,
+                    materiau: [m.materiau.roughness, m.materiau.specular, if i.highlight { 1.0 } else { 0.0 }, if i.ignore_section { 1.0 } else { 0.0 }],
+                    decalages: [d[0], d[1], d[2], 0],
+                });
+            }
+            let arbre = Bvh::construire(&boites);
+            let instances: Vec<InstanceRt> = arbre.ordre.iter().map(|&k| instances[k as usize]).collect();
+            let s = wgpu::BufferUsages::STORAGE;
+            let tampon_instances = tampon(device, "view3d rendu instances", bytemuck::cast_slice(&instances), s);
+            let tampon_dessus = tampon(device, "view3d rendu instances arbre", bytemuck::cast_slice(&arbre.noeuds), s);
+            if vrt.taille != (l, h) {
+                vrt.somme = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: octets, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+                vrt.taille = (l, h);
+            }
+            let calcul = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("view3d rendu"),
+                layout: &self.disposition_calcul,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: vrt.uniforme.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: scene.noeuds.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: scene.triangles.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: scene.sommets.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: tampon_instances.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: tampon_dessus.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: vrt.somme.as_entire_binding() },
+                ],
+            });
+            let affichage = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("view3d rendu affichage"),
+                layout: &self.disposition_affichage,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: vrt.uniforme.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: vrt.somme.as_entire_binding() }],
+            });
+            vrt.groupes = Some((calcul, affichage));
+            vrt._instances = Some((tampon_instances, tampon_dessus));
+
+            // L'uniforme (les comptes a chaque image).
+            let camera = vue.camera;
+            let (centre, rayon) = vue.sphere();
+            let vue_proj = camera.projection(viewport[2] / viewport[3].max(1.0), centre, rayon) * camera.vue();
+            let lin = |c: f32| c.clamp(0.0, 1.0).powf(2.2);
+            let (section, cap, coupe) = match vue.coupe {
+                Some(p) => {
+                    let n = Vec3::from(p.normal).normalize_or_zero();
+                    ([n.x, n.y, n.z, -n.dot(Vec3::from(p.point))], p.cap_color.unwrap_or([0.0, 0.0, 0.0, -1.0]), n != Vec3::ZERO)
+                }
+                None => ([0.0; 4], [0.0; 4], false),
+            };
+            // Le soleil : derriere l'epaule gauche de l'observateur, a 50 degres
+            // au-dessus de l'horizon (les ombres tombent en arriere, a droite).
+            let plat = |v: Vec3| Vec3::new(v.x, v.y, 0.0).normalize_or_zero();
+            let mut horizontal = plat(-camera.avant()) * 0.55 + plat(-camera.droite()) * 0.85;
+            if horizontal.length_squared() < 1e-6 {
+                horizontal = plat(-camera.haut()) * 0.55 + plat(-camera.droite()) * 0.85;
+            }
+            let (e, ze) = (50f32.to_radians().cos(), 50f32.to_radians().sin());
+            let horizontal = if horizontal.normalize_or_zero() == Vec3::ZERO { Vec3::X } else { horizontal.normalize() };
+            let soleil = (horizontal * e + Vec3::Z * ze).normalize();
+            let diagonale = vue.boite().map(|(a, b)| (b - a).length()).unwrap_or(rayon * 2.0).max(1e-6);
+            let drapeaux = (vue.sol as u32) | ((coupe as u32) << 1) | ((srgb as u32) << 2);
+            vrt.u = UniformeRt {
+                inv_view_proj: vue_proj.inverse().to_cols_array_2d(),
+                viewport: [viewport[0], viewport[1], l as f32, h as f32],
+                fond: [lin(vue.fond[0]), lin(vue.fond[1]), lin(vue.fond[2]), 1.0],
+                section,
+                cap,
+                soleil: [soleil.x, soleil.y, soleil.z, 2.5f32.to_radians().cos()],
+                scene: [diagonale * 2e-5, 0.85, 2.8, 0.9],
+                compte: [0, 0, 0, drapeaux],
+                tailles: [instances.len() as u32, 0, 0, 0],
+            };
+        }
+        // Pendant un geste (la vue vient de changer) : Shaded, sans rien lancer.
+        if change && !hors_ecran {
+            vue.rt_compteur.store(0, Ordering::Relaxed);
+            queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
+            return false;
+        }
+        if !hors_ecran {
+            vrt.a_faire = PAR_IMAGE.min(vue.rt_max.saturating_sub(vrt.n));
+            vrt.u.compte = [vrt.n, vrt.a_faire, vrt.n + vrt.a_faire, vrt.u.compte[3]];
+            vrt.n += vrt.a_faire;
+            vue.rt_compteur.store(vrt.n, Ordering::Relaxed);
+        }
+        queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
+
+        // Oublie ce qui n'a pas servi depuis longtemps.
+        self.maillages.retain(|_, r| image - r.vu < 600);
+        self.vues.retain(|_, v| image - v.vu < 600);
+        true
+    }
+
+    /// Hors fenetre : `k` echantillons de plus au prochain `lancer` (0 : aucun,
+    /// l'affichage de ce qui est accumule). Rend le total.
+    pub(crate) fn lot(&mut self, queue: &wgpu::Queue, cle: u64, k: u32) -> u32 {
+        let Some(v) = self.vues.get_mut(&cle) else { return 0 };
+        v.a_faire = k;
+        v.u.compte = [v.n, k, v.n + k, v.u.compte[3]];
+        v.n += k;
+        queue.write_buffer(&v.uniforme, 0, bytemuck::bytes_of(&v.u));
+        v.n
+    }
+
+    pub(crate) fn par_envoi() -> u32 {
+        PAR_ENVOI
+    }
+
+    /// Ajoute les echantillons prevus a la somme de la vue `cle`.
+    pub(crate) fn lancer(&self, encodeur: &mut wgpu::CommandEncoder, cle: u64) {
+        let Some(v) = self.vues.get(&cle) else { return };
+        let Some((groupe, _)) = &v.groupes else { return };
+        if v.a_faire == 0 {
+            return;
+        }
+        let mut passe = encodeur.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view3d rendu"), timestamp_writes: None });
+        passe.set_pipeline(&self.calcul);
+        passe.set_bind_group(0, groupe, &[]);
+        passe.dispatch_workgroups(v.taille.0.div_ceil(8), v.taille.1.div_ceil(8), 1);
+    }
+
+    /// Affiche la moyenne sur la place de la vue `cle` (viewport et rognage deja poses).
+    pub(crate) fn afficher<'p>(&'p self, passe: &mut wgpu::RenderPass<'p>, cle: u64) {
+        let Some(v) = self.vues.get(&cle) else { return };
+        let Some((_, groupe)) = &v.groupes else { return };
+        passe.set_pipeline(&self.affichage);
+        passe.set_bind_group(0, groupe, &[]);
+        passe.draw(0..3, 0..1);
+    }
+
+    /// L'arbre, les triangles (dans l'ordre des feuilles) et les sommets d'un maillage.
+    fn maillage(g: &Geometrie, couleurs: Option<&[[f32; 4]]>, version: u64, version_couleurs: u64) -> MaillageRt {
+        let p = |i: u32| Vec3::from(g.positions[i as usize]);
+        let boites: Vec<(Vec3, Vec3)> = g
+            .indices
+            .chunks_exact(3)
+            .map(|t| {
+                let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+                (a.min(b).min(c), a.max(b).max(c))
+            })
+            .collect();
+        let arbre = Bvh::construire(&boites);
+        let triangles = arbre.ordre.iter().map(|&k| {
+            let t = &g.indices[3 * k as usize..3 * k as usize + 3];
+            [t[0], t[1], t[2], 0]
+        });
+        MaillageRt { version, version_couleurs, noeuds: arbre.noeuds, triangles: triangles.collect(), sommets: Self::sommets(g, couleurs), vu: 0 }
+    }
+
+    fn sommets(g: &Geometrie, couleurs: Option<&[[f32; 4]]>) -> Vec<SommetRt> {
+        (0..g.positions.len())
+            .map(|i| SommetRt {
+                p: g.positions[i],
+                couleur: emballer(couleurs.map(|c| c[i]).unwrap_or([1.0; 4])),
+                n: g.normales.as_ref().map(|n| n[i]).unwrap_or([0.0; 3]),
+                rien: 0,
+            })
+            .collect()
+    }
+}

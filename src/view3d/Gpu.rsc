@@ -171,8 +171,9 @@ struct MaillageGpu {
 
 #[cfg(feature = "view3d")]
 enum Appel {
-    /// `croquis` : avec le pipeline des faces du croquis (deux cibles).
-    Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, croquis: bool, instance: u32 },
+    /// `croquis` : avec le pipeline des faces du croquis (deux cibles) ;
+    /// `profondeur` : la profondeur seule (rendu : l'image vient du traceur).
+    Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, croquis: bool, profondeur: bool, instance: u32 },
     Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
     Traits { premier: u32, sommets: u32, instance: u32 },
     Reperes { sommets: u32 },
@@ -193,6 +194,9 @@ struct Cible {
     /// Rendu croquis : les faces opaques (premiere passe, avec les
     /// normales), avant les contours puis `appels`.
     croquis: Option<Vec<Appel>>,
+    /// Rendu (lancer de rayons) : les faces opaques, pour la profondeur
+    /// seule, avant `appels` (par-dessus l'image du traceur).
+    rendu: Option<Vec<Appel>>,
     /// Ou dessiner, en pixels physiques (x, y, largeur, hauteur).
     viewport: [f32; 4],
     vu: u64,
@@ -216,6 +220,10 @@ pub(crate) class Gpu {
     contours: wgpu::RenderPipeline,
     disposition_croquis: wgpu::BindGroupLayout,
     textures_croquis: Option<Croquis>,
+    profondeur_seule: wgpu::RenderPipeline,
+    traceur: Option<super::Traceur>,
+    /// Le GPU du rendu hors fenetre (son accumulation ne s'affiche pas).
+    hors_ecran: bool,
 
     pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
@@ -321,6 +329,27 @@ pub(crate) class Gpu {
             }),
             multiview: None,
         });
+        // Le rendu : la profondeur des faces opaques, sans couleur (l'image vient du traceur).
+        let profondeur_seule = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d profondeur seule"),
+            layout: Some(&agencement),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_face", buffers: &faces_tampons },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::GreaterEqual,
+                stencil: Default::default(),
+                bias: sans_biais,
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_face",
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() })],
+            }),
+            multiview: None,
+        });
         let disposition_croquis = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view3d croquis"),
             entries: &[
@@ -358,6 +387,9 @@ pub(crate) class Gpu {
             contours,
             disposition_croquis,
             textures_croquis: None,
+            profondeur_seule,
+            traceur: super::Traceur::new(device, format),
+            hors_ecran: false,
             srgb: format.is_srgb(),
             disposition,
             faces,
@@ -446,6 +478,15 @@ pub(crate) class Gpu {
 
         // Les instances et les appels.
         let croquis = vue.style_rendu == super::RenderStyle::Sketch;
+        // Le rendu : trace a cette image (sinon, pendant un geste, Shaded).
+        let rendu = vue.style_rendu == super::RenderStyle::RayTraced
+            && match &mut self.traceur {
+                Some(t) => t.preparer(device, queue, vue, cle, viewport, self.hors_ecran),
+                None => {
+                    vue.rt_compteur.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }
+            };
         let camera = vue.camera;
         let oeil = camera.oeil();
         let mut instances: Vec<InstanceGpu> = vec![];
@@ -478,7 +519,7 @@ pub(crate) class Gpu {
                 let loin = (centre - oeil).length();
                 for (n, mc) in g.morceaux.iter().enumerate() {
                     if mc.opaques.is_some() {
-                        let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, croquis: croquis && !tout_translucide, instance: faces };
+                        let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, croquis: croquis && !tout_translucide, profondeur: rendu && !tout_translucide, instance: faces };
                         if tout_translucide {
                             translucides.push((loin, appel));
                         } else {
@@ -486,13 +527,14 @@ pub(crate) class Gpu {
                         }
                     }
                     if mc.translucides.is_some() {
-                        translucides.push((loin, Appel::Faces { maillage: k, morceau: n, translucides: true, passe_translucide: true, croquis: false, instance: faces }));
+                        translucides.push((loin, Appel::Faces { maillage: k, morceau: n, translucides: true, passe_translucide: true, croquis: false, profondeur: false, instance: faces }));
                     }
                 }
             }
             if let Some(a) = &g.aretes {
-                // En croquis, les contours tracent deja les aretes vives des pieces pleines.
-                let aretes_vives = i.edges && !(croquis && i.style == Style::Solid && i.color[3] >= 0.999);
+                // En croquis, les contours tracent deja les aretes vives des pieces
+                // pleines ; en rendu, elles sont dans l'image.
+                let aretes_vives = i.edges && !((croquis || rendu) && i.style == Style::Solid && i.color[3] >= 0.999);
                 let sommets = if i.style == Style::Wire { a.toutes } else if aretes_vives { a.vives } else { 0 };
                 if sommets > 0 {
                     traits.push(Appel::Aretes { maillage: k, sommets, instance: aretes });
@@ -527,7 +569,13 @@ pub(crate) class Gpu {
         }
         translucides.sort_by(|a, b| b.0.total_cmp(&a.0));
         // En croquis, les opaques font leur propre passe (avec les normales).
-        let (mut appels, premiers) = if croquis { (vec![], Some(opaques)) } else { (opaques, None) };
+        let (mut appels, premiers, profondeurs) = if croquis {
+            (vec![], Some(opaques), None)
+        } else if rendu {
+            (vec![], None, Some(opaques))
+        } else {
+            (opaques, None, None)
+        };
         appels.extend(traits);
         appels.extend(translucides.into_iter().map(|(_, a)| a));
 
@@ -636,7 +684,7 @@ pub(crate) class Gpu {
                 layout: &self.disposition,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforme.as_entire_binding() }],
             });
-            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, viewport, vu: image });
+            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, rendu: None, viewport, vu: image });
         }
         let cible = self.cibles.get_mut(&cle).expect("cible creee");
         queue.write_buffer(&cible.uniforme, 0, bytemuck::bytes_of(&u));
@@ -654,6 +702,7 @@ pub(crate) class Gpu {
         });
         cible.appels = appels;
         cible.croquis = premiers;
+        cible.rendu = profondeurs;
         cible.viewport = viewport;
         cible.vu = image;
 
@@ -676,6 +725,37 @@ pub(crate) class Gpu {
             passe.set_viewport(x, y, l, h, 0.0, 1.0);
             passe.set_scissor_rect(rognage[0], rognage[1], rognage[2], rognage[3]);
         };
+        // Rendu : les echantillons de cette image, l'image du traceur, puis par-dessus
+        // (sur la profondeur des faces opaques) fantomes, traits, reperes.
+        if let (Some(profondeurs), Some(t)) = (&c.rendu, &self.traceur) {
+            t.lancer(encodeur, cle);
+            {
+                let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("view3d rendu"),
+                    color_attachments: &[couleur(charge_ou_efface)],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                placer(&mut passe);
+                t.afficher(&mut passe, cle);
+            }
+            let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("view3d rendu dessus"),
+                color_attachments: &[couleur(wgpu::LoadOp::Load)],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: profondeur,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            placer(&mut passe);
+            self.dessiner(&mut passe, c, profondeurs);
+            self.dessiner(&mut passe, c, &c.appels);
+            return;
+        }
         // Croquis : les faces opaques (et leurs normales), les contours et le
         // papier, puis le reste sur la profondeur gardee.
         if let (Some(premiers), Some(t)) = (&c.croquis, &self.textures_croquis) {
@@ -746,10 +826,12 @@ pub(crate) class Gpu {
         passe.set_bind_group(0, &c.groupe, &[]);
         for appel in appels {
             match appel {
-                Appel::Faces { maillage, morceau, translucides, passe_translucide, croquis, instance } => {
+                Appel::Faces { maillage, morceau, translucides, passe_translucide, croquis, profondeur, instance } => {
                     let Some(mc) = self.maillages.get(maillage).and_then(|g| g.morceaux.get(*morceau)) else { continue };
                     let Some((indices, n)) = (if *translucides { &mc.translucides } else { &mc.opaques }) else { continue };
-                    passe.set_pipeline(if *croquis {
+                    passe.set_pipeline(if *profondeur {
+                        &self.profondeur_seule
+                    } else if *croquis {
                         &self.faces_croquis
                     } else if *passe_translucide {
                         &self.translucides
@@ -796,7 +878,8 @@ pub(crate) class Gpu {
     }
 
     /// Dessine `vue` hors fenetre, avec un peripherique a soi (cree une fois).
-    pub(crate) fn hors_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Result<Image, String> {
+    /// `echantillons` : par pixel, en `RenderStyle::RayTraced`.
+    pub(crate) fn hors_ecran(vue: &View3d, largeur: u32, hauteur: u32, echantillons: u32) -> Result<Image, String> {
         type Materiel = Mutex<(wgpu::Device, wgpu::Queue, Gpu)>;
         static MATERIEL: OnceLock<Result<Materiel, String>> = OnceLock::new();
         let materiel = MATERIEL.get_or_init(|| {
@@ -812,7 +895,8 @@ pub(crate) class Gpu {
                 None,
             ))
             .map_err(|e| format!("view3d : {e}"))?;
-            let gpu = Gpu::new(&device, FORMAT_IMAGE);
+            let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+            gpu.hors_ecran = true;
             Ok(Mutex::new((device, queue, gpu)))
         });
         let materiel = materiel.as_ref().map_err(|e| e.clone())?;
@@ -833,6 +917,22 @@ pub(crate) class Gpu {
         gpu.profondeur(device, largeur, hauteur);
         let cle = u64::MAX - vue.id;
         gpu.preparer(device, queue, vue, cle, [0.0, 0.0, largeur as f32, hauteur as f32], 1.0);
+        // Rendu : les echantillons par envois (un envoi trop long ferait
+        // abandonner le pilote), puis l'affichage de leur moyenne.
+        if gpu.cibles.get(&cle).is_some_and(|c| c.rendu.is_some())
+            && let Some(t) = gpu.traceur.as_mut()
+        {
+            let mut n = 0;
+            while n < echantillons {
+                let k = super::Traceur::par_envoi().min(echantillons - n);
+                n = t.lot(queue, cle, k);
+                let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu") });
+                t.lancer(&mut e, cle);
+                queue.submit([e.finish()]);
+                device.poll(wgpu::Maintain::Wait);
+            }
+            t.lot(queue, cle, 0);
+        }
         let lin = |c: f32| c.clamp(0.0, 1.0).powf(2.2) as f64;
         let f = vue.fond_effectif();
         let fond = wgpu::Color { r: lin(f[0]), g: lin(f[1]), b: lin(f[2]), a: f[3] as f64 };
@@ -849,7 +949,7 @@ pub(crate) class Gpu {
         gpu.passe(&mut encodeur, &cible, cle, [0, 0, largeur, hauteur], Some(fond));
         // Une scene vide n'a pas de passe : le fond seul.
         // (En croquis, la passe des contours a deja mis le papier.)
-        if gpu.cibles.get(&cle).is_none_or(|c| c.instances.is_none() && c.croquis.is_none()) {
+        if gpu.cibles.get(&cle).is_none_or(|c| c.instances.is_none() && c.croquis.is_none() && c.rendu.is_none()) {
             encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("view3d fond"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
