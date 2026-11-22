@@ -159,8 +159,10 @@ struct VueRt {
 
 #[cfg(feature = "view3d")]
 fn tampon(device: &wgpu::Device, nom: &str, octets: &[u8], usage: wgpu::BufferUsages) -> wgpu::Buffer {
-    // Jamais vide (un tampon de stockage lie doit avoir une taille).
-    let octets = if octets.is_empty() { &[0u8; 32][..] } else { octets };
+    // Jamais vide, et au moins un element de chaque sorte (un tampon de
+    // stockage lie doit contenir un element du tableau du shader : une
+    // instance fait 112 octets ; scene sans piece tracee).
+    let octets = if octets.is_empty() { &[0u8; 256][..] } else { octets };
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(nom), contents: octets, usage })
 }
 

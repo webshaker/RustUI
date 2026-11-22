@@ -2300,6 +2300,19 @@ mod tests {
         assert_eq!(images[0][2].0, 0, "sans : Shaded pendant le geste");
         assert!(images[1][2].0 > 0, "avec : des echantillons pendant le geste");
         assert_ne!(images[0][2].2.as_ref().unwrap().rgba, images[1][2].2.as_ref().unwrap().rgba);
+
+        // Option mise avant le premier affichage, rien a tracer (scene vide,
+        // puis un seul fantome), puis une piece : pas d'erreur de la carte.
+        let mut v = View3d::new();
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_raytrace_during_gestures(true);
+        super::super::gpu::mesurer_un_geste(&v, 200, 150, &cameras, &|_| false).unwrap();
+        let f = v.add_mesh(cube());
+        v.set_instance(f, Instance { style: Style::Ghost(0.3), ..Default::default() });
+        super::super::gpu::mesurer_un_geste(&v, 200, 150, &cameras, &|_| false).unwrap();
+        v.set_instance(f, Instance::default());
+        let i = super::super::gpu::mesurer_un_geste(&v, 200, 150, &cameras, &|_| false).unwrap();
+        assert!(i[2].0 > 0);
     }
 
     /// La sphere de 250 000 triangles des mesures (rayon 2, posee sur z = 0).
