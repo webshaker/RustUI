@@ -70,7 +70,8 @@ pub use theme::colors;
 pub use widgets::{context_menu, layer, menu, modal, separator, tree};
 
 pub use colors::*;
-pub use menu::{Menu, MenuItem, menu_bar, menu_dropdown, menu_dropdown_sub};
+pub use menu::{BarButton, Menu, MenuItem, menu_bar, menu_bar_with_buttons, menu_dropdown, menu_dropdown_sub};
+pub use widgets::MenuIcon;
 pub use modal::{cancel_confirm, error, field, title};
 pub use separator::{horizontal_separator, vertical_separator};
 #[cfg(feature = "canvas")]
@@ -82,7 +83,7 @@ pub use application::{AppResult, AppWindow, Application, exit, new_app};
 
 // Application decrite par ecrans : fenetre, ecrans, decoupages, panneaux remplis
 // par des fonctions, actions qui modifient directement les donnees.
-pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, Input, MenuBar, MenuBuilder, Panel, Screen, Splitter, SubMenu, Text, Window};
+pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, Input, MenuBar, MenuBuilder, MenuButton, Panel, Screen, Splitter, SubMenu, Text, Window};
 pub use screens::{copy_to_clipboard, open_file, quit, save_file, show_screen};
 
 // Discussion avec une IA (option `ia`) : `Panel::add_chat`.

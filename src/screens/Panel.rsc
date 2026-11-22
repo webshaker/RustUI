@@ -778,16 +778,47 @@ pub class Group<'a, D> {
 /// La barre de menus en cours de remplissage.
 pub class MenuBar<'a, D> {
     pub(crate) menus: Vec<crate::Menu<Msg>>,
+    pub(crate) buttons: Vec<crate::BarButton<Msg>>,
     pub(crate) actions: &'a Actions<D>,
 
     pub(crate) fn new(actions: &'a Actions<D>) -> Self {
-        Self { menus: vec![], actions }
+        Self { menus: vec![], buttons: vec![], actions }
     }
 
     /// Un menu de la barre ; on y ajoute ses entrees a la suite.
     pub fn menu(&mut self, label: impl Into<std::borrow::Cow<'static, str>>) -> MenuBuilder<'_, 'a, D> {
         self.menus.push(crate::Menu::new(label, vec![]));
         MenuBuilder { bar: self }
+    }
+
+    /// Un bouton-icone, apres le dernier menu (a la suite des autres boutons),
+    /// de la hauteur des titres de menus ; grise quand `enabled` est faux.
+    /// `.active(..)` le surligne, `.tooltip(..)` lui donne une infobulle.
+    pub fn button(&mut self, icon: crate::MenuIcon, enabled: bool, action: impl Fn(&mut D) + 'static) -> MenuButton<'_, 'a, D> {
+        let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
+        self.buttons.push(crate::BarButton::when(icon, enabled, Msg::Action(i)));
+        MenuButton { bar: self }
+    }
+}
+
+/// Le dernier bouton-icone ajoute a la barre de menus.
+pub class MenuButton<'b, 'a, D> {
+    pub(crate) bar: &'b mut MenuBar<'a, D>,
+
+    fn dernier(&mut self) -> &mut crate::BarButton<Msg> {
+        self.bar.buttons.last_mut().unwrap()
+    }
+
+    /// Surligne quand `active` est vrai (lecture en cours, par exemple).
+    pub fn active(mut self, active: bool) -> Self {
+        self.dernier().active = active;
+        self
+    }
+
+    /// Une infobulle, sous le bouton.
+    pub fn tooltip(mut self, text: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        self.dernier().tooltip = Some(text.into());
+        self
     }
 }
 

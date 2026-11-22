@@ -34,10 +34,12 @@
 use std::borrow::Cow;
 
 use iced::widget::container::Style;
-use iced::widget::{Space, button, column, container, mouse_area, row, text};
+use iced::widget::{Space, button, column, container, mouse_area, row, text, tooltip};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 use crate::colors::*;
 use crate::separator::horizontal_separator;
+
+import { Icone, MenuIcon } from "./Icone.rsc";
 
 /// Hauteur de la barre : padding 4 + bouton (5 + texte 14 + 5) + 4 + separateur.
 const HAUTEUR_BARRE: f32 = 36.0;
@@ -120,6 +122,71 @@ pub class Menu<Message> {
     }
 }
 
+/// Un bouton-icone de la barre, apres le dernier menu (lecteur : arret,
+/// lecture, pause).
+pub class BarButton<Message> {
+    pub icon: MenuIcon,
+    /// `None` : le bouton est grise, sans action.
+    pub message: Option<Message>,
+    /// Surligne (lecture en cours, par exemple).
+    pub active: bool,
+    /// Infobulle, sous le bouton.
+    pub tooltip: Option<Cow<'static, str>>,
+
+    pub fn new(icon: MenuIcon, message: Message) -> Self {
+        Self { icon, message: Some(message), active: false, tooltip: None }
+    }
+
+    /// Actif seulement si la condition tient, grise sinon.
+    pub fn when(icon: MenuIcon, condition: bool, message: Message) -> Self {
+        Self { icon, message: condition.then_some(message), active: false, tooltip: None }
+    }
+
+    /// Surligne quand `active` est vrai.
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+
+    /// Une infobulle.
+    pub fn tooltip(mut self, texte: impl Into<Cow<'static, str>>) -> Self {
+        self.tooltip = Some(texte.into());
+        self
+    }
+}
+
+/// Le bouton d'un `BarButton` : meme hauteur que les titres de menus.
+fn icon_button<'a, Message: Clone + 'a>(b: &BarButton<Message>) -> Element<'a, Message> {
+    let (actif, allume) = (b.message.is_some(), b.active);
+    let mut bouton = button(Icone::new(b.icon)).padding([5, 6]).style(move |_theme, statut| {
+        let fond = match statut {
+            _ if allume => MENU_BG_OPEN,
+            button::Status::Hovered if actif => MENU_BG_HOVER,
+            _ => Color::TRANSPARENT,
+        };
+        // Actif l'emporte sur grise : la lecture en cours reste visible meme
+        // si relancer la lecture n'a pas de sens.
+        let encre = match (actif, allume) {
+            (_, true) => GREEN,
+            (false, false) => TEXT_MUTED,
+            (true, false) => Color::WHITE,
+        };
+        button::Style { background: Some(fond.into()), text_color: encre, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }
+    });
+    if let Some(m) = b.message.clone() {
+        bouton = bouton.on_press(m);
+    }
+    match &b.tooltip {
+        Some(t) => {
+            let bulle = container(text(t.to_string()).size(12))
+                .padding(6)
+                .style(|_| Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() });
+            tooltip(bouton, bulle, tooltip::Position::Bottom).into()
+        }
+        None => bouton.into(),
+    }
+}
+
 /// Le decalage horizontal du deroulant du menu `i`.
 fn decalage<Message>(menus: &[Menu<Message>], i: usize) -> f32 {
     // 4 : le padding de la barre. 2 : l'espacement entre boutons.
@@ -162,12 +229,29 @@ pub fn menu_bar<'a, Message: Clone + 'a>(
     ouvert: Option<usize>,
     basculer: impl Fn(usize) -> Message,
 ) -> Element<'a, Message> {
-    let barre = row(menus
+    menu_bar_with_buttons(menus, &[], ouvert, basculer)
+}
+
+/// Comme `menu_bar`, suivie de boutons-icones apres le dernier menu. Les
+/// deroulants ne bougent pas : les boutons viennent apres les menus.
+pub fn menu_bar_with_buttons<'a, Message: Clone + 'a>(
+    menus: &[Menu<Message>],
+    buttons: &[BarButton<Message>],
+    ouvert: Option<usize>,
+    basculer: impl Fn(usize) -> Message,
+) -> Element<'a, Message> {
+    let mut barre = row(menus
         .iter()
         .enumerate()
         .map(|(i, m)| bar_button(m.label.to_string(), ouvert == Some(i), basculer(i))))
     .spacing(2)
     .padding(4);
+    if !buttons.is_empty() {
+        barre = barre.push(Space::with_width(8));
+        for b in buttons {
+            barre = barre.push(icon_button(b));
+        }
+    }
 
     column![
         container(barre).width(Length::Fill).style(|_| Style {

@@ -575,15 +575,15 @@ impl<D: 'static> Moteur<D> {
         self.decoupages.borrow_mut().clear();
         let (id, ecran) = &self.fenetre.ecrans[self.ecran()];
         let (id, ecran): (&str, _) = (id, ecran.borrow());
-        let mut menus = vec![];
+        let (mut menus, mut boutons) = (vec![], vec![]);
         if let Some(f) = &ecran.menu {
             let mut barre = MenuBar::new(&self.actions);
             f(id, &mut barre, &self.doc);
-            menus = barre.menus;
+            (menus, boutons) = (barre.menus, barre.buttons);
         }
         let mut page = column![];
-        if !menus.is_empty() {
-            page = page.push(crate::menu_bar(&menus, self.menu_ouvert, Msg::OpenMenu));
+        if !menus.is_empty() || !boutons.is_empty() {
+            page = page.push(crate::menu_bar_with_buttons(&menus, &boutons, self.menu_ouvert, Msg::OpenMenu));
         }
         if let Some(f) = &ecran.toolbar {
             let mut p = Panel::new(&self.actions, true);
@@ -1095,7 +1095,7 @@ mod tests {
     /// Un moteur a menu contextuel, et les messages qu'emettent les
     /// evenements souris envoyes a son affichage (800 x 600).
     #[cfg(feature = "testing")]
-    fn souris(m: &Moteur<DocMenu>, evenements: &[(iced::Point, iced::mouse::Event)]) -> Vec<Msg> {
+    fn souris<D: 'static>(m: &Moteur<D>, evenements: &[(iced::Point, iced::mouse::Event)]) -> Vec<Msg> {
         use iced::advanced::{Shell, clipboard, layout, widget::Tree};
         use iced::{Event, Rectangle, Size, mouse};
         let renderer = crate::testing::capture::moteur();
@@ -1146,7 +1146,7 @@ mod tests {
         };
         let ouvrir = |m: &mut Moteur<DocMenu>, p: Point| {
             // La souris passe en `p`, puis l'application ouvre le menu (son clic droit).
-            let s = souris(m, &[(p, Souris::CursorMoved { position: p })]);
+            let s = souris(&*m, &[(p, Souris::CursorMoved { position: p })]);
             assert!(s.is_empty(), "{s:?}");
             m.doc.ouvert = true;
             let _ = m.mise_a_jour(Msg::Rien);
@@ -1205,5 +1205,86 @@ mod tests {
         assert_eq!((m.doc.ouvert, m.doc.fermetures, m.doc.echap), (false, 4, 0));
         let _ = m.mise_a_jour(echap());
         assert_eq!(m.doc.echap, 1);
+    }
+
+    #[derive(Default)]
+    struct DocLecteur {
+        lecture: bool,
+        arrets: u32,
+        actions: u32,
+    }
+
+    /// Les boutons-icones apres le dernier menu : a la suite, de la hauteur
+    /// des titres ; un clic lance l'action (par `around_actions`), un bouton
+    /// grise ne fait rien.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn boutons_icones_apres_le_dernier_menu() {
+        use crate::{BarButton, Menu, MenuIcon};
+        use iced::Point;
+        use iced::mouse::{Button, Event as Souris};
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let accueil = w.add_screen("accueil");
+        accueil.add_panel(|_, p: &mut Panel<DocLecteur>, _| { p.add_text("vide"); });
+        accueil.add_menu(|_, m: &mut MenuBar<DocLecteur>, d: &DocLecteur| {
+            m.menu("Fichier").item("Ouvrir", |_| {});
+            m.menu("Aide").item("A propos", |_| {});
+            m.button(MenuIcon::Stop, d.lecture, |d: &mut DocLecteur| {
+                d.lecture = false;
+                d.arrets += 1;
+            })
+            .tooltip("Arreter");
+            m.button(MenuIcon::Play, !d.lecture, |d: &mut DocLecteur| d.lecture = true).active(d.lecture).tooltip("Rejouer la construction");
+            m.button(MenuIcon::Pause, d.lecture, |d: &mut DocLecteur| d.lecture = false).tooltip("Pause");
+        });
+        w.around_actions(|d: &mut DocLecteur, f| {
+            d.actions += 1;
+            f(d)
+        });
+        let mut m = Moteur::new(w, DocLecteur::default());
+
+        // La meme barre seule : la place de chaque bouton.
+        let menus = vec![Menu::new("Fichier", vec![]), Menu::new("Aide", vec![])];
+        let boutons: Vec<BarButton<Msg>> = [MenuIcon::Stop, MenuIcon::Play, MenuIcon::Pause].into_iter().map(|i| BarButton::new(i, Msg::Rien)).collect();
+        let barre = crate::menu_bar_with_buttons(&menus, &boutons, None, Msg::OpenMenu);
+        let racine = crate::testing::capture::layout_of(&barre, 800, 100);
+        let ligne = &racine.children()[0].children()[0];
+        let cases: Vec<iced::Rectangle> = ligne.children().iter().map(|n| n.bounds()).collect();
+        // Fichier, Aide, l'espace, trois boutons.
+        assert_eq!(cases.len(), 6, "{cases:?}");
+        let h = cases[0].height;
+        for (k, c) in cases.iter().enumerate().filter(|(k, _)| *k != 2) {
+            assert!((c.height - h).abs() < 0.01, "case {k} : {c:?}, titre {h}");
+            assert!((c.y - cases[0].y).abs() < 0.01, "case {k} : {c:?}");
+        }
+        assert!(cases[3].x > cases[1].x + cases[1].width && cases[4].x > cases[3].x && cases[5].x > cases[4].x);
+        let centre = |k: usize| Point::new(cases[k].x + cases[k].width / 2.0, cases[k].y + cases[k].height / 2.0);
+        let cliquer = |m: &mut Moteur<DocLecteur>, k: usize| {
+            let p = centre(k);
+            let s = souris(&*m, &[(p, Souris::CursorMoved { position: p }), (p, Souris::ButtonPressed(Button::Left)), (p, Souris::ButtonReleased(Button::Left))]);
+            for msg in s {
+                let _ = m.mise_a_jour(msg);
+            }
+        };
+
+        // A l'arret : Stop et Pause grises, sans effet.
+        cliquer(&mut m, 3);
+        cliquer(&mut m, 5);
+        assert_eq!((m.doc.lecture, m.doc.arrets, m.doc.actions), (false, 0, 0));
+        // Lecture.
+        cliquer(&mut m, 4);
+        assert_eq!((m.doc.lecture, m.doc.actions), (true, 1));
+        // RUSTUI_CAPTURE=dossier : la barre en PNG (lecture en cours), pour la regarder.
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            crate::testing::capture::rendre(&m.vue(), 400, 120).save_png(std::path::Path::new(&d).join("barre_lecteur.png")).unwrap();
+        }
+        // Pendant la lecture, Lecture est grise.
+        cliquer(&mut m, 4);
+        assert_eq!(m.doc.actions, 1);
+        cliquer(&mut m, 5);
+        assert_eq!((m.doc.lecture, m.doc.actions), (false, 2));
+        cliquer(&mut m, 4);
+        cliquer(&mut m, 3);
+        assert_eq!((m.doc.lecture, m.doc.arrets, m.doc.actions), (false, 1, 4));
     }
 }
