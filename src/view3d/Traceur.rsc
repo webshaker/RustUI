@@ -404,8 +404,9 @@ pub(crate) class Traceur {
                 tailles: [instances.len() as u32, 0, 0, 0],
             };
         }
-        // Pendant un geste (la vue vient de changer) : Shaded, sans rien lancer.
-        if change && !hors_ecran {
+        // Pendant un geste (la vue vient de changer) : Shaded, sans rien lancer
+        // (sauf `rt_gestes` : l'image repart de zero avec tout le budget).
+        if change && !hors_ecran && !vue.rt_gestes {
             vue.rt_compteur.store(0, Ordering::Relaxed);
             queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
             return false;

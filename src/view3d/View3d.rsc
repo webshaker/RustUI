@@ -248,7 +248,8 @@ pub enum RenderStyle {
     /// soleil etendu (ombres douces), deux rebonds, matiere par piece
     /// (`set_instance_material`), sol a z = 0 qui ne recoit que les ombres
     /// (`set_ground_shadows`). Pendant un geste, la vue reste en `Shaded`
-    /// (fluide) ; a l'arret, l'image s'affine jusqu'a `set_raytrace_samples`
+    /// (fluide ; sauf avec `set_raytrace_during_gestures` : tracee a chaque
+    /// image, debruitee) ; a l'arret, l'image s'affine jusqu'a `set_raytrace_samples`
     /// echantillons par pixel, puis le calcul s'arrete (compteur en bas a
     /// droite). Les pieces pleines et opaques sont tracees ; fantomes,
     /// surbrillance, traits par-dessus, reperes, grille et axes : comme en
@@ -523,6 +524,8 @@ pub class View3d {
     pub(crate) sol: bool,
     /// Rendu : debruiter tant que les echantillons sont peu nombreux.
     pub(crate) debruiteur: bool,
+    /// Rendu : tracer aussi pendant les gestes (sinon `Shaded`).
+    pub(crate) rt_gestes: bool,
     /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
     /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
     pub(crate) rt_compteur: Arc<AtomicU32>,
@@ -559,6 +562,7 @@ pub class View3d {
             rt_max: 256,
             sol: true,
             debruiteur: true,
+            rt_gestes: false,
             rt_compteur: Arc::new(AtomicU32::new(0)),
             survol: true,
             pointeur: false,
@@ -802,8 +806,20 @@ pub class View3d {
         self.debruiteur
     }
 
+    /// Rendu `RayTraced` : tracer aussi pendant les gestes (non par defaut :
+    /// la vue passe alors en `Shaded`). Chaque image du geste repart de zero,
+    /// avec autant d'echantillons que le budget de l'image en permet, debruitee
+    /// ; a l'arret, l'accumulation continue.
+    pub fn set_raytrace_during_gestures(&mut self, on: bool) {
+        self.rt_gestes = on;
+    }
+
+    pub fn raytrace_during_gestures(&self) -> bool {
+        self.rt_gestes
+    }
+
     /// Rendu `RayTraced` : les echantillons par pixel deja accumules a l'ecran
-    /// (0 pendant un geste).
+    /// (0 pendant un geste, sauf avec `set_raytrace_during_gestures`).
     pub fn raytrace_progress(&self) -> u32 {
         match self.rt_compteur.load(Ordering::Relaxed) {
             u32::MAX => 0,
@@ -2170,6 +2186,121 @@ mod tests {
     #[test]
     #[ignore]
     fn mesure_du_rendu() {
+        let mut v = View3d::new();
+        let s = v.add_mesh(sphere_250k());
+        v.set_instance(s, Instance { color: [0.8, 0.8, 0.8, 1.0], ..Default::default() });
+        v.set_view(StdView::Iso);
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_raytrace_samples(256);
+        mesurer_jusqu_a_propre(&v);
+    }
+
+    /// Mesure (a la main, en release) : une rotation de la camera en
+    /// `RayTraced` (1,5 degre par image, 120 images, puis 60 a l'arret), sur
+    /// la sphere de 250 000 triangles et un bloc brillant, en 1600 x 1000 :
+    /// ms par image, echantillons par image, et l'ecart quadratique a une
+    /// image de 2048 echantillons de quelques images (geste_*.png dans
+    /// target/view3d-tests).
+    /// `cargo test --release --features "view3d testing" --lib mesure_d_un_geste -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_d_un_geste() {
+        let mut v = View3d::new();
+        let s = v.add_mesh(sphere_250k());
+        v.set_instance(s, Instance { color: [0.8, 0.8, 0.8, 1.0], ..Default::default() });
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(3.5, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_view(StdView::Iso);
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_raytrace_samples(256);
+        let (l, h) = (1600, 1000);
+        let depart = v.camera;
+        let (tour, arret) = (120usize, 60usize);
+        let cameras: Vec<Camera> = (0..tour + arret)
+            .map(|i| {
+                let mut c = depart;
+                c.yaw += 1.5 * i.min(tour - 1) as f32;
+                c
+            })
+            .collect();
+        let lues = [30usize, 60, 61, 90, tour - 1, tour + 2, tour + 10];
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        // Les references : 2048 echantillons bruts.
+        let mut references = std::collections::HashMap::new();
+        for &i in &lues {
+            let mut r = v.clone();
+            r.camera = cameras[i];
+            r.set_raytrace_denoise(false);
+            references.entry(cameras[i].yaw.to_bits()).or_insert_with(|| r.render_with_samples(l, h, None, 2048).unwrap());
+        }
+        let rmse = |a: &Image, b: &Image| (a.rgba.iter().zip(&b.rgba).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.rgba.len() as f64).sqrt();
+        for gestes in [false, true] {
+            v.set_raytrace_during_gestures(gestes);
+            let images = super::super::gpu::mesurer_un_geste(&v, l, h, &cameras, &|i| lues.contains(&i)).unwrap();
+            let pendant: Vec<f64> = images[2..tour].iter().map(|i| i.1).collect();
+            let mut tri = pendant.clone();
+            tri.sort_by(|a, b| a.total_cmp(b));
+            let moyenne = pendant.iter().sum::<f64>() / pendant.len() as f64;
+            let spp = images[2..tour].iter().map(|i| i.0 as f64).sum::<f64>() / (tour - 2) as f64;
+            eprintln!(
+                "pendant les gestes {gestes} : {moyenne:.1} ms par image en moyenne (mediane {:.1}, 95 % {:.1}, pire {:.1}), {spp:.1} echantillons par image",
+                tri[tri.len() / 2],
+                tri[tri.len() * 95 / 100],
+                tri[tri.len() - 1]
+            );
+            if !gestes {
+                continue;
+            }
+            for (i, (n, ms, image)) in images.iter().enumerate() {
+                if let Some(image) = image {
+                    let e = rmse(image, &references[&cameras[i].yaw.to_bits()]);
+                    eprintln!("  image {i:3} ({}) : {n:3} echantillons, {ms:5.1} ms, ecart {e:5.2}", if i < tour { "geste" } else { "arret" });
+                    image.save_png(dossier.join(format!("geste_{i}.png"))).unwrap();
+                }
+            }
+            // Le scintillement : ce qui change d une image a la suivante, moins
+            // ce qui change entre les references.
+            let (a, b) = (images[60].2.as_ref().unwrap(), images[61].2.as_ref().unwrap());
+            let (ra, rb) = (&references[&cameras[60].yaw.to_bits()], &references[&cameras[61].yaw.to_bits()]);
+            let s = (0..a.rgba.len()).map(|k| ((b.rgba[k] as f64 - a.rgba[k] as f64) - (rb.rgba[k] as f64 - ra.rgba[k] as f64)).powi(2)).sum::<f64>() / a.rgba.len() as f64;
+            eprintln!("  scintillement (images 60 a 61) : {:.2}", s.sqrt());
+        }
+    }
+
+    /// `set_raytrace_during_gestures` : sans, l'image d'un geste est en
+    /// `Shaded` (rien d'accumule) ; avec, elle est tracee (et differente).
+    #[test]
+    fn rendu_pendant_les_gestes() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], ..Default::default() });
+        v.set_view(StdView::Iso);
+        v.set_render_style(RenderStyle::RayTraced);
+        assert!(!v.raytrace_during_gestures(), "non par defaut");
+        let mut cameras = vec![v.camera; 3];
+        cameras[1].yaw += 10.0;
+        cameras[2].yaw += 20.0;
+        let mut images = vec![];
+        for gestes in [false, true] {
+            v.set_raytrace_during_gestures(gestes);
+            match super::super::gpu::mesurer_un_geste(&v, 200, 150, &cameras, &|i| i == 2) {
+                Ok(i) => images.push(i),
+                Err(e) if e.contains("adaptateur") => {
+                    eprintln!("pas de GPU, test du rendu saute");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(images[0][2].0, 0, "sans : Shaded pendant le geste");
+        assert!(images[1][2].0 > 0, "avec : des echantillons pendant le geste");
+        assert_ne!(images[0][2].2.as_ref().unwrap().rgba, images[1][2].2.as_ref().unwrap().rgba);
+    }
+
+    /// La sphere de 250 000 triangles des mesures (rayon 2, posee sur z = 0).
+    fn sphere_250k() -> MeshData {
         let (nu, nv) = (500usize, 250usize);
         let mut positions = vec![];
         for j in 0..=nv {
@@ -2187,14 +2318,13 @@ mod tests {
             }
         }
         let normals = Some(positions.iter().map(|p: &[f32; 3]| Vec3::new(p[0], p[1], p[2] - 2.0).normalize().into()).collect());
-        let mut v = View3d::new();
-        let s = v.add_mesh(MeshData { positions, indices, normals, colors: None });
-        v.set_instance(s, Instance { color: [0.8, 0.8, 0.8, 1.0], ..Default::default() });
-        v.set_view(StdView::Iso);
-        v.set_render_style(RenderStyle::RayTraced);
-        v.set_raytrace_samples(256);
+        MeshData { positions, indices, normals, colors: None }
+    }
+
+    /// Le temps jusqu'a une image propre (`mesure_du_rendu`), deux fois.
+    fn mesurer_jusqu_a_propre(v: &View3d) {
         for _ in 0..2 {
-            let images = super::super::gpu::mesurer_a_l_ecran(&v, 1600, 1000).unwrap();
+            let images = super::super::gpu::mesurer_a_l_ecran(v, 1600, 1000).unwrap();
             let total: f64 = images.iter().skip(1).map(|(_, ms)| ms.max(1000.0 / 60.0)).sum();
             let gpu: f64 = images.iter().skip(1).map(|(_, ms)| ms).sum();
             let n = images.last().map(|i| i.0).unwrap_or(0);
