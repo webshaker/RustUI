@@ -45,6 +45,9 @@ const MAX_PAR_IMAGE: u32 = 128;
 const PAR_ENVOI: u32 = 4;
 #[cfg(feature = "view3d")]
 const BUDGET_ENVOI_MS: f64 = 60.0;
+/// Les tampons par pixel (les guides sont copies d'une image a l'autre).
+#[cfg(feature = "view3d")]
+const PIXELS: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE.union(wgpu::BufferUsages::COPY_SRC).union(wgpu::BufferUsages::COPY_DST);
 
 #[cfg(feature = "view3d")]
 #[repr(C)]
@@ -59,6 +62,16 @@ struct UniformeRt {
     scene: [f32; 4],
     compte: [u32; 4],
     tailles: [u32; 4],
+}
+
+/// L'image d'ou vient l'historique du debruiteur (`debruiteur.wgsl`).
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct UniformeAncien {
+    vue_proj: [[f32; 4]; 4],
+    inv_vue_proj: [[f32; 4]; 4],
+    etat: [u32; 4],
 }
 
 #[cfg(feature = "view3d")]
@@ -110,9 +123,25 @@ struct VueRt {
     scene: Option<SceneRt>,
     uniforme: wgpu::Buffer,
     somme: wgpu::Buffer,
-    /// Par pixel : les guides du debruiteur, et ses deux images (aller-retour).
-    pixels: [wgpu::Buffer; 3],
-    /// Le debruiteur : la preparation puis les cinq passes a-trous.
+    /// Par pixel : les guides du debruiteur, ses deux images (aller-retour),
+    /// ses deux historiques (aller-retour) et les guides de l'image precedente.
+    pixels: [wgpu::Buffer; 6],
+    /// L'image d'ou vient l'historique (`UniformeAncien`).
+    ancien: wgpu::Buffer,
+    /// L'historique ecrit en dernier, celui que lit cette image ; valable
+    /// (une image de geste l'a ecrit, rien n'a change depuis sans geste).
+    ecrite: usize,
+    lecture: usize,
+    valide: bool,
+    /// Copier les guides avant de lancer (image de geste, et la suivante).
+    copie_due: bool,
+    /// La camera de cette image, celle de l'historique.
+    vue_proj: Mat4,
+    vue_proj_avant: Mat4,
+    /// Les tampons des historiques ont la taille de l'image.
+    avec_histoire: bool,
+    /// Le debruiteur : la preparation (selon l'historique lu : 0, 1) puis
+    /// les cinq passes a-trous.
     debruitage: Vec<wgpu::BindGroup>,
     taille: (u32, u32),
     groupes: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
@@ -265,7 +294,15 @@ pub(crate) class Traceur {
             scene: None,
             uniforme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu"), size: std::mem::size_of::<UniformeRt>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             somme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: 12, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
-            pixels: std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false })),
+            pixels: std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: 16, usage: PIXELS, mapped_at_creation: false })),
+            ancien: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d debruiteur ancien"), size: std::mem::size_of::<UniformeAncien>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
+            ecrite: 0,
+            lecture: 0,
+            valide: false,
+            copie_due: false,
+            vue_proj: Mat4::IDENTITY,
+            vue_proj_avant: Mat4::IDENTITY,
+            avec_histoire: false,
             debruitage: vec![],
             taille: (0, 0),
             groupes: None,
@@ -333,19 +370,29 @@ pub(crate) class Traceur {
             let s = wgpu::BufferUsages::STORAGE;
             let tampon_instances = tampon(device, "view3d rendu instances", bytemuck::cast_slice(&instances), s);
             let tampon_dessus = tampon(device, "view3d rendu instances arbre", bytemuck::cast_slice(&arbre.noeuds), s);
-            if vrt.taille != (l, h) {
+            let histoire = !hors_ecran && vue.rt_gestes;
+            if vrt.taille != (l, h) || vrt.avec_histoire != histoire {
                 vrt.somme = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: l as u64 * h as u64 * 12, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
-                vrt.pixels = std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: octets, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }));
+                // Les historiques : seulement pour les gestes (sinon minuscules).
+                vrt.pixels = std::array::from_fn(|k| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: if k < 3 || histoire { octets } else { 16 }, usage: PIXELS, mapped_at_creation: false }));
+                vrt.avec_histoire = histoire;
                 vrt.taille = (l, h);
+                vrt.valide = false;
             }
-            // Le debruiteur : preparation (somme -> image A), puis A -> B, B -> A,
-            // A -> B, B -> A, A -> B ; l'affichage lit B.
-            let [guides, ia, ib] = &vrt.pixels;
-            let mut debruitage = vec![device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("view3d debruiteur"),
-                layout: &self.preparation.get_bind_group_layout(0),
-                entries: &[entree(0, &vrt.uniforme), entree(1, &vrt.somme), entree(2, guides), entree(4, ia)],
-            })];
+            // Le debruiteur : preparation (somme -> image A ; historique lu
+            // 0 ou 1, l'autre ecrit), puis A -> B, B -> A, A -> B, B -> A,
+            // A -> B ; l'affichage lit B.
+            let [guides, ia, ib, h0, h1, guides_avant] = &vrt.pixels;
+            let mut debruitage: Vec<wgpu::BindGroup> = [(h0, h1), (h1, h0)]
+                .iter()
+                .map(|(lue, neuve)| {
+                    device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("view3d debruiteur"),
+                        layout: &self.preparation.get_bind_group_layout(0),
+                        entries: &[entree(0, &vrt.uniforme), entree(1, &vrt.somme), entree(2, guides), entree(4, ia), entree(6, lue), entree(7, neuve), entree(8, guides_avant), entree(9, &vrt.ancien)],
+                    })
+                })
+                .collect();
             for (k, pas) in self.pas.iter().enumerate() {
                 let (de, vers) = if k % 2 == 0 { (ia, ib) } else { (ib, ia) };
                 debruitage.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -381,6 +428,7 @@ pub(crate) class Traceur {
             let camera = vue.camera;
             let (centre, rayon) = vue.sphere();
             let vue_proj = camera.projection(viewport[2] / viewport[3].max(1.0), centre, rayon) * camera.vue();
+            vrt.vue_proj = vue_proj;
             let lin = |c: f32| c.clamp(0.0, 1.0).powf(2.2);
             let (section, cap, coupe) = match vue.coupe {
                 Some(p) => {
@@ -404,6 +452,27 @@ pub(crate) class Traceur {
                 tailles: [instances.len() as u32, 0, 0, 0],
             };
         }
+        // L'historique du debruiteur (`rt_gestes`) : une image de geste lit
+        // celui de l'image precedente et ecrit l'autre ; a l'arret, il est lu
+        // tel quel (meme camera). Un changement sans geste l'invalide.
+        let geste = change && !hors_ecran && vue.rt_gestes;
+        if change && !geste {
+            vrt.valide = false;
+        }
+        vrt.lecture = vrt.ecrite;
+        let ancien = UniformeAncien {
+            vue_proj: vrt.vue_proj_avant.to_cols_array_2d(),
+            inv_vue_proj: vrt.vue_proj_avant.inverse().to_cols_array_2d(),
+            etat: [(vrt.valide && vue.rt_gestes && !hors_ecran) as u32, geste as u32, 0, 0],
+        };
+        queue.write_buffer(&vrt.ancien, 0, bytemuck::bytes_of(&ancien));
+        let copier = (geste || vrt.copie_due) && vrt.avec_histoire;
+        if geste {
+            vrt.ecrite = 1 - vrt.ecrite;
+            vrt.vue_proj_avant = vrt.vue_proj;
+            vrt.valide = true;
+        }
+        vrt.copie_due = geste;
         // Pendant un geste (la vue vient de changer) : Shaded, sans rien lancer
         // (sauf `rt_gestes` : l'image repart de zero avec tout le budget).
         if change && !hors_ecran && !vue.rt_gestes {
@@ -424,6 +493,10 @@ pub(crate) class Traceur {
                 queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
                 let debut = std::time::Instant::now();
                 let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu") });
+                if copier {
+                    let v = &self.vues[&cle];
+                    e.copy_buffer_to_buffer(&v.pixels[0], 0, &v.pixels[5], 0, v.pixels[0].size());
+                }
                 self.lancer(&mut e, cle);
                 queue.submit([e.finish()]);
                 device.poll(wgpu::Maintain::Wait);
@@ -487,12 +560,14 @@ pub(crate) class Traceur {
     pub(crate) fn debruiter(&self, encodeur: &mut wgpu::CommandEncoder, cle: u64) {
         let Some(v) = self.vues.get(&cle) else { return };
         let (n, vise) = (v.u.compte[2], v.u.tailles[1].max(1));
-        if v.u.tailles[2] == 0 || n == 0 || n >= vise || v.debruitage.len() != self.pas.len() + 1 {
+        if v.u.tailles[2] == 0 || n == 0 || n >= vise || v.debruitage.len() != self.pas.len() + 2 {
             return;
         }
         let mut passe = encodeur.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("view3d debruiteur"), timestamp_writes: None });
         let groupes = (v.taille.0.div_ceil(8), v.taille.1.div_ceil(8));
-        for (k, g) in v.debruitage.iter().enumerate() {
+        // La preparation selon l'historique lu, puis les passes a-trous.
+        let preparation = &v.debruitage[v.lecture];
+        for (k, g) in std::iter::once(preparation).chain(&v.debruitage[2..]).enumerate() {
             passe.set_pipeline(if k == 0 { &self.preparation } else { &self.atrous });
             passe.set_bind_group(0, g, &[]);
             passe.dispatch_workgroups(groupes.0, groupes.1, 1);

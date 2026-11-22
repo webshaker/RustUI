@@ -809,6 +809,7 @@ pub class View3d {
     /// Rendu `RayTraced` : tracer aussi pendant les gestes (non par defaut :
     /// la vue passe alors en `Shaded`). Chaque image du geste repart de zero,
     /// avec autant d'echantillons que le budget de l'image en permet, debruitee
+    /// avec l'historique des images precedentes, reprojete (pour moitie au plus)
     /// ; a l'arret, l'accumulation continue.
     pub fn set_raytrace_during_gestures(&mut self, on: bool) {
         self.rt_gestes = on;
@@ -2124,8 +2125,10 @@ mod tests {
             let c = v.camera.projection(480.0 / 360.0, centre, rayon) * v.camera.vue() * p.extend(1.0);
             (((c.x / c.w + 1.0) * 240.0) as u32, ((1.0 - c.y / c.w) * 180.0) as u32)
         };
-        // Le meme hasard a chaque fois.
-        assert_eq!(rendre(&v, 64).rgba, image.rgba, "la meme image deux fois");
+        // Le meme hasard a chaque fois (a l'arrondi pres : hors fenetre, le
+        // decoupage des envois suit le temps mesure, et l'ordre des sommes avec).
+        let presque = |a: &Image, b: &Image| a.rgba.iter().zip(&b.rgba).all(|(x, y)| (*x as i32 - *y as i32).abs() <= 2);
+        assert!(presque(&rendre(&v, 64), &image), "la meme image deux fois");
         // Plus d'echantillons, moins de bruit (par rapport a 256).
         let reference = rendre(&v, 256);
         let (e4, e64) = (ecart(&rendre(&v, 4), &reference), ecart(&image, &reference));
@@ -2135,7 +2138,7 @@ mod tests {
         let d8 = ecart(&rendre(&v, 8), &reference);
         v.set_raytrace_denoise(false);
         let b8 = ecart(&rendre(&v, 8), &reference);
-        assert_eq!(rendre(&v, 256).rgba, reference.rgba, "a 256 : l'image brute");
+        assert!(presque(&rendre(&v, 256), &reference), "a 256 : l'image brute");
         v.set_raytrace_denoise(true);
         assert!(d8 < b8 * 0.7, "a 8 : debruite {d8}, brut {b8}");
         // Le fond la ou il n'y a rien ; le sol porte l'ombre (et rien sans lui).
