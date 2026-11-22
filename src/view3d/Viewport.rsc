@@ -148,6 +148,63 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
     }
 }
 
+/// La legende (`View3d::set_caption`) en haut a gauche, comme `render` ;
+/// sans evenement ni curseur.
+#[cfg(feature = "view3d")]
+pub(crate) struct Legende {
+    pub(crate) vue: View3d,
+}
+
+#[cfg(feature = "view3d")]
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Legende {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::text::{self, Renderer as _};
+        use super::{LEGENDE_COIN, LEGENDE_LIGNE, LEGENDE_MARGE, LEGENDE_TAILLE};
+        let Some(contenu) = &self.vue.legende else { return };
+        let b = layout.bounds();
+        let (l, h) = super::taille_legende(contenu);
+        let r = Rectangle { x: b.x + LEGENDE_COIN, y: b.y + LEGENDE_COIN, width: l, height: h };
+        let (fond, encre) = super::couleurs_legende(self.vue.fond_clair());
+        let couleur = |c: [u8; 4]| iced::Color::from_rgba8(c[0], c[1], c[2], c[3] as f32 / 255.0);
+        renderer.with_layer(b, |renderer| {
+            renderer.fill_quad(
+                iced::advanced::renderer::Quad { bounds: r, border: iced::Border { radius: 4.0.into(), ..Default::default() }, ..Default::default() },
+                iced::Background::Color(couleur(fond)),
+            );
+            let t = text::Text {
+                content: contenu.clone(),
+                bounds: iced::Size::new(l, h),
+                size: iced::Pixels(LEGENDE_TAILLE),
+                line_height: text::LineHeight::Absolute(iced::Pixels(LEGENDE_LIGNE)),
+                font: renderer.default_font(),
+                horizontal_alignment: iced::alignment::Horizontal::Left,
+                vertical_alignment: iced::alignment::Vertical::Top,
+                shaping: text::Shaping::Advanced,
+                wrapping: text::Wrapping::None,
+            };
+            renderer.fill_text(t, Point::new(r.x + LEGENDE_MARGE, r.y + LEGENDE_MARGE), couleur(encre), *viewport);
+        });
+    }
+}
+
 /// Le texte du compteur du rendu.
 #[cfg(feature = "view3d")]
 pub(crate) fn texte_du_compteur(vue: &View3d) -> Option<String> {
@@ -519,6 +576,9 @@ pub(crate) class Programme {
         let mut calques = vec![dessin];
         if vue.axes && vue.style_axes == super::AxesStyle::SketchUp && vue.lettres_axes {
             calques.push(Element::new(Lettres { vue: vue.clone() }));
+        }
+        if vue.legende.is_some() {
+            calques.push(Element::new(Legende { vue: vue.clone() }));
         }
         if vue.style_rendu == super::RenderStyle::RayTraced {
             calques.push(Element::new(Compteur { vue: vue.clone() }));

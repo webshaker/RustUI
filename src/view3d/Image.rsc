@@ -1,6 +1,7 @@
 //! Une image RGBA (rendu hors fenetre d'une `View3d`), et son ecriture en PNG.
 //! Les legendes des planches (`render_sheet`) sont ecrites avec une petite
-//! police 5 x 7 integree : pas de dependance a un moteur de texte.
+//! police 5 x 7 integree ; celle de `set_caption`, avec la police de
+//! l'interface, par le moteur de texte d'iced (`iced_graphics`, deja la).
 
 #[cfg(feature = "view3d")]
 use std::path::Path;
@@ -59,6 +60,45 @@ pub class Image {
                 self.rgba[k..k + 4].copy_from_slice(&c);
             }
         }
+    }
+
+    /// Melange `c` (alpha compris) dans le pixel (`x`, `y`), s'il est dans l'image.
+    fn melanger(&mut self, x: i32, y: i32, c: [u8; 4]) {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return;
+        }
+        let k = ((y as u32 * self.width + x as u32) * 4) as usize;
+        let a = c[3] as f32 / 255.0;
+        for (p, v) in self.rgba[k..k + 3].iter_mut().zip(c) {
+            *p = (*p as f32 * (1.0 - a) + v as f32 * a).round() as u8;
+        }
+        self.rgba[k + 3] = self.rgba[k + 3].max(c[3]);
+    }
+
+    /// La legende (`View3d::set_caption`) avec son coin haut gauche en
+    /// (`x`, `y`) : la police de l'interface, `echelle` pixels par pixel
+    /// logique, sur un fond translucide clair ou sombre selon `clair`.
+    pub(crate) fn legende(&mut self, texte: &str, x: f32, y: f32, echelle: f32, clair: bool) {
+        use iced_graphics::text::cosmic_text as ct;
+        let (fond, encre) = couleurs_legende(clair);
+        let mut verrou = iced_graphics::text::font_system().write().expect("view3d : police");
+        let fs = verrou.raw();
+        let (tampon, l, h) = tampon_legende(texte, echelle, fs);
+        let m = LEGENDE_MARGE * echelle;
+        for j in y.round() as i32..(y + h).round() as i32 {
+            for i in x.round() as i32..(x + l).round() as i32 {
+                self.melanger(i, j, fond);
+            }
+        }
+        let mut cache = ct::SwashCache::new();
+        let (ox, oy) = ((x + m).round() as i32, (y + m).round() as i32);
+        tampon.draw(fs, &mut cache, ct::Color::rgba(encre[0], encre[1], encre[2], encre[3]), |gx, gy, gl, gh, c| {
+            for j in 0..gh as i32 {
+                for i in 0..gl as i32 {
+                    self.melanger(ox + gx + i, oy + gy + j, [c.r(), c.g(), c.b(), c.a()]);
+                }
+            }
+        });
     }
 
     /// Ecrit `texte` (majuscules, chiffres, `. - + =`), agrandi `echelle` fois,
@@ -122,4 +162,47 @@ pub class Image {
             _ => [0; 7],
         }
     }
+}
+
+/// La legende (`View3d::set_caption`) : taille du texte et interligne,
+/// marge interieure, marge au coin (pixels logiques).
+#[cfg(feature = "view3d")]
+pub(crate) const LEGENDE_TAILLE: f32 = 14.0;
+#[cfg(feature = "view3d")]
+pub(crate) const LEGENDE_LIGNE: f32 = 18.0;
+#[cfg(feature = "view3d")]
+pub(crate) const LEGENDE_MARGE: f32 = 6.0;
+#[cfg(feature = "view3d")]
+pub(crate) const LEGENDE_COIN: f32 = 8.0;
+
+/// Le fond et l'encre de la legende (sRGB, alpha), sur un fond clair ou sombre.
+#[cfg(feature = "view3d")]
+pub(crate) fn couleurs_legende(clair: bool) -> ([u8; 4], [u8; 4]) {
+    if clair { ([255, 255, 255, 170], [40, 40, 48, 255]) } else { ([20, 20, 24, 150], [232, 232, 236, 255]) }
+}
+
+/// La legende mise en page a `echelle` pixels par pixel logique (police de
+/// l'interface), et la taille de sa boite, marges comprises.
+#[cfg(feature = "view3d")]
+fn tampon_legende(texte: &str, echelle: f32, fs: &mut iced_graphics::text::cosmic_text::FontSystem) -> (iced_graphics::text::cosmic_text::Buffer, f32, f32) {
+    use iced_graphics::text::cosmic_text as ct;
+    let mut b = ct::Buffer::new(fs, ct::Metrics::new(LEGENDE_TAILLE * echelle, LEGENDE_LIGNE * echelle));
+    b.set_size(fs, None, None);
+    b.set_text(fs, texte, ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced);
+    b.shape_until_scroll(fs, false);
+    let (mut l, mut n) = (0.0f32, 0);
+    for run in b.layout_runs() {
+        l = l.max(run.line_w);
+        n += 1;
+    }
+    let m = 2.0 * LEGENDE_MARGE * echelle;
+    (b, l.ceil() + m, n.max(1) as f32 * LEGENDE_LIGNE * echelle + m)
+}
+
+/// La taille de la boite de la legende (pixels logiques, marges comprises).
+#[cfg(feature = "view3d")]
+pub(crate) fn taille_legende(texte: &str) -> (f32, f32) {
+    let mut verrou = iced_graphics::text::font_system().write().expect("view3d : police");
+    let (_, l, h) = tampon_legende(texte, 1.0, verrou.raw());
+    (l, h)
 }

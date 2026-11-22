@@ -526,6 +526,8 @@ pub class View3d {
     pub(crate) debruiteur: bool,
     /// Rendu : tracer aussi pendant les gestes (sinon `Shaded`).
     pub(crate) rt_gestes: bool,
+    /// Le texte en haut a gauche (`set_caption`).
+    pub(crate) legende: Option<String>,
     /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
     /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
     pub(crate) rt_compteur: Arc<AtomicU32>,
@@ -563,6 +565,7 @@ pub class View3d {
             sol: true,
             debruiteur: true,
             rt_gestes: false,
+            legende: None,
             rt_compteur: Arc::new(AtomicU32::new(0)),
             survol: true,
             pointeur: false,
@@ -819,6 +822,19 @@ pub class View3d {
         self.rt_gestes
     }
 
+    /// Un texte en haut a gauche de la vue (`None` par defaut) : une ou
+    /// plusieurs lignes (separees par `\n`), police de l'interface en 14 px,
+    /// sur un fond translucide clair ou sombre selon le fond de la vue. Sans
+    /// evenement ni curseur (les clics passent au travers). Aussi dans
+    /// `render` et `render_sheet` (dans la case Iso, sous son nom).
+    pub fn set_caption(&mut self, text: Option<String>) {
+        self.legende = text.filter(|t| !t.is_empty());
+    }
+
+    pub fn caption(&self) -> Option<&str> {
+        self.legende.as_deref()
+    }
+
     /// Rendu `RayTraced` : les echantillons par pixel deja accumules a l'ecran
     /// (0 pendant un geste, sauf avec `set_raytrace_during_gestures`).
     pub fn raytrace_progress(&self) -> u32 {
@@ -1019,6 +1035,9 @@ pub class View3d {
         }
         let mut image = Gpu::hors_ecran(&v, width.max(1), height.max(1), echantillons.max(1))?;
         v.ecrire_lettres(&mut image, 0.0);
+        if let Some(t) = &v.legende {
+            image.legende(t, super::LEGENDE_COIN, super::LEGENDE_COIN, 1.0, v.fond_clair());
+        }
         Ok(image)
     }
 
@@ -1060,6 +1079,11 @@ pub class View3d {
             let mut image = Gpu::hors_ecran(&v, t, t, self.rt_max)?;
             v.ecrire_lettres(&mut image, (8 + 7 * echelle) as f32);
             image.texte(6, 6, nom, echelle, [255, 255, 255, 255]);
+            if k == 0
+                && let Some(t) = &self.legende
+            {
+                image.legende(t, 6.0, (6 + 10 * echelle + 4) as f32, echelle as f32, v.fond_clair());
+            }
             if let Some(d) = &dimensions {
                 image.texte(6, t.saturating_sub(6 + 7 * echelle), d, echelle, [255, 255, 255, 255]);
             }
@@ -2313,6 +2337,53 @@ mod tests {
         v.set_instance(f, Instance::default());
         let i = super::super::gpu::mesurer_un_geste(&v, 200, 150, &cameras, &|_| false).unwrap();
         assert!(i[2].0 > 0);
+    }
+
+    /// `set_caption` : un texte en haut a gauche de `render` (et de la case
+    /// Iso de `render_sheet`), lisible sur fond sombre et clair ; le reste de
+    /// l'image ne change pas.
+    #[test]
+    fn legende_en_haut_a_gauche() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], ..Default::default() });
+        v.set_view(StdView::Iso);
+        assert_eq!(v.caption(), None);
+        let Ok(sans) = v.render(480, 360, None) else {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        v.set_caption(Some("modele › chassis › garde_boue\nétape 3".to_string()));
+        assert_eq!(v.caption(), Some("modele › chassis › garde_boue\nétape 3"));
+        for preset in [BackgroundPreset::Charcoal, BackgroundPreset::White] {
+            v.set_background_preset(preset);
+            v.set_caption(None);
+            let sans = v.render(480, 360, None).unwrap();
+            v.set_caption(Some("modele › chassis › garde_boue\nétape 3".to_string()));
+            let avec = v.render(480, 360, None).unwrap();
+            avec.save_png(dossier.join(format!("legende_{preset:?}.png"))).unwrap();
+            let (_, encre) = super::super::couleurs_legende(v.fond_clair());
+            // L'encre la ou est le texte (deux lignes : plus de 25 px de haut).
+            let proche = |p: [u8; 4]| (0..3).all(|i| (p[i] as i32 - encre[i] as i32).abs() < 40);
+            let (mut n, mut bas) = (0, 0);
+            for y in 0..60 {
+                for x in 0..300 {
+                    if proche(avec.pixel(x, y)) && !proche(sans.pixel(x, y)) {
+                        n += 1;
+                        bas = bas.max(y);
+                    }
+                }
+            }
+            assert!(n > 200 && bas > 30, "{preset:?} : {n} pixels d'encre, jusqu'a y = {bas}");
+            // Ailleurs, rien ne change.
+            let ailleurs = (0..avec.height).flat_map(|y| (0..avec.width).map(move |x| (x, y))).filter(|&(x, y)| (x > 320 || y > 70) && avec.pixel(x, y) != sans.pixel(x, y)).count();
+            assert_eq!(ailleurs, 0, "{preset:?}");
+        }
+        assert_ne!(v.render(480, 360, None).unwrap().rgba, sans.rgba);
+        v.render_sheet(512).unwrap().save_png(dossier.join("legende_planche.png")).unwrap();
+        v.set_caption(Some(String::new()));
+        assert_eq!(v.caption(), None, "un texte vide : pas de legende");
     }
 
     /// La sphere de 250 000 triangles des mesures (rayon 2, posee sur z = 0).
