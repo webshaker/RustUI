@@ -22,12 +22,13 @@ use iced::widget::{column, stack};
 use iced::{Element, Length, Subscription, Task, Theme};
 
 use crate::colors::*;
-import { Action, Actions, MenuBar, Msg, Panel, Payload } from "./Panel.rsc";
+import { Action, Actions, MenuBar, Msg, Panel, Payload, enregistrer } from "./Panel.rsc";
 import { Effet } from "./effects.rsc";
 import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
 import { Place, Poignees } from "./Poignees.rsc";
 import { ContextMenu } from "./ContextMenu.rsc";
 import { Pisteur } from "./Pisteur.rsc";
+import { Mesure } from "./Mesure.rsc";
 
 /// Taille minimale d'une place quand on tire une bordure, sans `Panel::set_min_size`.
 const TAILLE_MIN: f32 = 40.0;
@@ -130,6 +131,8 @@ type TitreSelon<D> = Box<dyn Fn(&D) -> String>;
 pub(crate) type Raccourcis<D> = Vec<(Raccourci, Box<dyn Fn(&mut D)>)>;
 type Condition<D> = Box<dyn Fn(&D) -> bool>;
 type Rappel<D> = Box<dyn Fn(&mut D)>;
+/// Recoit une taille (largeur, hauteur).
+type SurTaille<D> = Rc<dyn Fn(&mut D, f32, f32)>;
 /// Enveloppe de toutes les actions (historique d'annulation, recalculs...).
 type Enveloppe<D> = Box<dyn Fn(&mut D, &mut dyn FnMut(&mut D))>;
 type Modales<D> = Vec<(Condition<D>, Fill<D>, f32)>;
@@ -158,6 +161,8 @@ pub class Window<D> {
     pub(crate) contextes: MenusContextuels<D>,
     pub(crate) minuteries: Minuteries<D>,
     pub(crate) sur_fermeture: Option<Rappel<D>>,
+    /// Recoit la taille de la fenetre (`on_resize`).
+    pub(crate) sur_taille: Option<SurTaille<D>>,
     pub(crate) passerelle: Option<Passerelle<D>>,
     pub(crate) abonnements_anciens: Option<AbonnementsAnciens<D>>,
     pub(crate) premiere_tache: Option<Task<Msg>>,
@@ -167,7 +172,7 @@ pub class Window<D> {
     pub fn new(title: impl Into<String>, width: f32, height: f32) -> Self {
         Self {
             titre: title.into(), titre_selon: None, largeur: width, hauteur: height, ecrans: vec![], affiche: 0, ecran_selon: None, raccourcis: vec![],
-            modales: vec![], contextes: vec![], minuteries: vec![], sur_fermeture: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None,
+            modales: vec![], contextes: vec![], minuteries: vec![], sur_fermeture: None, sur_taille: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None,
         }
     }
 
@@ -200,6 +205,13 @@ pub class Window<D> {
     /// ferme avec `rust_ui::quit()` (par exemple apres confirmation).
     pub fn on_close(&mut self, action: impl Fn(&mut D) + 'static) {
         self.sur_fermeture = Some(Box::new(action));
+    }
+
+    /// `action` recoit la taille de la fenetre (pixels logiques : celle de
+    /// son contenu), au premier affichage puis a chaque changement ; hors
+    /// `around_actions`. La taille d'un panneau : `Panel::on_resize`.
+    pub fn on_resize(&mut self, action: impl Fn(&mut D, f32, f32) + 'static) {
+        self.sur_taille = Some(Rc::new(action));
     }
 
     /// Appelle `action` toutes les `millis` ms tant que `when` est vrai
@@ -603,7 +615,19 @@ impl<D: 'static> Moteur<D> {
                 couches = couches.push(m.element(ou, self.taille.get()));
             }
         }
-        Pisteur::new(couches, self.souris.clone(), self.taille.clone()).into()
+        let tout: Element<'_, Msg> = Pisteur::new(couches, self.souris.clone(), self.taille.clone()).into();
+        match &self.fenetre.sur_taille {
+            Some(f) => {
+                let f = f.clone();
+                let i = enregistrer(&self.actions, Action::Direct(Box::new(move |d, p: &Payload| {
+                    if let Some(s) = p.0.downcast_ref::<iced::Size>() {
+                        f(d, s.width, s.height);
+                    }
+                })));
+                Mesure::new(tout, move |s| Msg::Direct(i, Payload(std::sync::Arc::new(s)))).into()
+            }
+            None => tout,
+        }
     }
 
     /// Une place de l'ecran : un panneau rempli, ou un decoupage ; avec la
@@ -898,6 +922,70 @@ mod tests {
             );
         }
         messages
+    }
+
+    /// La mise en page a `taille`, puis un mouvement de souris : rend les
+    /// messages emis par l'interface.
+    #[cfg(feature = "testing")]
+    fn afficher(m: &Moteur<Doc>, taille: iced::Size) -> Vec<Msg> {
+        use iced::advanced::{Shell, clipboard, layout, widget::Tree};
+        use iced::{Event, Point, Rectangle, mouse};
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0)));
+        let mut vue = m.vue();
+        let mut arbre = Tree::new(&vue);
+        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(iced::Size::ZERO, taille));
+        let mut messages = vec![];
+        for _ in 0..2 {
+            let mut shell = Shell::new(&mut messages);
+            let p = Point::new(10.0, 10.0);
+            let _ = vue.as_widget_mut().on_event(
+                &mut arbre,
+                Event::Mouse(mouse::Event::CursorMoved { position: p }),
+                layout::Layout::new(&racine),
+                mouse::Cursor::Available(p),
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(taille),
+            );
+        }
+        messages
+    }
+
+    /// `Window::on_resize` recoit la taille de la fenetre, `Panel::on_resize`
+    /// celle d'un panneau apres la mise en page ; une fois par taille, hors
+    /// `around_actions`.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn la_taille_de_la_fenetre_et_d_un_panneau() {
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        w.around_actions(|d: &mut Doc, action| {
+            d.compteur += 100;
+            action(d);
+        });
+        w.on_resize(|d: &mut Doc, l, h| d.titre = format!("{d_titre} fenetre {l}x{h}", d_titre = d.titre));
+        let s = w.add_screen("a").add_splitter(Direction::Horizontal, [1, 3]);
+        s.add_panel(|_, _: &mut Panel<Doc>, _| {});
+        s.add_panel(|_, p: &mut Panel<Doc>, _| p.on_resize(|d: &mut Doc, l, h| d.titre = format!("{d_titre} panneau {l}x{h}", d_titre = d.titre)));
+        let mut m = Moteur::new(w, Doc::default());
+        let messages = afficher(&m, iced::Size::new(800.0, 600.0));
+        assert_eq!(messages.len(), 2, "une fois chacun, pas a chaque evenement : {messages:?}");
+        for msg in messages {
+            let _ = m.mise_a_jour(msg);
+        }
+        let titre = m.doc.titre.clone();
+        assert!(titre.contains("fenetre 800x600"), "{titre}");
+        // Le panneau de droite : les trois quarts, moins la moitie du separateur.
+        let l: f32 = titre.split("panneau ").nth(1).unwrap().split('x').next().unwrap().parse().unwrap();
+        assert!((595.0..=600.0).contains(&l), "{titre}");
+        assert!(titre.ends_with("x600") || titre.contains("x600 "), "{titre}");
+        assert_eq!(m.doc.compteur, 0, "hors around_actions");
+        // Une autre taille : de nouveau.
+        m.doc.titre.clear();
+        for msg in afficher(&m, iced::Size::new(1000.0, 500.0)) {
+            let _ = m.mise_a_jour(msg);
+        }
+        assert!(m.doc.titre.contains("fenetre 1000x500"), "{}", m.doc.titre);
     }
 
     /// La bordure entre deux panneaux se tire : seules les deux voisines

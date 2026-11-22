@@ -22,6 +22,7 @@ use iced::{Border, Color, Element, Length};
 use crate::colors::*;
 use crate::tree::{Expanded, Node};
 import { Button, CheckBox, Input, Text } from "./items.rsc";
+import { Mesure } from "./Mesure.rsc";
 
 /// Ce qu'un element de l'ecran peut demander au moteur.
 #[derive(Debug, Clone)]
@@ -172,9 +173,11 @@ pub class Panel<'a, D> {
     pub(crate) defile: bool,
     pub(crate) fond: Option<Color>,
     pub(crate) centre: bool,
+    /// L'action qui recoit la taille du panneau (`on_resize`).
+    pub(crate) mesure: Option<usize>,
 
     pub(crate) fn new(actions: &'a Actions<D>, horizontal: bool) -> Self {
-        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false }
+        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false, mesure: None }
     }
 
     fn texte(&mut self, t: Text) -> &mut Text {
@@ -635,6 +638,23 @@ pub class Panel<'a, D> {
         self.centre = true;
     }
 
+    /// `action` recoit la taille reelle du panneau (pixels logiques, apres la
+    /// mise en page : barres et bordures deja otees), au premier affichage
+    /// puis a chaque changement ; hors `Window::around_actions` (ce n'est
+    /// pas une action de l'utilisateur). Par exemple pour regler les parts
+    /// d'un `Splitter` selon la place.
+    pub fn on_resize(&mut self, action: impl Fn(&mut D, f32, f32) + 'static) {
+        let i = enregistrer(
+            self.actions,
+            Action::Direct(Box::new(move |d, p: &Payload| {
+                if let Some(s) = p.0.downcast_ref::<iced::Size>() {
+                    action(d, s.width, s.height);
+                }
+            })),
+        );
+        self.mesure = Some(i);
+    }
+
     /// Les elements, en ligne ou en colonne ; une colonne `large` prend toute la largeur.
     pub(crate) fn contenu(self, large: bool) -> Element<'a, Msg> {
         let horizontal = self.horizontal;
@@ -666,7 +686,7 @@ pub class Panel<'a, D> {
             None => [10, 10],
         };
         let fond = self.fond.unwrap_or(background);
-        let (defile, centre, largeur, hauteur) = (self.defile, self.centre, self.largeur, self.hauteur);
+        let (defile, centre, largeur, hauteur, mesure) = (self.defile, self.centre, self.largeur, self.hauteur, self.mesure);
         let contenu = self.contenu(true);
         let mut boite = if defile {
             container(scrollable(container(contenu).padding(a_droite(marge)).width(Length::Fill)).height(Length::Fill).width(Length::Fill))
@@ -680,7 +700,10 @@ pub class Panel<'a, D> {
         if centre {
             boite = boite.center_x(Length::Fill).center_y(Length::Fill);
         }
-        boite.into()
+        match mesure {
+            Some(i) => Mesure::new(boite, move |s| Msg::Direct(i, Payload(Arc::new(s)))).into(),
+            None => boite.into(),
+        }
     }
 }
 
