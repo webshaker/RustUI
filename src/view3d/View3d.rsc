@@ -241,8 +241,11 @@ pub enum RenderStyle {
     /// (tremblement attache a la scene : il ne grouille pas quand la camera
     /// bouge) ; hachures bleues par paliers selon l'eclairage, attachees a
     /// l'objet ; papier legerement texture (a la place du fond) ; grille en
-    /// bleu clair ; couleurs en lavis (`set_sketch_wash`). Fantomes,
-    /// surbrillance, traits par-dessus et reperes : comme en `Shaded`.
+    /// bleu clair ; couleurs en lavis (`set_sketch_wash`). Un fantome
+    /// (`Ghost(a)`, ou une teinte translucide) reste un croquis, attenue par
+    /// son opacite : on voit au travers, `Ghost(0.99)` est presque la piece
+    /// pleine (un fondu ne saute pas) ; un trait devant lui reste net.
+    /// Surbrillance, traits par-dessus et reperes : comme en `Shaded`.
     Sketch,
     /// Lancer de rayons progressif sur la carte graphique : ciel en degrade,
     /// soleil etendu (ombres douces), deux rebonds, matiere par piece
@@ -2109,12 +2112,93 @@ mod tests {
         v.set_instance(bloc, i);
         let fantome = v.render(480, 360, None).unwrap();
         fantome.save_png(dossier.join("croquis_fantome.png")).unwrap();
+        // Un croquis attenue : entre la piece pleine et le papier.
         let p = fantome.pixel(px, py);
-        assert!(p != avant && (p[0] as i32 - 230).abs() > 15, "le fantome se voit sur le papier : {p:?}");
+        assert!(p != avant && p[0] >= avant[0].min(p[0]) && p[1] > avant[1], "le fantome, plus pale que la piece : {p:?} au lieu de {avant:?}");
 
         let planche = v.render_sheet(512).unwrap();
         planche.save_png(dossier.join("croquis_planche.png")).unwrap();
         assert!(compter(&planche, &encre) > 400, "la planche aussi en croquis");
+    }
+
+    /// Croquis : un fantome reste un croquis (contours, hachures, lavis),
+    /// attenue par son opacite. Ghost(0.5) : moitie piece pleine, moitie ce
+    /// qui est derriere ; Ghost(0.99) : presque la piece pleine (un fondu ne
+    /// saute pas) ; Ghost(0) : rien. Un trait devant le fantome reste net, un
+    /// trait derriere s'attenue.
+    #[test]
+    fn croquis_des_fantomes() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        let centre = Vec3::new(-1.6, 0.0, 0.0);
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], edges: true, transform: Mat4::from_translation(centre).to_cols_array_2d(), ..Default::default() });
+        let t = v.add_mesh(tube());
+        v.set_instance(t, Instance { color: [0.75, 0.7, 0.6, 1.0], transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 0.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_render_style(RenderStyle::Sketch);
+        v.show_grid(Some(1.0));
+        v.set_view(StdView::Iso);
+        // Deux traits verts : l'un devant le bloc (vers l'oeil), l'autre derriere.
+        let vers_oeil = (v.camera.oeil() - centre).normalize();
+        let travers = vers_oeil.cross(Vec3::Z).normalize() * 0.7;
+        let haut = travers.cross(vers_oeil).normalize() * 0.45;
+        let devant = centre + vers_oeil * 2.2 + haut;
+        let derriere = centre - vers_oeil * 2.2 - haut;
+        let vert = [0.0, 1.0, 0.0, 1.0];
+        v.set_lines(vec![
+            Line { a: (devant - travers).into(), b: (devant + travers).into(), color: vert },
+            Line { a: (derriere - travers).into(), b: (derriere + travers).into(), color: vert },
+        ]);
+        let style = |v: &mut View3d, s: Style| {
+            let mut i = v.instance(bloc).unwrap();
+            i.style = s;
+            v.set_instance(bloc, i);
+            match v.render(480, 360, None) {
+                Ok(i) => Some(i),
+                Err(e) if e.contains("adaptateur") => None,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let Some(plein) = style(&mut v, Style::Solid) else {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        };
+        // Ghost(0) : rien (Hidden ne convient pas : la piece cachee sort du cadrage).
+        let cache = style(&mut v, Style::Ghost(0.0)).unwrap();
+        let moitie = style(&mut v, Style::Ghost(0.5)).unwrap();
+        let presque = style(&mut v, Style::Ghost(0.99)).unwrap();
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        moitie.save_png(dossier.join("croquis_fantome_50.png")).unwrap();
+        presque.save_png(dossier.join("croquis_fantome_99.png")).unwrap();
+        plein.save_png(dossier.join("croquis_fantome_plein.png")).unwrap();
+        cache.save_png(dossier.join("croquis_fantome_0.png")).unwrap();
+
+        // Les pixels du bloc : ceux ou la piece pleine change l'image.
+        let pixels: Vec<(u32, u32)> = (0..360).flat_map(|y| (0..480).map(move |x| (x, y))).collect();
+        let ecart = |a: [u8; 4], b: [u8; 4]| (0..3).map(|k| (a[k] as i32 - b[k] as i32).abs()).max().unwrap();
+        let bloc_px: Vec<(u32, u32)> = pixels.iter().copied().filter(|&(x, y)| ecart(plein.pixel(x, y), cache.pixel(x, y)) > 30).collect();
+        assert!(bloc_px.len() > 5000, "le bloc : {} pixels", bloc_px.len());
+        let encre = |image: &Image| bloc_px.iter().filter(|&&(x, y)| image.pixel(x, y)[..3].iter().all(|&c| c < 90)).count();
+        assert!(encre(&cache) * 200 < bloc_px.len() && encre(&plein) > 300, "Ghost(0) : pas un trait ({} pixels d'encre, {} en plein)", encre(&cache), encre(&plein));
+        // Ghost(0.5) : le melange, a l'arrondi pres (traits et contours tremblent un peu).
+        let moyenne = |f: &dyn Fn(u32, u32) -> f64| bloc_px.iter().map(|&(x, y)| f(x, y)).sum::<f64>() / bloc_px.len() as f64;
+        let melange = moyenne(&|x, y| {
+            let (m, p, c) = (moitie.pixel(x, y), plein.pixel(x, y), cache.pixel(x, y));
+            (0..3).map(|k| (m[k] as f64 - (p[k] as f64 + c[k] as f64) / 2.0).abs()).sum::<f64>() / 3.0
+        });
+        assert!(melange < 8.0, "Ghost(0.5) : moitie piece, moitie fond : ecart moyen {melange:.1}");
+        // Ghost(0.99) : la piece pleine, presque.
+        let proche = moyenne(&|x, y| ecart(presque.pixel(x, y), plein.pixel(x, y)) as f64);
+        let loin = bloc_px.iter().filter(|&&(x, y)| ecart(presque.pixel(x, y), plein.pixel(x, y)) > 40).count();
+        assert!(proche < 3.0 && loin * 100 < bloc_px.len(), "Ghost(0.99) comme Solid : ecart moyen {proche:.2}, {loin} pixels loin");
+        // Les traits verts : devant, net sur le fantome ; derriere, attenue
+        // (cache par la piece pleine, presque cache par Ghost(0.99)).
+        let verts = |image: &Image| pixels.iter().filter(|&&(x, y)| {
+            let p = image.pixel(x, y);
+            p[1] > 200 && p[0] < 90 && p[2] < 90
+        }).count();
+        let (v_plein, v_cache, v_moitie, v_presque) = (verts(&plein), verts(&cache), verts(&moitie), verts(&presque));
+        assert!(v_cache > v_plein + 20, "le bloc plein cache le trait de derriere : {v_plein} contre {v_cache}");
+        assert!(v_moitie.abs_diff(v_plein) <= 6 && v_presque.abs_diff(v_plein) <= 6, "seul le trait de devant est net : {v_moitie}, {v_presque} pour {v_plein}");
     }
 
     /// Rendu : le ciel et le soleil eclairent, le sol montre l'ombre ; la

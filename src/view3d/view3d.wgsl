@@ -293,6 +293,21 @@ fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: In
 
 @fragment
 fn fs_trait(v: TraitOut) -> @location(0) vec4<f32> {
+    return couleur_trait(v);
+}
+
+// Croquis : un trait devant la couche des fantomes (sa profondeur, en groupe
+// 1), redessine net par-dessus elle ; ailleurs, rien (deja dessine).
+@fragment
+fn fs_trait_devant(v: TraitOut) -> @location(0) vec4<f32> {
+    let z = textureLoad(profondeurs, vec2<i32>(floor(v.clip.xy)), 0);
+    if z <= 0.0 || v.clip.z < z {
+        discard;
+    }
+    return couleur_trait(v);
+}
+
+fn couleur_trait(v: TraitOut) -> vec4<f32> {
     if coupe(v.world, v.params) {
         discard;
     }
@@ -506,6 +521,27 @@ struct CroquisOut {
 
 @fragment
 fn fs_face_croquis(v: FaceOut, @builtin(front_facing) devant: bool) -> CroquisOut {
+    var o = face_croquis(v, devant);
+    o.color = sortie(o.color.rgb, 1.0);
+    return o;
+}
+
+// Fantomes en croquis (Ghost, ou teinte translucide) : le meme croquis, dans
+// une couche a part (couleur lineaire et opacite, normale, profondeur propre),
+// derriere ce qui est deja dessine (faces opaques, traits) : la profondeur
+// principale est lue. La couche est ensuite posee sur l'image (fs_fantomes).
+@fragment
+fn fs_face_fantome(v: FaceOut, @builtin(front_facing) devant: bool) -> CroquisOut {
+    var o = face_croquis(v, devant);
+    if v.clip.z < textureLoad(profondeurs, vec2<i32>(floor(v.clip.xy)), 0) {
+        discard;
+    }
+    o.color = vec4<f32>(o.color.rgb, v.color.a * v.params.z);
+    return o;
+}
+
+// Le croquis d'une face : couleur lineaire (alpha 1) et normale.
+fn face_croquis(v: FaceOut, devant: bool) -> CroquisOut {
     // Les hachures d'abord (derivees : avant tout discard). Projection
     // triplanaire dans le repere de l'objet : elles le suivent.
     // Trois directions : une diagonale, l'autre, puis une troisieme (plus sombre).
@@ -530,7 +566,7 @@ fn fs_face_croquis(v: FaceOut, @builtin(front_facing) devant: bool) -> CroquisOu
             c = lineaire(frame.cap.rgb);
         }
         o.normal = vec4<f32>(normalize(frame.section.xyz) * 0.5 + 0.5, 1.0);
-        o.color = sortie(mix(fond, c, 0.5), 1.0);
+        o.color = vec4<f32>(mix(fond, c, 0.5), 1.0);
         return o;
     }
     // Paliers d'ombre : un jeu, deux croises, puis plus serre.
@@ -543,12 +579,15 @@ fn fs_face_croquis(v: FaceOut, @builtin(front_facing) devant: bool) -> CroquisOu
     if v.params.y > 0.5 {
         c = mix(c, lineaire(SURBRILLANCE), 0.45);
     }
-    o.color = sortie(c, 1.0);
+    o.color = vec4<f32>(c, 1.0);
     return o;
 }
 
+// Pour les contours : la profondeur et les normales du croquis, ou celles de
+// la couche des fantomes (avec sa couleur, binding 2).
 @group(1) @binding(0) var profondeurs: texture_depth_2d;
 @group(1) @binding(1) var normales: texture_2d<f32>;
+@group(1) @binding(2) var couleurs_fantomes: texture_2d<f32>;
 
 struct PleinOut {
     @builtin(position) clip: vec4<f32>,
@@ -628,13 +667,19 @@ fn arete(c: vec2<f32>, r: f32) -> f32 {
     return e;
 }
 
-@fragment
-fn fs_contours(v: PleinOut) -> @location(0) vec4<f32> {
+// Le trait sous un pixel : sa force, la profondeur sous le pixel, et l'ancre
+// (le pixel de la piece qui le porte : lui-meme, ou un voisin au bord).
+struct TraitCroquis {
+    e: f32,
+    z: f32,
+    ancre: vec2<i32>,
+};
+
+fn trait_croquis(px: vec2<f32>) -> TraitCroquis {
     var voisins = array<vec2<f32>, 8>(
         vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
         vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0)
     );
-    let px = v.clip.xy;
     let r = max(1.0, round(frame.size.z));
     let ici = vec2<i32>(floor(px));
     let z = charger_z(ici);
@@ -660,9 +705,32 @@ fn fs_contours(v: PleinOut) -> @location(0) vec4<f32> {
         let pression = 0.65 + 0.35 * bruit3(a * 2.3 + vec3<f32>(3.1, 7.7, 1.3));
         e = arete(px + j * 1.5 * frame.size.z, r) * pression;
     }
+    return TraitCroquis(e, z, ancre);
+}
+
+@fragment
+fn fs_contours(v: PleinOut) -> @location(0) vec4<f32> {
+    let t = trait_croquis(v.clip.xy);
     let encre = lineaire(ENCRE);
-    if z <= 0.0 {
-        return sortie(mix(papier(px), encre, e), 1.0);
+    if t.z <= 0.0 {
+        return sortie(mix(papier(v.clip.xy), encre, t.e), 1.0);
     }
-    return sortie(encre, e);
+    return sortie(encre, t.e);
+}
+
+// La couche des fantomes posee sur l'image : son croquis et ses contours (sur
+// sa propre profondeur), attenues par l'opacite de la piece. Ghost(1) : comme
+// une piece pleine, Ghost(0) : rien.
+@fragment
+fn fs_fantomes(v: PleinOut) -> @location(0) vec4<f32> {
+    let t = trait_croquis(v.clip.xy);
+    let taille = vec2<i32>(textureDimensions(couleurs_fantomes));
+    let ici = textureLoad(couleurs_fantomes, clamp(vec2<i32>(floor(v.clip.xy)), vec2<i32>(0), taille - 1), 0);
+    let encre = lineaire(ENCRE);
+    if t.z <= 0.0 {
+        // Autour de la piece : son contour seul, a son opacite.
+        let a = textureLoad(couleurs_fantomes, clamp(t.ancre, vec2<i32>(0), taille - 1), 0).a;
+        return sortie(encre, t.e * a);
+    }
+    return sortie(mix(ici.rgb, encre, t.e), ici.a);
 }

@@ -88,6 +88,21 @@ struct Ombres {
 #[cfg(feature = "view3d")]
 const FORMAT_NORMALES: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
+/// La couche des fantomes du croquis (a la taille de la profondeur) : couleur
+/// lineaire et opacite, normales, profondeur propre ; et le groupe qui les
+/// donne a la passe qui la pose sur l'image.
+#[cfg(feature = "view3d")]
+struct Fantomes {
+    _textures: [wgpu::Texture; 3],
+    couleur: wgpu::TextureView,
+    normales: wgpu::TextureView,
+    profondeur: wgpu::TextureView,
+    groupe: wgpu::BindGroup,
+}
+
+/// Format de la couleur de la couche des fantomes (lineaire, avec l'opacite).
+const FORMAT_FANTOMES: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
 /// Les normales du rendu croquis (a la taille de la profondeur) et le groupe
 /// qui les donne, avec la profondeur, a la passe des contours.
 #[cfg(feature = "view3d")]
@@ -222,6 +237,11 @@ struct Cible {
     /// Rendu Ombree : les faces qui portent ombre, dessinees dans la carte
     /// des ombres avant la passe.
     ombres: Option<Vec<Appel>>,
+    /// Croquis avec des fantomes : leurs faces (dans la couche a part), les
+    /// traits a redessiner la ou ils sont devant elle, puis ce qui se pose
+    /// par-dessus (traits par-dessus, reperes) ; `appels` n'a alors que ce
+    /// qui passe avant la couche (traits, translucides).
+    fantomes: Option<(Vec<Appel>, Vec<Appel>, Vec<Appel>)>,
     /// Ou dessiner, en pixels physiques (x, y, largeur, hauteur).
     viewport: [f32; 4],
     vu: u64,
@@ -245,6 +265,11 @@ pub(crate) class Gpu {
     contours: wgpu::RenderPipeline,
     disposition_croquis: wgpu::BindGroupLayout,
     textures_croquis: Option<Croquis>,
+    faces_fantomes: wgpu::RenderPipeline,
+    pose_fantomes: wgpu::RenderPipeline,
+    traits_devant: wgpu::RenderPipeline,
+    disposition_fantomes: wgpu::BindGroupLayout,
+    textures_fantomes: Option<Fantomes>,
     profondeur_seule: wgpu::RenderPipeline,
     traceur: Option<super::Traceur>,
     /// Le GPU du rendu hors fenetre (son accumulation ne s'affiche pas).
@@ -411,6 +436,69 @@ pub(crate) class Gpu {
             }),
             multiview: None,
         });
+        // Les fantomes du croquis : leurs faces dans une couche a part (couleur,
+        // normales, profondeur propre ; la profondeur principale est lue, en
+        // groupe 1), puis la couche posee sur l'image, avec ses contours.
+        let faces_fantomes = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d faces fantomes"),
+            layout: Some(&agencement_contours),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_face_translucide", buffers: &faces_tampons },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_face_fantome",
+                targets: &[
+                    Some(wgpu::ColorTargetState { format: FORMAT_FANTOMES, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                    Some(wgpu::ColorTargetState { format: FORMAT_NORMALES, blend: None, write_mask: wgpu::ColorWrites::ALL }),
+                ],
+            }),
+            multiview: None,
+        });
+        let texture_lue = |binding: u32, sample_type| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture { sample_type, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+            count: None,
+        };
+        let disposition_fantomes = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("view3d fantomes"),
+            entries: &[
+                texture_lue(0, wgpu::TextureSampleType::Depth),
+                texture_lue(1, wgpu::TextureSampleType::Float { filterable: false }),
+                texture_lue(2, wgpu::TextureSampleType::Float { filterable: false }),
+            ],
+        });
+        let agencement_fantomes = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d fantomes"), bind_group_layouts: &[&disposition, &disposition_fantomes], push_constant_ranges: &[] });
+        let pose_fantomes = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d pose des fantomes"),
+            layout: Some(&agencement_fantomes),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_plein", buffers: &[] },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_fantomes",
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview: None,
+        });
+        let traits_devant = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("view3d traits devant les fantomes"),
+            layout: Some(&agencement_fantomes),
+            vertex: wgpu::VertexState { module: &module, entry_point: "vs_trait", buffers: &traits_tampons },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: "fs_trait_devant",
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview: None,
+        });
         // Ombree : la carte des ombres (profondeur vue du soleil, Z droit :
         // 0 pres, effacee a 1, `Less`), lue par une comparaison filtree.
         let disposition_ombre = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -508,6 +596,11 @@ pub(crate) class Gpu {
             contours,
             disposition_croquis,
             textures_croquis: None,
+            faces_fantomes,
+            pose_fantomes,
+            traits_devant,
+            disposition_fantomes,
+            textures_fantomes: None,
             profondeur_seule,
             traceur: super::Traceur::new(device, format),
             hors_ecran: false,
@@ -566,6 +659,35 @@ pub(crate) class Gpu {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&vue_normales) },
             ],
         });
+        // La couche des fantomes du croquis, a la meme taille.
+        let texture_couche = |nom: &str, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(nom),
+                size: wgpu::Extent3d { width: l, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+        };
+        let textures = [
+            texture_couche("view3d fantomes couleur", FORMAT_FANTOMES),
+            texture_couche("view3d fantomes normales", FORMAT_NORMALES),
+            texture_couche("view3d fantomes profondeur", DEPTH_FORMAT),
+        ];
+        let [couleur, normales_f, profondeur_f] = [0, 1, 2].map(|k| textures[k].create_view(&Default::default()));
+        let groupe_f = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("view3d fantomes"),
+            layout: &self.disposition_fantomes,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&profondeur_f) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&normales_f) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&couleur) },
+            ],
+        });
+        self.textures_fantomes = Some(Fantomes { _textures: textures, couleur, normales: normales_f, profondeur: profondeur_f, groupe: groupe_f });
         self.textures_croquis = Some(Croquis { _normales: normales, vue: vue_normales, groupe });
         self.profondeur = Some((texture, vue));
     }
@@ -615,6 +737,7 @@ pub(crate) class Gpu {
         let oeil = camera.oeil();
         let mut instances: Vec<InstanceGpu> = vec![];
         let (mut opaques, mut traits, mut translucides): (Vec<Appel>, Vec<Appel>, Vec<(f32, Appel)>) = (vec![], vec![], vec![]);
+        let mut fantomes: Vec<Appel> = vec![];
         for (id, m) in &vue.maillages {
             let i = &m.instance;
             if i.style == Style::Hidden {
@@ -641,7 +764,18 @@ pub(crate) class Gpu {
                 let tout_translucide = matches!(i.style, Style::Ghost(_)) || i.color[3] < 0.999;
                 let centre = modele.transform_point3((m.geometrie.min + m.geometrie.max) * 0.5);
                 let loin = (centre - oeil).length();
-                for (n, mc) in g.morceaux.iter().enumerate() {
+                // En croquis, un fantome reste un croquis : dans la couche a
+                // part, attenue par son opacite (rien s'il est invisible).
+                if croquis && tout_translucide && opacite * i.color[3] > 1e-3 {
+                    for (n, mc) in g.morceaux.iter().enumerate() {
+                        for (translucides, la) in [(false, &mc.opaques), (true, &mc.translucides)] {
+                            if la.is_some() {
+                                fantomes.push(Appel::Faces { maillage: k, morceau: n, translucides, passe_translucide: true, croquis: true, profondeur: false, ombree: false, instance: faces });
+                            }
+                        }
+                    }
+                }
+                for (n, mc) in g.morceaux.iter().enumerate().filter(|_| !(croquis && tout_translucide)) {
                     if mc.opaques.is_some() {
                         let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, croquis: croquis && !tout_translucide, profondeur: rendu && !tout_translucide, ombree: ombree && !tout_translucide, instance: faces };
                         if tout_translucide {
@@ -658,7 +792,8 @@ pub(crate) class Gpu {
             if let Some(a) = &g.aretes {
                 // En croquis, les contours tracent deja les aretes vives des pieces
                 // pleines ; en rendu, elles sont dans l'image.
-                let aretes_vives = i.edges && !((croquis || rendu) && i.style == Style::Solid && i.color[3] >= 0.999);
+                // Les fantomes aussi en croquis : leur couche a ses contours.
+                let aretes_vives = i.edges && !(croquis || rendu && i.style == Style::Solid && i.color[3] >= 0.999);
                 let sommets = if i.style == Style::Wire { a.toutes } else if aretes_vives { a.vives } else { 0 };
                 if sommets > 0 {
                     traits.push(Appel::Aretes { maillage: k, sommets, instance: aretes });
@@ -850,7 +985,7 @@ pub(crate) class Gpu {
                 layout: &self.disposition,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforme.as_entire_binding() }],
             });
-            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, rendu: None, ombres: None, viewport, vu: image });
+            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, rendu: None, ombres: None, fantomes: None, viewport, vu: image });
         }
         let cible = self.cibles.get_mut(&cle).expect("cible creee");
         queue.write_buffer(&cible.uniforme, 0, bytemuck::bytes_of(&u));
@@ -865,6 +1000,14 @@ pub(crate) class Gpu {
         });
         cible.reperes = (!reperes.is_empty()).then(|| {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d reperes"), contents: bytemuck::cast_slice(&reperes), usage: wgpu::BufferUsages::VERTEX })
+        });
+        // Croquis avec des fantomes : les traits par-dessus et les reperes se
+        // posent apres leur couche.
+        cible.fantomes = (croquis && !fantomes.is_empty()).then(|| {
+            let (apres, avant): (Vec<Appel>, Vec<Appel>) = std::mem::take(&mut appels).into_iter().partition(|a| matches!(a, Appel::Dessus { .. } | Appel::Reperes { .. }));
+            appels = avant;
+            let traits = appels.iter().filter(|a| matches!(a, Appel::Traits { .. } | Appel::Aretes { .. })).cloned().collect();
+            (fantomes, traits, apres)
         });
         cible.appels = appels;
         cible.croquis = premiers;
@@ -959,19 +1102,60 @@ pub(crate) class Gpu {
                 passe.set_bind_group(1, &t.groupe, &[]);
                 passe.draw(0..3, 0..1);
             }
-            let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("view3d croquis dessus"),
-                color_attachments: &[couleur(wgpu::LoadOp::Load)],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: profondeur,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
+            let (Some((faces, traits_devant, apres)), Some(f)) = (&c.fantomes, &self.textures_fantomes) else {
+                let mut passe = passe_chargee(encodeur, "view3d croquis dessus", cible, profondeur, false);
+                placer(&mut passe);
+                self.dessiner(&mut passe, c, &c.appels);
+                return;
+            };
+            // La couche des fantomes : le plus proche par pixel, derriere les
+            // faces opaques (profondeur principale lue, groupe 1 ; les traits
+            // n'y sont pas encore : ils n'y font pas de trous).
+            {
+                let efface = |vue| Some(wgpu::RenderPassColorAttachment { view: vue, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } });
+                let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("view3d croquis fantomes"),
+                    color_attachments: &[efface(&f.couleur), efface(&f.normales)],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &f.profondeur,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                placer(&mut passe);
+                passe.set_bind_group(1, &t.groupe, &[]);
+                self.dessiner(&mut passe, c, faces);
+            }
+            // Les traits (et translucides), sous la couche : attenues la ou un
+            // fantome passe devant eux.
+            {
+                let mut passe = passe_chargee(encodeur, "view3d croquis dessus", cible, profondeur, true);
+                placer(&mut passe);
+                self.dessiner(&mut passe, c, &c.appels);
+            }
+            // La couche posee sur l'image, avec ses contours, a l'opacite des pieces.
+            {
+                let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("view3d croquis pose des fantomes"),
+                    color_attachments: &[couleur(wgpu::LoadOp::Load)],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                placer(&mut passe);
+                passe.set_pipeline(&self.pose_fantomes);
+                passe.set_bind_group(0, &c.groupe, &[]);
+                passe.set_bind_group(1, &f.groupe, &[]);
+                passe.draw(0..3, 0..1);
+            }
+            // Les traits devant un fantome, redessines nets ; puis ce qui se pose par-dessus.
+            let mut passe = passe_chargee(encodeur, "view3d croquis dessus des fantomes", cible, profondeur, false);
             placer(&mut passe);
-            self.dessiner(&mut passe, c, &c.appels);
+            passe.set_bind_group(1, &f.groupe, &[]);
+            self.dessiner_traits(&mut passe, c, traits_devant, &self.traits_devant);
+            self.dessiner(&mut passe, c, apres);
             return;
         }
         // Ombree : la carte des ombres d'abord (toute la carte, vue du soleil).
@@ -1017,6 +1201,30 @@ pub(crate) class Gpu {
         self.dessiner(&mut passe, c, &c.appels);
     }
 
+    /// Les traits et aretes de `appels`, avec le pipeline `pipeline` (meme
+    /// tampons que `self.traits`) ; le reste est ignore.
+    fn dessiner_traits<'p>(&'p self, passe: &mut wgpu::RenderPass<'p>, c: &'p Cible, appels: &'p [Appel], pipeline: &'p wgpu::RenderPipeline) {
+        let Some(instances) = c.instances.as_ref() else { return };
+        passe.set_bind_group(0, &c.groupe, &[]);
+        passe.set_pipeline(pipeline);
+        passe.set_vertex_buffer(1, instances.slice(..));
+        for appel in appels {
+            match appel {
+                Appel::Traits { premier, sommets, instance } => {
+                    let Some(t) = &c.traits else { continue };
+                    passe.set_vertex_buffer(0, t.slice(..));
+                    passe.draw(*premier..*premier + *sommets, *instance..*instance + 1);
+                }
+                Appel::Aretes { maillage, sommets, instance } => {
+                    let Some(a) = self.maillages.get(maillage).and_then(|g| g.aretes.as_ref()) else { continue };
+                    passe.set_vertex_buffer(0, a.tampon.slice(..));
+                    passe.draw(0..*sommets, *instance..*instance + 1);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn dessiner<'p>(&'p self, passe: &mut wgpu::RenderPass<'p>, c: &'p Cible, appels: &'p [Appel]) {
         let instances = c.instances.as_ref();
         passe.set_bind_group(0, &c.groupe, &[]);
@@ -1027,6 +1235,8 @@ pub(crate) class Gpu {
                     let Some((indices, n)) = (if *translucides { &mc.translucides } else { &mc.opaques }) else { continue };
                     passe.set_pipeline(if *profondeur {
                         &self.profondeur_seule
+                    } else if *croquis && *passe_translucide {
+                        &self.faces_fantomes
                     } else if *croquis {
                         &self.faces_croquis
                     } else if *passe_translucide {
@@ -1679,4 +1889,21 @@ pub(crate) fn mesurer_un_geste(vue: &View3d, largeur: u32, hauteur: u32, cameras
         images.push((n, ms, image));
     }
     Ok(images)
+}
+
+/// Une passe sur la cible et la profondeur, chargees (`garder` : la
+/// profondeur est gardee pour la suite).
+#[cfg(feature = "view3d")]
+fn passe_chargee<'e>(encodeur: &'e mut wgpu::CommandEncoder, nom: &str, cible: &'e wgpu::TextureView, profondeur: &'e wgpu::TextureView, garder: bool) -> wgpu::RenderPass<'e> {
+    encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some(nom),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: cible, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+            view: profondeur,
+            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: if garder { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
+            stencil_ops: None,
+        }),
+        timestamp_writes: None,
+        occlusion_query_set: None,
+    })
 }
