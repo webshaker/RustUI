@@ -101,6 +101,7 @@ struct Fantomes {
 }
 
 /// Format de la couleur de la couche des fantomes (lineaire, avec l'opacite).
+#[cfg(feature = "view3d")]
 const FORMAT_FANTOMES: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 /// Les normales du rendu croquis (a la taille de la profondeur) et le groupe
