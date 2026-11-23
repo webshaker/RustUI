@@ -1824,6 +1824,10 @@ pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Res
     Ok(images)
 }
 
+/// Preparations (ms), ms par echantillon selon le lot, debruiteur, affichage.
+#[cfg(all(test, feature = "view3d"))]
+pub(crate) type Passes = (Vec<f64>, Vec<(u32, f64)>, f64, f64);
+
 /// Mesure du trace (tests, a la main) : chaque etape attendue a part, sur un
 /// peripherique a soi. `vues` : la meme scene a des etats successifs
 /// (chargement, puis changements) ; rend la duree de chaque preparation (ms :
@@ -1831,7 +1835,7 @@ pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Res
 /// pour des lots de `lots` echantillons, celle du debruiteur et celle de
 /// l'affichage (meilleure de plusieurs).
 #[cfg(all(test, feature = "view3d"))]
-pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lots: &[u32]) -> Result<(Vec<f64>, Vec<(u32, f64)>, f64, f64), String> {
+pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lots: &[u32]) -> Result<Passes, String> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
     let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
         .ok_or("view3d : aucun adaptateur graphique")?;
