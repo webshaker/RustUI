@@ -2634,6 +2634,17 @@ mod tests {
         mesurer_jusqu_a_propre(&proche);
     }
 
+    /// Une boite ouverte vers le haut (fond et quatre parois, sans epaisseur),
+    /// de `cote` de large et `hauteur` de haut, posee sur le sol.
+    fn boite_ouverte(cote: f32, hauteur: f32) -> MeshData {
+        let c = cote * 0.5;
+        let positions = vec![[-c, -c, 0.0], [c, -c, 0.0], [c, c, 0.0], [-c, c, 0.0], [-c, -c, hauteur], [c, -c, hauteur], [c, c, hauteur], [-c, c, hauteur]];
+        // Fond, puis les parois ; normales vers l'interieur.
+        let quads = [[0u32, 1, 2, 3], [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3], [3, 7, 4, 0]];
+        let indices = quads.iter().flat_map(|q| [q[0], q[1], q[2], q[0], q[2], q[3]]).collect();
+        MeshData { positions, indices, normals: None, colors: None }
+    }
+
     /// Une sphere lisse (normales) de rayon 1, posee sur le sol.
     fn sphere_lisse(nu: usize, nv: usize) -> MeshData {
         let mut positions = vec![];
@@ -2655,9 +2666,11 @@ mod tests {
         MeshData { positions, indices, normals, colors: None }
     }
 
-    /// Mesure (a la main) : la justesse du trace, sur le bloc brillant et la
-    /// sphere brillante. Rend chaque scene a 16, 64, 256 et 2048 echantillons
-    /// (bruts, et debruites a 16 et 64) dans target/view3d-tests/justesse,
+    /// Mesure (a la main) : la justesse du trace, sur le bloc brillant, la
+    /// sphere brillante et un coffre ouvert jaune avec une bille brillante au
+    /// fond (lucioles). Rend chaque scene a 16, 64, 256 et 2048 echantillons
+    /// (bruts, et debruites a 16, 64 et 256), compte les points isoles, dans
+    /// target/view3d-tests/justesse,
     /// prefixes par RUSTUI_ETIQUETTE (« avant » par defaut). Avec « apres »,
     /// compare aussi aux images « avant » : ecart quadratique (sur 255) de
     /// chaque nombre d'echantillons a la reference de 2048 de sa version, et
@@ -2677,7 +2690,35 @@ mod tests {
         let s = sphere.add_mesh(sphere_lisse(128, 64));
         sphere.set_instance(s, Instance { color: [0.25, 0.45, 0.8, 1.0], ..Default::default() });
         sphere.set_instance_material(s, Material { roughness: 0.25, specular: 1.0 });
+        // Un coffre ouvert vers le haut, interieur jaune brillant : eclaire
+        // surtout en indirect (le cas des lucioles du robot de Bool3D).
+        let mut coffre = View3d::new();
+        let c = coffre.add_mesh(boite_ouverte(2.0, 1.8));
+        coffre.set_instance(c, Instance { color: [0.95, 0.78, 0.12, 1.0], ..Default::default() });
+        coffre.set_instance_material(c, Material { roughness: 0.35, specular: 1.0 });
+        // Au fond, une bille tres brillante : les chemins diffus -> speculaire etroit -> soleil.
+        let bille = coffre.add_mesh(sphere_lisse(64, 32));
+        coffre.set_instance(bille, Instance { color: [0.8, 0.8, 0.8, 1.0], transform: (Mat4::from_translation(Vec3::new(0.3, -0.2, 0.0)) * Mat4::from_scale(Vec3::splat(0.45))).to_cols_array_2d(), ..Default::default() });
+        coffre.set_instance_material(bille, Material { roughness: 0.05, specular: 1.0 });
         let rmse = |a: &Image, b: &Image| (a.rgba.iter().zip(&b.rgba).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.rgba.len() as f64).sqrt();
+        // Les points isoles : plus clairs de 40 (sur 255) que le plus clair de leurs 8 voisins.
+        let isoles = |i: &Image| {
+            let (l, h) = (i.width as usize, i.height as usize);
+            let y = |x: usize, z: usize| {
+                let p = &i.rgba[4 * (z * l + x)..];
+                (p[0] as i32 * 54 + p[1] as i32 * 183 + p[2] as i32 * 19) / 256
+            };
+            let mut n = 0;
+            for z in 1..h - 1 {
+                for x in 1..l - 1 {
+                    let voisins = (0..9).filter(|k| *k != 4).map(|k| y(x + k % 3 - 1, z + k / 3 - 1)).max().unwrap();
+                    if y(x, z) > voisins + 40 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
         let lire = |nom: &str| -> Option<Image> {
             let mut lecteur = png::Decoder::new(std::fs::File::open(dossier.join(nom)).ok()?).read_info().ok()?;
             let mut rgba = vec![0; lecteur.output_buffer_size()];
@@ -2685,22 +2726,22 @@ mod tests {
             rgba.truncate(info.buffer_size());
             (info.color_type == png::ColorType::Rgba).then_some(Image { width: info.width, height: info.height, rgba })
         };
-        for (nom, mut v) in [("bloc", bloc), ("sphere", sphere)] {
+        for (nom, mut v) in [("bloc", bloc), ("sphere", sphere), ("coffre", coffre)] {
             v.set_background_preset(BackgroundPreset::LightGrey);
             v.set_render_style(RenderStyle::RayTraced);
             v.set_view(StdView::Iso);
             let mut images = std::collections::HashMap::new();
-            for (spp, debruite) in [(2048, false), (16, false), (64, false), (256, false), (16, true), (64, true)] {
+            for (spp, debruite) in [(2048, false), (16, false), (64, false), (256, false), (16, true), (64, true), (256, true)] {
                 v.set_raytrace_denoise(debruite);
                 let debut = std::time::Instant::now();
                 let i = v.render_with_samples(480, 360, None, spp).unwrap();
                 let fichier = format!("{etiquette}_{nom}_{spp}{}.png", if debruite { "_debruite" } else { "" });
                 i.save_png(dossier.join(&fichier)).unwrap();
-                eprintln!("{fichier} en {:.0} ms", debut.elapsed().as_secs_f64() * 1000.0);
+                eprintln!("{fichier} en {:.0} ms, {} points isoles", debut.elapsed().as_secs_f64() * 1000.0, isoles(&i));
                 images.insert((spp, debruite), i);
             }
             let reference = &images[&(2048, false)];
-            for (spp, debruite) in [(16, false), (64, false), (256, false), (16, true), (64, true)] {
+            for (spp, debruite) in [(16, false), (64, false), (256, false), (16, true), (64, true), (256, true)] {
                 let suffixe = if debruite { "_debruite" } else { "" };
                 let ici = rmse(&images[&(spp, debruite)], reference);
                 match (lire(&format!("avant_{nom}_{spp}{suffixe}.png")), lire(&format!("avant_{nom}_2048.png"))) {

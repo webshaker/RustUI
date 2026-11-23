@@ -339,6 +339,20 @@ fn deballer(c: u32) -> vec3<f32> {
     return vec3<f32>(f32(c & 255u), f32((c >> 8u) & 255u), f32((c >> 16u) & 255u)) / 255.0;
 }
 
+// Au-dela du premier impact, une contribution d'un echantillon est plafonnee
+// (luminance PLAFOND : quelques fois un blanc eclaire par le soleil) : les
+// rares chemins enormes (diffus, puis speculaire etroit, puis soleil) ne
+// font plus de lucioles. Le premier impact (direct) n'est pas plafonne.
+const PLAFOND: f32 = 4.0;
+
+fn plafond(c: vec3<f32>, rebond: i32) -> vec3<f32> {
+    let y = luminance(c);
+    if rebond == 0 || y <= PLAFOND {
+        return c;
+    }
+    return c * (PLAFOND / y);
+}
+
 // Un echantillon du pixel : la radiance lineaire.
 fn echantillon(px: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>(px.x / rt.viewport.z * 2.0 - 1.0, 1.0 - px.y / rt.viewport.w * 2.0);
@@ -348,6 +362,10 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
     var d = normalize(b.xyz / b.w - o);
     var lumiere = vec3<f32>(0.0);
     var poids = vec3<f32>(1.0);
+    // La rugosite minimale du chemin (regularisation) : elle ne fait que
+    // croitre ; 0,3 des le premier rebond, 0,5 apres un rebond diffus,
+    // et au moins celle du lobe speculaire precedent.
+    var rugosite_min = 0.0;
     let eps = rt.scene.x;
     g_t = -1.0;
     g_n = vec3<f32>(0.0, 0.0, 1.0);
@@ -375,7 +393,7 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             if rebond == 0 {
                 return aces_inverse(rt.fond.rgb);
             }
-            lumiere = lumiere + poids * ciel(d);
+            lumiere = lumiere + plafond(poids * ciel(d), rebond);
             break;
         }
         let inst = instances[t.instance];
@@ -420,7 +438,7 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             g_albedo = albedo;
         }
         let v = -d;
-        let rugosite = clamp(inst.materiau.x, 0.03, 1.0);
+        let rugosite = max(clamp(inst.materiau.x, 0.03, 1.0), rugosite_min);
         let a = rugosite * rugosite;
         let f0 = 0.08 * clamp(inst.materiau.y, 0.0, 1.0);
         let po = p + n * eps;
@@ -430,7 +448,7 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
         if nl > 0.0 && !cache(po, l) {
             let fv = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
             let brdf = albedo * (1.0 - fv) / PI + vec3<f32>(ggx(n, v, l, a, f0));
-            lumiere = lumiere + poids * brdf * rt.scene.z * nl;
+            lumiere = lumiere + plafond(poids * brdf * rt.scene.z * nl, rebond);
         }
         // Le rebond : speculaire avec la probabilite fv (Fresnel vu de v),
         // sinon diffus (dont le poids, albedo, porte deja le 1 - fv du soleil).
@@ -450,9 +468,11 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
             let l_v = lambda_(nv, a);
             poids = poids * (f / fv) * (1.0 + l_v) / (1.0 + l_v + lambda_(nl2, a));
+            rugosite_min = max(rugosite_min, max(rugosite, 0.3));
         } else {
             d = cosinus_hemisphere(n);
             poids = poids * albedo;
+            rugosite_min = max(rugosite_min, 0.5);
         }
         o = po;
     }

@@ -50,7 +50,26 @@ fn fs_afficher(v: PleinOut) -> @location(0) vec4<f32> {
     let y = min(u32(max(v.clip.y - rt.viewport.y, 0.0)), h - 1u);
     let i = y * l + x;
     // La moyenne de la radiance lineaire.
-    var c = vec3<f32>(somme[4u * i], somme[4u * i + 1u], somme[4u * i + 2u]) / f32(max(rt.compte.z, 1u));
+    let n = f32(max(rt.compte.z, 1u));
+    var c = vec3<f32>(somme[4u * i], somme[4u * i + 1u], somme[4u * i + 2u]) / n;
+    // Les valeurs aberrantes : un pixel ne depasse pas 1,5 fois le plus clair
+    // de ses 8 voisins (une luciole isolee ; un reflet en a de clairs autour).
+    let poids_y = vec3<f32>(0.2126, 0.7152, 0.0722);
+    var voisins = 0.0;
+    for (var k = 0u; k < 9u; k = k + 1u) {
+        let qx = i32(x) + i32(k % 3u) - 1;
+        let qy = i32(y) + i32(k / 3u) - 1;
+        if k == 4u || qx < 0 || qy < 0 || qx >= i32(l) || qy >= i32(h) {
+            continue;
+        }
+        let j = u32(qy) * l + u32(qx);
+        voisins = max(voisins, dot(vec3<f32>(somme[4u * j], somme[4u * j + 1u], somme[4u * j + 2u]) / n, poids_y));
+    }
+    let yc = dot(c, poids_y);
+    let limite = 1.5 * voisins + 0.02;
+    if yc > limite {
+        c = c * (limite / yc);
+    }
     // Debruite tant que les echantillons sont peu nombreux, puis l'image
     // brute a l'approche du nombre vise ; pas sur le fond. Le debruiteur
     // rend une couleur comprimee (c / (1 + y)) : decomprimee ici.
