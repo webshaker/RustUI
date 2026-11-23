@@ -83,7 +83,7 @@ pub(crate) fn rendre_arbre<M>(vue: &Element<'_, M>, arbre: &Tree, racine: &layou
 
 /// Comme `rendre_arbre`, avec par-dessus les calques des widgets (un panneau
 /// deroule, une bulle), comme dans la fenetre.
-#[cfg(feature = "testing")]
+#[cfg(all(test, feature = "testing"))]
 pub(crate) fn rendre_avec_calques<M>(vue: &mut Element<'_, M>, arbre: &mut Tree, racine: &layout::Node, curseur: mouse::Cursor) -> tiny_skia::Pixmap {
     use iced::advanced::Renderer as _;
     let mut renderer = moteur();

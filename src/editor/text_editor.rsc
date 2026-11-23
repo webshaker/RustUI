@@ -467,6 +467,9 @@ pub struct State<Highlighter: text::Highlighter> {
     modifiers: keyboard::Modifiers,
     /// Glisser de la barre horizontale : (x de la souris, decalage) au debut.
     barre: Option<(f32, f32)>,
+    /// Glisser de la barre verticale : (y de la souris, haut de la vue) au
+    /// debut, et le haut de la vue attendu apres les defilements demandes.
+    barre_v: Option<(f32, f32, f32)>,
     highlighter: RefCell<Highlighter>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format_address: usize,
@@ -543,6 +546,7 @@ where
             curseur_vu: Cell::new(None),
             modifiers: keyboard::Modifiers::default(),
             barre: None,
+            barre_v: None,
             highlighter: RefCell::new(Highlighter::new(
                 &self.highlighter_settings,
             )),
@@ -667,17 +671,65 @@ where
             state.modifiers = m;
         }
 
-        // Sans retour a la ligne : molette horizontale, Maj + molette et barre.
+        // Les barres : horizontale (sans retour a la ligne) et verticale.
         let horizontal = self.wrapping == Wrapping::None;
-        let mut dx = 0.0;
+        let text_bounds = layout.bounds().shrink(self.padding);
+        let (dx, contenu, hauteur, dy, ligne) = {
+            let internal = self.content.0.borrow();
+            let buffer = internal.editor.buffer();
+            let dx = if horizontal { defilement_h(state, buffer, internal.editor.cursor_position(), text_bounds.width) } else { 0.0 };
+            let (hauteur, dy) = hauteur_contenu(buffer);
+            (dx, largeur_contenu(buffer), hauteur, dy, buffer.metrics().line_height)
+        };
+        let (bh, bv) = barres(text_bounds, horizontal, contenu, dx, hauteur, dy);
+
+        // Barre verticale : glisser le pouce, ou cliquer la piste pour sauter.
+        // Le defilement passe par `Action::Scroll`, comme la molette, en
+        // lignes entieres comptees depuis la derniere demande (plusieurs
+        // mouvements avant que l'application ne les applique s'additionnent juste).
+        if ligne > 0.0 {
+            let max = (hauteur - text_bounds.height).max(0.0);
+            let lignes = |cible: f32, attendu: f32| ((cible.clamp(0.0, max) - attendu) / ligne).round() as i32;
+            match event {
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                    if let (Some(p), Some((piste, pouce))) = (cursor.position(), bv)
+                        && piste.contains(p)
+                    {
+                        let cible = if pouce.contains(p) {
+                            dy
+                        } else {
+                            // Hors du pouce : il vient sous la souris.
+                            (p.y - piste.y - pouce.height * 0.5) / (piste.height - pouce.height).max(1.0) * max
+                        };
+                        let n = lignes(cible, dy);
+                        if n != 0 {
+                            shell.publish(on_edit(Action::Scroll { lines: n }));
+                        }
+                        state.barre_v = Some((p.y, cible.clamp(0.0, max), dy + n as f32 * ligne));
+                        return event::Status::Captured;
+                    }
+                }
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    if let (Some((y0, d0, attendu)), Some((piste, pouce))) = (state.barre_v, bv) {
+                        let cible = d0 + (position.y - y0) * max / (piste.height - pouce.height).max(1.0);
+                        let n = lignes(cible, attendu);
+                        if n != 0 {
+                            shell.publish(on_edit(Action::Scroll { lines: n }));
+                            state.barre_v = Some((y0, d0, attendu + n as f32 * ligne));
+                        }
+                        return event::Status::Captured;
+                    }
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.barre_v.is_some() => {
+                    state.barre_v = None;
+                    return event::Status::Captured;
+                }
+                _ => {}
+            }
+        }
+
+        // Sans retour a la ligne : molette horizontale, Maj + molette et barre.
         if horizontal {
-            let text_bounds = layout.bounds().shrink(self.padding);
-            let contenu = {
-                let internal = self.content.0.borrow();
-                let buffer = internal.editor.buffer();
-                dx = defilement_h(state, buffer, internal.editor.cursor_position(), text_bounds.width);
-                largeur_contenu(buffer)
-            };
             let mut fixer = |state: &mut State<Highlighter>, d: f32| {
                 state.defile_h.set(d.clamp(0.0, (contenu - text_bounds.width).max(0.0)));
                 shell.request_redraw(window::RedrawRequest::NextFrame);
@@ -695,7 +747,7 @@ where
                     }
                 }
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                    if let (Some(p), Some((piste, pouce))) = (cursor.position(), barre_h(text_bounds, contenu, dx))
+                    if let (Some(p), Some((piste, pouce))) = (cursor.position(), bh)
                         && piste.contains(p)
                     {
                         let debut = if pouce.contains(p) {
@@ -712,7 +764,7 @@ where
                     }
                 }
                 Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    if let (Some((x0, d0)), Some((piste, pouce))) = (state.barre, barre_h(text_bounds, contenu, dx)) {
+                    if let (Some((x0, d0)), Some((piste, pouce))) = (state.barre, bh) {
                         let d = d0 + (position.x - x0) * (contenu - piste.width) / (piste.width - pouce.width).max(1.0);
                         fixer(state, d);
                         return event::Status::Captured;
@@ -1040,15 +1092,18 @@ where
             }
         }
 
-        // Barre horizontale fine, quand la plus longue ligne deborde.
-        if horizontal
-            && let Some((piste, pouce)) = barre_h(text_bounds, largeur_contenu(internal.editor.buffer()), dx)
-        {
+        // Barres fines : horizontale quand la plus longue ligne deborde,
+        // verticale quand le texte depasse la hauteur.
+        let buffer = internal.editor.buffer();
+        let (hauteur, dy) = hauteur_contenu(buffer);
+        let (bh, bv) = barres(text_bounds, horizontal, largeur_contenu(buffer), dx, hauteur, dy);
+        for (barre, glisse) in [(bh, state.barre.is_some()), (bv, state.barre_v.is_some())] {
+            let Some((piste, pouce)) = barre else { continue };
             let arrondi = Border { radius: 3.0.into(), ..Border::default() };
             let mut c = style.value;
             c.a *= 0.12;
             renderer.fill_quad(renderer::Quad { bounds: piste, border: arrondi, ..Default::default() }, c);
-            c.a = style.value.a * if state.barre.is_some() { 0.55 } else { 0.35 };
+            c.a = style.value.a * if glisse { 0.55 } else { 0.35 };
             renderer.fill_quad(renderer::Quad { bounds: pouce, border: arrondi, ..Default::default() }, c);
         }
     }
@@ -1063,16 +1118,19 @@ where
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
 
-        // Sur la barre horizontale, ou en la glissant : la fleche.
-        if self.wrapping == Wrapping::None {
+        // Sur une barre, ou en la glissant : la fleche.
+        {
             let state = tree.state.downcast_ref::<State<Highlighter>>();
-            if state.barre.is_some() {
+            if state.barre.is_some() || state.barre_v.is_some() {
                 return mouse::Interaction::default();
             }
             let text_bounds = layout.bounds().shrink(self.padding);
-            let contenu = largeur_contenu(self.content.0.borrow().editor.buffer());
-            if let (Some(p), Some((piste, _))) = (cursor.position(), barre_h(text_bounds, contenu, state.defile_h.get()))
-                && piste.contains(p)
+            let internal = self.content.0.borrow();
+            let buffer = internal.editor.buffer();
+            let (hauteur, dy) = hauteur_contenu(buffer);
+            let (bh, bv) = barres(text_bounds, self.wrapping == Wrapping::None, largeur_contenu(buffer), state.defile_h.get(), hauteur, dy);
+            if let Some(p) = cursor.position()
+                && [bh, bv].into_iter().flatten().any(|(piste, _)| piste.contains(p))
             {
                 return mouse::Interaction::default();
             }
@@ -1504,17 +1562,61 @@ fn defilement_h<H: text::Highlighter>(
     d
 }
 
+/// Epaisseur des barres de defilement.
+const EPAISSEUR: f32 = 6.0;
+
 /// La barre horizontale (piste, pouce) en bas de la zone de texte, quand le
 /// texte (`contenu` pixels de large) deborde ; le texte est decale de `dx`.
-fn barre_h(zone: Rectangle, contenu: f32, dx: f32) -> Option<(Rectangle, Rectangle)> {
-    const EPAISSEUR: f32 = 6.0;
+/// La piste laisse `retrait` pixels a droite (le coin de la barre verticale).
+fn barre_h(zone: Rectangle, contenu: f32, dx: f32, retrait: f32) -> Option<(Rectangle, Rectangle)> {
     if contenu <= zone.width + 0.5 || zone.width < 4.0 * EPAISSEUR {
         return None;
     }
-    let piste = Rectangle::new(Point::new(zone.x, zone.y + zone.height - EPAISSEUR), Size::new(zone.width, EPAISSEUR));
-    let l = (zone.width * zone.width / contenu).max(2.0 * EPAISSEUR);
+    let piste = Rectangle::new(Point::new(zone.x, zone.y + zone.height - EPAISSEUR), Size::new(zone.width - retrait, EPAISSEUR));
+    let l = (piste.width * zone.width / contenu).max(2.0 * EPAISSEUR);
     let x = piste.x + (piste.width - l) * (dx / (contenu - zone.width)).clamp(0.0, 1.0);
     Some((piste, Rectangle::new(Point::new(x, piste.y), Size::new(l, EPAISSEUR))))
+}
+
+/// La barre verticale (piste, pouce) a droite de la zone de texte, quand le
+/// texte (`contenu` pixels de haut) depasse ; le haut de la vue est a `dy`.
+/// La piste laisse `retrait` pixels en bas (le coin de la barre horizontale).
+fn barre_v(zone: Rectangle, contenu: f32, dy: f32, retrait: f32) -> Option<(Rectangle, Rectangle)> {
+    if contenu <= zone.height + 0.5 || zone.height < 4.0 * EPAISSEUR {
+        return None;
+    }
+    let piste = Rectangle::new(Point::new(zone.x + zone.width - EPAISSEUR, zone.y), Size::new(EPAISSEUR, zone.height - retrait));
+    let l = (piste.height * zone.height / contenu).max(2.0 * EPAISSEUR);
+    let y = piste.y + (piste.height - l) * (dy / (contenu - zone.height)).clamp(0.0, 1.0);
+    Some((piste, Rectangle::new(Point::new(piste.x, y), Size::new(EPAISSEUR, l))))
+}
+
+/// Les deux barres (horizontale si `horizontal`, verticale), qui ne se
+/// croisent pas dans le coin quand toutes deux sont la.
+type Barre = Option<(Rectangle, Rectangle)>;
+fn barres(zone: Rectangle, horizontal: bool, largeur: f32, dx: f32, hauteur: f32, dy: f32) -> (Barre, Barre) {
+    let verticale = barre_v(zone, hauteur, dy, 0.0).is_some();
+    let h = if horizontal { barre_h(zone, largeur, dx, if verticale { EPAISSEUR } else { 0.0 }) } else { None };
+    (h, barre_v(zone, hauteur, dy, if h.is_some() { EPAISSEUR } else { 0.0 }))
+}
+
+/// Hauteur du texte et haut de la vue, en pixels. Les lignes pas encore mises
+/// en page comptent pour une ligne visuelle (exact sans retour a la ligne).
+fn hauteur_contenu(buffer: &iced_graphics::text::cosmic_text::Buffer) -> (f32, f32) {
+    let lh = buffer.metrics().line_height;
+    let scroll = buffer.scroll();
+    let (mut avant, mut total) = (0.0, 0.0);
+    for (i, l) in buffer.lines.iter().enumerate() {
+        let h = match l.layout_opt().as_ref() {
+            Some(lignes) if !lignes.is_empty() => lignes.iter().map(|v| v.line_height_opt.unwrap_or(lh)).sum(),
+            _ => lh,
+        };
+        if i < scroll.line {
+            avant += h;
+        }
+        total += h;
+    }
+    (total, avant + scroll.vertical)
 }
 
 /// Geometrie issue des lignes visibles du moteur, y compris les lignes repliees.
@@ -1577,7 +1679,7 @@ mod tests {
         let etat = State::<highlighter::PlainText> {
             focus: None, last_click: None, drag_click: None, partial_scroll: 0.0,
             defile_h: Cell::new(0.0), curseur_vu: Cell::new(None),
-            modifiers: keyboard::Modifiers::default(), barre: None,
+            modifiers: keyboard::Modifiers::default(), barre: None, barre_v: None,
             highlighter: RefCell::new(highlighter::PlainText::new(&())),
             highlighter_settings: (), highlighter_format_address: 0,
         };
@@ -1630,13 +1732,13 @@ mod tests {
 
         // La barre : visible quand ca deborde, pouce a gauche puis a droite.
         let zone = Rectangle::new(Point::new(50.0, 0.0), Size::new(100.0, 300.0));
-        let (piste, pouce) = barre_h(zone, contenu, 0.0).unwrap();
+        let (piste, pouce) = barre_h(zone, contenu, 0.0, 0.0).unwrap();
         assert_eq!((piste.x, piste.width, piste.y + piste.height), (50.0, 100.0, 300.0));
         assert_eq!(pouce.x, 50.0);
         assert!(pouce.width < 100.0);
-        let (_, pouce) = barre_h(zone, contenu, contenu - 100.0).unwrap();
+        let (_, pouce) = barre_h(zone, contenu, contenu - 100.0, 0.0).unwrap();
         assert!((pouce.x + pouce.width - 150.0).abs() < 0.01);
-        assert!(barre_h(zone, 90.0, 0.0).is_none());
+        assert!(barre_h(zone, 90.0, 0.0, 0.0).is_none());
     }
 }
 
@@ -1668,5 +1770,86 @@ mod curseur_souris {
         let (arbre, racine) = crate::testing::capture::disposer(&editeur, &renderer, 200, 100);
         let i = editeur.as_widget().mouse_interaction(&arbre, Layout::new(&racine), mouse::Cursor::Available(Point::new(100.0, 92.0)), &Rectangle::with_size(Size::new(200.0, 100.0)), &renderer);
         assert_eq!(i, mouse::Interaction::Text);
+    }
+
+    /// Met en page `content` (200 x 100, marge 5), lui passe `e` en `p` et
+    /// rend les actions publiees, la fleche ou non en `p`, et les barres.
+    fn passer(content: &Content, arbre: &mut Option<widget::Tree>, e: Option<Event>, p: Point) -> (Vec<Action>, bool, (Barre, Barre)) {
+        use iced::advanced::{Shell, clipboard};
+        let renderer = crate::testing::capture::moteur();
+        let vue = Rectangle::with_size(Size::new(200.0, 100.0));
+        let mut editeur: Element<'_, Action> = TextEditor::new(content).on_action(|a| a).height(100).into();
+        let arbre = arbre.get_or_insert_with(|| widget::Tree::new(&editeur));
+        arbre.diff(&editeur);
+        let racine = editeur.as_widget().layout(arbre, &renderer, &layout::Limits::new(Size::ZERO, vue.size()));
+        let mut actions = vec![];
+        if let Some(e) = e {
+            let mut shell = Shell::new(&mut actions);
+            let _ = editeur.as_widget_mut().on_event(arbre, e, Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell, &vue);
+        }
+        let fleche = editeur.as_widget().mouse_interaction(arbre, Layout::new(&racine), mouse::Cursor::Available(p), &vue, &renderer) == mouse::Interaction::default();
+        let internal = content.0.borrow();
+        let (hauteur, dy) = hauteur_contenu(internal.editor.buffer());
+        let b = barres(Rectangle::new(Point::new(5.0, 5.0), Size::new(190.0, 90.0)), false, 0.0, 0.0, hauteur, dy);
+        (actions, fleche, b)
+    }
+
+    /// La barre verticale : a droite quand le texte depasse, pouce
+    /// proportionnel ; un clic dans la piste saute, le pouce se glisse, et le
+    /// defilement passe par `Action::Scroll`.
+    #[test]
+    fn la_barre_verticale() {
+        let texte = (1..=40).map(|i| format!("ligne {i}")).collect::<Vec<_>>().join("\n");
+        let mut content = Content::with_text(&texte);
+        let mut arbre = None;
+        let clic = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let lache = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+
+        // En haut : le pouce en haut de la piste, la fleche dessus, le caret ailleurs.
+        let (_, fleche, (_, bv)) = passer(&content, &mut arbre, None, Point::new(192.0, 50.0));
+        let (piste, pouce) = bv.expect("le texte depasse");
+        assert_eq!((piste.x, piste.y, piste.width, piste.height), (189.0, 5.0, 6.0, 90.0));
+        assert_eq!(pouce.y, 5.0);
+        assert!(pouce.height < 20.0, "40 lignes, environ 4 visibles : {pouce:?}");
+        assert!(fleche);
+        assert!(!passer(&content, &mut arbre, None, Point::new(100.0, 50.0)).1);
+
+        // Un clic dans le pouce : rien ne defile ; on lache.
+        let (actions, _, _) = passer(&content, &mut arbre, Some(clic.clone()), pouce.center());
+        assert!(actions.is_empty(), "{actions:?}");
+        assert!(passer(&content, &mut arbre, Some(lache.clone()), pouce.center()).0.is_empty());
+
+        // Un clic en bas de la piste : le texte saute a la fin.
+        let (actions, _, _) = passer(&content, &mut arbre, Some(clic.clone()), Point::new(192.0, 92.0));
+        let [Action::Scroll { lines }] = actions[..] else { panic!("{actions:?}") };
+        assert!(lines > 30, "{lines}");
+        content.perform(Action::Scroll { lines });
+        let (_, _, (_, bv)) = passer(&content, &mut arbre, None, Point::new(192.0, 92.0));
+        let (_, pouce) = bv.unwrap();
+        assert!((pouce.y + pouce.height - 95.0).abs() < 0.5, "pouce en bas : {pouce:?}");
+
+        // Le glisser remonte : deux mouvements avant d'appliquer s'additionnent.
+        let bouge = |y: f32| Event::Mouse(mouse::Event::CursorMoved { position: Point::new(192.0, y) });
+        let a = passer(&content, &mut arbre, Some(bouge(70.0)), Point::new(192.0, 70.0)).0;
+        let b = passer(&content, &mut arbre, Some(bouge(50.0)), Point::new(192.0, 50.0)).0;
+        let total: i32 = a.iter().chain(&b).map(|x| match x { Action::Scroll { lines } => *lines, _ => panic!("{x:?}") }).sum();
+        // Pendant le glisser, la fleche meme hors de la barre.
+        assert!(passer(&content, &mut arbre, None, Point::new(100.0, 50.0)).1);
+        // Lacher : fini ; le mouvement suivant ne defile plus.
+        assert!(passer(&content, &mut arbre, Some(lache.clone()), Point::new(192.0, 50.0)).0.is_empty());
+        assert!(passer(&content, &mut arbre, Some(bouge(10.0)), Point::new(192.0, 10.0)).0.is_empty());
+        for x in a.into_iter().chain(b) {
+            content.perform(x);
+        }
+        let (_, _, (_, bv)) = passer(&content, &mut arbre, None, Point::new(192.0, 50.0));
+        let (piste, pouce) = bv.unwrap();
+        // Remonte de 42 pixels sur la piste : le pouce aussi, a une ligne pres.
+        let ecart = 95.0 - (pouce.y + pouce.height);
+        assert!(total < 0 && (ecart - 42.0).abs() < (piste.height - pouce.height) / 30.0, "{total} {ecart}");
+
+        // Un texte court : pas de barre.
+        let court = Content::with_text("court");
+        let (_, fleche, (_, bv)) = passer(&court, &mut None, None, Point::new(192.0, 50.0));
+        assert!(bv.is_none() && !fleche);
     }
 }
