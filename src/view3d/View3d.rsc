@@ -2514,6 +2514,126 @@ mod tests {
         }
     }
 
+    /// Un tore de `nu` x `nv` x 2 triangles (rayons 2 et 0,6), pose sur le sol.
+    fn tore(nu: usize, nv: usize) -> MeshData {
+        let mut positions = vec![];
+        for j in 0..=nv {
+            for i in 0..=nu {
+                let (u, w) = (i as f32 / nu as f32 * std::f32::consts::TAU, j as f32 / nv as f32 * std::f32::consts::TAU);
+                let r = 2.0 + 0.6 * w.cos();
+                positions.push([r * u.cos(), r * u.sin(), 0.6 * w.sin() + 0.6]);
+            }
+        }
+        MeshData { indices: grille(nu, nv), positions, normals: None, colors: None }
+    }
+
+    /// Une plaque ondulee de `n` x `n` x 2 triangles (6 x 6).
+    fn plaque(n: usize) -> MeshData {
+        let mut positions = vec![];
+        for j in 0..=n {
+            for i in 0..=n {
+                let (x, y) = (i as f32 / n as f32 * 6.0 - 3.0, j as f32 / n as f32 * 6.0 - 3.0);
+                positions.push([x, y, 0.3 + 0.15 * (3.0 * x).sin() * (2.0 * y).cos()]);
+            }
+        }
+        MeshData { indices: grille(n, n), positions, normals: None, colors: None }
+    }
+
+    /// Les triangles d'une grille de (`nu` + 1) x (`nv` + 1) sommets.
+    fn grille(nu: usize, nv: usize) -> Vec<u32> {
+        let ligne = nu as u32 + 1;
+        let mut indices = vec![];
+        for j in 0..nv as u32 {
+            for i in 0..nu as u32 {
+                let (a, b) = (j * ligne + i, (j + 1) * ligne + i);
+                indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        indices
+    }
+
+    /// Mesure (a la main, en release) : la vitesse du trace sur une scene
+    /// d'environ un million de triangles en plusieurs pieces (deux spheres,
+    /// un tore, une plaque ondulee de 250 000 chacune, et un bloc brillant),
+    /// en 1600 x 1000 : construction des arbres (CPU), preparation au
+    /// chargement et aux changements, ms par echantillon, debruiteur, affichage.
+    /// `cargo test --release --features "view3d testing" --lib mesure_de_la_vitesse -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_de_la_vitesse() {
+        let (l, h) = (1600u32, 1000u32);
+        let mut v = View3d::new();
+        let pieces = [sphere_250k(), tore(500, 250), plaque(354), sphere_250k()];
+        let places = [Vec3::new(-5.0, -3.0, 0.0), Vec3::new(4.5, -3.0, 0.0), Vec3::new(0.0, 4.0, 0.0), Vec3::new(5.0, 5.0, 0.0)];
+        let mut ids = vec![];
+        let mut triangles = 0;
+        for (i, (m, p)) in pieces.iter().zip(places).enumerate() {
+            triangles += m.indices.len() / 3;
+            // Bvh::construire seul, comme Traceur::maillage (boites des triangles).
+            let debut = std::time::Instant::now();
+            let boites: Vec<(Vec3, Vec3)> = m
+                .indices
+                .chunks_exact(3)
+                .map(|t| {
+                    let [a, b, c] = [t[0], t[1], t[2]].map(|k| Vec3::from(m.positions[k as usize]));
+                    (a.min(b).min(c), a.max(b).max(c))
+                })
+                .collect();
+            let arbre = super::super::Bvh::construire(&boites);
+            let feuilles: Vec<u32> = arbre.noeuds.iter().filter(|n| n.nombre > 0).map(|n| n.nombre).collect();
+            eprintln!(
+                "piece {i} : {} triangles, arbre en {:.0} ms (CPU), {} noeuds, {} feuilles de {:.1} triangles en moyenne",
+                m.indices.len() / 3,
+                debut.elapsed().as_secs_f64() * 1000.0,
+                arbre.noeuds.len(),
+                feuilles.len(),
+                feuilles.iter().sum::<u32>() as f64 / feuilles.len() as f64
+            );
+            let id = v.add_mesh(m.clone());
+            v.set_instance(id, Instance { color: [0.75, 0.75, 0.78, 1.0], transform: Mat4::from_translation(p).to_cols_array_2d(), ..Default::default() });
+            ids.push(id);
+        }
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(0.0, -1.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_raytrace_samples(100_000);
+        v.set_view(StdView::Iso);
+        v.cadrer(l as f32 / h as f32);
+        eprintln!("{triangles} triangles en tout, {l} x {h}");
+        // Chargement ; une piece de 250 000 triangles remplacee ; une piece deplacee.
+        let mut changee = v.clone();
+        changee.update_mesh(ids[1], pieces[1].clone());
+        let mut deplacee = changee.clone();
+        let mut i = deplacee.instance(ids[0]).unwrap();
+        i.transform = Mat4::from_translation(places[0] + Vec3::new(0.0, 0.0, 0.5)).to_cols_array_2d();
+        deplacee.set_instance(ids[0], i);
+        // De pres : les pieces remplissent l'image (le tore et la plaque).
+        let mut proche = deplacee.clone();
+        proche.camera.target = [2.0, 0.5, 0.5];
+        proche.camera.distance *= 0.3;
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        for (nom, vue) in [("vitesse_loin.png", &deplacee), ("vitesse_pres.png", &proche)] {
+            vue.render_with_samples(800, 500, None, 64).unwrap().save_png(dossier.join(nom)).unwrap();
+        }
+        let (prep, ech, debruiteur, passe) = super::super::gpu::mesurer_les_passes(&[v, changee, deplacee], l, h, &[1, 4, 16]).unwrap();
+        eprintln!("preparation : chargement {:.0} ms, une piece changee {:.0} ms, une piece deplacee {:.1} ms", prep[0], prep[1], prep[2]);
+        let chemins = |ms: f64| (l * h) as f64 / ms / 1000.0;
+        for (k, ms) in ech {
+            eprintln!("loin, par lots de {k:2} : {ms:.2} ms par echantillon, {:.0} M chemins par seconde", chemins(ms));
+        }
+        eprintln!("debruiteur {debruiteur:.2} ms, affichage seul {:.2} ms", passe - debruiteur);
+        let (_, ech, _, _) = super::super::gpu::mesurer_les_passes(std::slice::from_ref(&proche), l, h, &[1, 4, 16]).unwrap();
+        for (k, ms) in ech {
+            eprintln!("pres, par lots de {k:2} : {ms:.2} ms par echantillon, {:.0} M chemins par seconde", chemins(ms));
+        }
+        // A l'ecran (budget de 10 ms d'echantillons par image), jusqu'a 256.
+        proche.set_raytrace_samples(256);
+        eprintln!("pres, a l'ecran :");
+        mesurer_jusqu_a_propre(&proche);
+    }
+
     /// Une sphere lisse (normales) de rayon 1, posee sur le sol.
     fn sphere_lisse(nu: usize, nv: usize) -> MeshData {
         let mut positions = vec![];

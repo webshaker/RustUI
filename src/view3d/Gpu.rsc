@@ -1824,6 +1824,86 @@ pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Res
     Ok(images)
 }
 
+/// Mesure du trace (tests, a la main) : chaque etape attendue a part, sur un
+/// peripherique a soi. `vues` : la meme scene a des etats successifs
+/// (chargement, puis changements) ; rend la duree de chaque preparation (ms :
+/// CPU, arbres, envois), puis, sur la derniere, la duree d'un echantillon
+/// pour des lots de `lots` echantillons, celle du debruiteur et celle de
+/// l'affichage (meilleure de plusieurs).
+#[cfg(all(test, feature = "view3d"))]
+pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lots: &[u32]) -> Result<(Vec<f64>, Vec<(u32, f64)>, f64, f64), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
+        .ok_or("view3d : aucun adaptateur graphique")?;
+    eprintln!("adaptateur : {:?}", adaptateur.get_info());
+    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adaptateur.limits() }, None))
+        .map_err(|e| e.to_string())?;
+    let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+    gpu.hors_ecran = true;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT_IMAGE,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let cible = texture.create_view(&Default::default());
+    gpu.profondeur(&device, largeur, hauteur);
+    let (cle, place) = (7, [0.0, 0.0, largeur as f32, hauteur as f32]);
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let mut preparations = vec![];
+    for v in vues {
+        let t = std::time::Instant::now();
+        gpu.preparer(&device, &queue, v, cle, place, 1.0);
+        device.poll(wgpu::Maintain::Wait);
+        preparations.push(ms(t));
+    }
+    let mut echantillons = vec![];
+    let debruiteur;
+    {
+        let t = gpu.traceur.as_mut().ok_or("view3d : pas de traceur")?;
+        let lot = |t: &mut super::Traceur, k: u32| {
+            t.lot(&queue, cle, k);
+            let debut = std::time::Instant::now();
+            let mut e = device.create_command_encoder(&Default::default());
+            t.lancer(&mut e, cle);
+            queue.submit([e.finish()]);
+            device.poll(wgpu::Maintain::Wait);
+            ms(debut)
+        };
+        lot(t, 1);
+        for &k in lots {
+            let meilleur = (0..3).map(|_| lot(t, k)).fold(f64::MAX, f64::min);
+            echantillons.push((k, meilleur / k as f64));
+        }
+        t.lot(&queue, cle, 0);
+        debruiteur = (0..5)
+            .map(|_| {
+                let debut = std::time::Instant::now();
+                let mut e = device.create_command_encoder(&Default::default());
+                t.debruiter(&mut e, cle);
+                queue.submit([e.finish()]);
+                device.poll(wgpu::Maintain::Wait);
+                ms(debut)
+            })
+            .fold(f64::MAX, f64::min);
+    }
+    let affichage = (0..5)
+        .map(|_| {
+            let debut = std::time::Instant::now();
+            let mut e = device.create_command_encoder(&Default::default());
+            gpu.passe(&mut e, &cible, cle, [0, 0, largeur, hauteur], Some(wgpu::Color::BLACK));
+            queue.submit([e.finish()]);
+            device.poll(wgpu::Maintain::Wait);
+            ms(debut)
+        })
+        .fold(f64::MAX, f64::min);
+    Ok((preparations, echantillons, debruiteur, affichage))
+}
+
 /// Mesure d'un geste a l'ecran, sans fenetre : le chemin du widget image par
 /// image, la camera de `vue` remplacee par `cameras[i]` a l'image `i`. Rend,
 /// par image, le compte d'echantillons, sa duree (ms, attente du GPU
