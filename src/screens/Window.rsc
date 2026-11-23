@@ -23,7 +23,7 @@ use iced::{Element, Length, Subscription, Task, Theme};
 
 use crate::colors::*;
 import { Action, Actions, MenuBar, Msg, Panel, Payload, enregistrer } from "./Panel.rsc";
-import { Effet } from "./effects.rsc";
+import { Choix, Effet } from "./effects.rsc";
 import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
 import { Place, Poignees } from "./Poignees.rsc";
 import { ContextMenu } from "./ContextMenu.rsc";
@@ -548,7 +548,7 @@ impl<D: 'static> Moteur<D> {
                 Effet::Ecran(nom) => self.fenetre.affiche = self.fenetre.indice(&nom),
                 Effet::Copier(t) => taches.push(iced::clipboard::write(t)),
                 Effet::Quitter => taches.push(iced::exit()),
-                Effet::Fichier { titre, filtres, enregistrer, dossier, suite } => {
+                Effet::Fichier { titre, filtres, choix, dossier, suite } => {
                     let id = self.prochaine_suite;
                     self.prochaine_suite += 1;
                     self.suites.insert(id, suite);
@@ -559,9 +559,11 @@ impl<D: 'static> Moteur<D> {
                     if let Some(dossier) = dossier {
                         d = d.set_directory(dossier);
                     }
-                    taches.push(match enregistrer {
-                        Some(nom) => Task::perform(d.set_file_name(nom).save_file(), move |h| Msg::Fichier(id, h.map(|h| h.path().to_path_buf()))),
-                        None => Task::perform(d.pick_file(), move |h| Msg::Fichier(id, h.map(|h| h.path().to_path_buf()))),
+                    let rendu = move |h: Option<rfd::FileHandle>| Msg::Fichier(id, h.map(|h| h.path().to_path_buf()));
+                    taches.push(match choix {
+                        Choix::Enregistrer(nom) => Task::perform(d.set_file_name(nom).save_file(), rendu),
+                        Choix::Ouvrir => Task::perform(d.pick_file(), rendu),
+                        Choix::Dossier => Task::perform(d.pick_folder(), rendu),
                     });
                 }
             }

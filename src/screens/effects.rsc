@@ -19,8 +19,8 @@ pub(crate) enum Effet {
     Fichier {
         titre: String,
         filtres: Vec<(String, Vec<String>)>,
-        /// `Some(nom propose)` : enregistrer ; `None` : ouvrir.
-        enregistrer: Option<String>,
+        /// Ouvrir, enregistrer (avec un nom propose) ou choisir un dossier.
+        choix: Choix,
         dossier: Option<PathBuf>,
         /// `Box<dyn Fn(&mut D, PathBuf)>`, le type des donnees n'etant connu que du moteur.
         suite: Box<dyn Any>,
@@ -28,6 +28,14 @@ pub(crate) enum Effet {
     Ecran(String),
     Copier(String),
     Quitter,
+}
+
+/// Ce que la boite de dialogue fait choisir.
+pub(crate) enum Choix {
+    Ouvrir,
+    /// Avec le nom propose.
+    Enregistrer(String),
+    Dossier,
 }
 
 thread_local! {
@@ -53,7 +61,7 @@ fn filtres(f: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
 /// `filters` : `[("Banc", &["banc"])]`.
 pub fn open_file<D: 'static>(title: &str, filters: &[(&str, &[&str])], then: impl Fn(&mut D, PathBuf) + 'static) {
     let suite: Suite<D> = Box::new(then);
-    demander(Effet::Fichier { titre: title.into(), filtres: filtres(filters), enregistrer: None, dossier: None, suite: Box::new(suite) });
+    demander(Effet::Fichier { titre: title.into(), filtres: filtres(filters), choix: Choix::Ouvrir, dossier: None, suite: Box::new(suite) });
 }
 
 /// Fait choisir ou enregistrer, avec un nom propose et un dossier de depart.
@@ -65,7 +73,14 @@ pub fn save_file<D: 'static>(
     then: impl Fn(&mut D, PathBuf) + 'static,
 ) {
     let suite: Suite<D> = Box::new(then);
-    demander(Effet::Fichier { titre: title.into(), filtres: filtres(filters), enregistrer: Some(proposed_name.into()), dossier: folder, suite: Box::new(suite) });
+    demander(Effet::Fichier { titre: title.into(), filtres: filtres(filters), choix: Choix::Enregistrer(proposed_name.into()), dossier: folder, suite: Box::new(suite) });
+}
+
+/// Fait choisir un dossier, en partant de `folder` ; `then` le recoit (rien
+/// si l'on annule).
+pub fn pick_folder<D: 'static>(title: &str, folder: Option<PathBuf>, then: impl Fn(&mut D, PathBuf) + 'static) {
+    let suite: Suite<D> = Box::new(then);
+    demander(Effet::Fichier { titre: title.into(), filtres: vec![], choix: Choix::Dossier, dossier: folder, suite: Box::new(suite) });
 }
 
 /// Affiche l'ecran `name`.
@@ -81,4 +96,23 @@ pub fn copy_to_clipboard(text: impl Into<String>) {
 /// Ferme l'application.
 pub fn quit() {
     demander(Effet::Quitter);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pick_folder_demande_un_dossier() {
+        prendre();
+        pick_folder("Exporter", Some(PathBuf::from("C:/stl")), |d: &mut Vec<PathBuf>, p| d.push(p));
+        let mut effets = prendre();
+        assert_eq!(effets.len(), 1);
+        let Some(Effet::Fichier { titre, filtres, choix: Choix::Dossier, dossier, suite }) = effets.pop() else { panic!("pas un dossier") };
+        assert_eq!((titre.as_str(), filtres.len(), dossier), ("Exporter", 0, Some(PathBuf::from("C:/stl"))));
+        let suite = suite.downcast::<Suite<Vec<PathBuf>>>().expect("suite typee");
+        let mut doc = vec![];
+        suite(&mut doc, PathBuf::from("C:/stl/sortie"));
+        assert_eq!(doc, [PathBuf::from("C:/stl/sortie")]);
+    }
 }
