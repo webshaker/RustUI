@@ -1209,6 +1209,7 @@ mod tests {
         assert_eq!(m.doc.echap, 1);
     }
 
+    #[cfg(feature = "testing")]
     #[derive(Default)]
     struct DocLecteur {
         lecture: bool,
@@ -1288,5 +1289,156 @@ mod tests {
         cliquer(&mut m, 4);
         cliquer(&mut m, 3);
         assert_eq!((m.doc.lecture, m.doc.arrets, m.doc.actions), (false, 1, 4));
+    }
+
+    #[cfg(all(feature = "testing", feature = "image"))]
+    #[derive(Default)]
+    struct DocQuincaillerie {
+        outil: &'static str,
+        actions: u32,
+    }
+
+    /// Les rectangles de `largeur` x `hauteur` de la mise en page, de gauche a droite.
+    #[cfg(all(feature = "testing", feature = "image"))]
+    fn chercher(l: iced::advanced::Layout<'_>, largeur: f32, hauteur: f32, trouves: &mut Vec<iced::Rectangle>) {
+        let b = l.bounds();
+        if b.width == largeur && b.height == hauteur {
+            trouves.push(b);
+        }
+        for c in l.children() {
+            chercher(c, largeur, hauteur, trouves);
+        }
+    }
+
+    /// `add_image_menu` : un clic sur le bouton deroule le panneau sous lui
+    /// (2 colonnes, entrees de 150 x 40) ; une entree lance son action (par
+    /// `around_actions`) et ferme ; Escape ou un clic dehors ferme seulement.
+    #[cfg(all(feature = "testing", feature = "image"))]
+    #[test]
+    fn bouton_a_image_deroulant() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Shell, clipboard};
+        use iced::keyboard::{self, Key, Location, key::{Code, Named, Physical}};
+        use iced::mouse::{Button, Cursor, Event as Souris};
+        use iced::{Event, Point, Rectangle, Size, Vector, event};
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let accueil = w.add_screen("accueil");
+        accueil.add_panel(|_, p: &mut Panel<DocQuincaillerie>, _| { p.add_text("vide"); });
+        accueil.add_toolbar(|_, p: &mut Panel<DocQuincaillerie>, _| {
+            p.add_image_button("images/prisme.png", |_| {});
+            p.add_image_menu("images/boulon.png", 2, |m: &mut crate::ImageMenu<DocQuincaillerie>| {
+                m.entry("images/vis.png", "Vis", |d: &mut DocQuincaillerie| d.outil = "vis");
+                m.entry("images/boulon.png", "Boulon", |d: &mut DocQuincaillerie| d.outil = "boulon");
+                m.entry("images/tige.png", "Tige filetée", |d: &mut DocQuincaillerie| d.outil = "tige");
+                m.entry("images/ecrou.png", "Écrou", |d: &mut DocQuincaillerie| d.outil = "ecrou");
+                m.entry("images/rondelle.png", "Rondelle", |d: &mut DocQuincaillerie| d.outil = "rondelle");
+            })
+            .tooltip("Quincaillerie");
+        });
+        w.around_actions(|d: &mut DocQuincaillerie, f| {
+            d.actions += 1;
+            f(d)
+        });
+        let mut m = Moteur::new(w, DocQuincaillerie::default());
+
+        let renderer = crate::testing::capture::moteur();
+        let taille = Size::new(800.0, 600.0);
+        let mut vue = m.vue();
+        let mut arbre = Tree::new(&vue);
+        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        // Les deux boutons a image de la barre d'outils (image de 32, marges de 4).
+        let mut boutons = vec![];
+        chercher(Layout::new(&racine), 40.0, 40.0, &mut boutons);
+        boutons.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(boutons.len(), 2, "{boutons:?}");
+        let boulon = boutons[1];
+
+        let mut messages = vec![];
+        let base = |vue: &mut Element<'_, Msg>, arbre: &mut Tree, p: Point, e: Event, messages: &mut Vec<Msg>| {
+            let mut shell = Shell::new(messages);
+            vue.as_widget_mut().on_event(arbre, e, Layout::new(&racine), Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille))
+        };
+        // Le panneau ouvert : passer un evenement a son calque (`None` : ferme).
+        let calque = |vue: &mut Element<'_, Msg>, arbre: &mut Tree, p: Point, e: Event, messages: &mut Vec<Msg>| -> Option<event::Status> {
+            let mut ov = vue.as_widget_mut().overlay(arbre, Layout::new(&racine), &renderer, Vector::ZERO)?;
+            let noeud = ov.layout(&renderer, taille);
+            let mut shell = Shell::new(messages);
+            Some(ov.on_event(e, Layout::new(&noeud), Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell))
+        };
+        // Ouvert : le calque contient le panneau (310 x 132) ; ferme, il n'y a au plus que la bulle du bouton.
+        let ouvert = |vue: &mut Element<'_, Msg>, arbre: &mut Tree| {
+            let Some(mut ov) = vue.as_widget_mut().overlay(arbre, Layout::new(&racine), &renderer, Vector::ZERO) else { return false };
+            let noeud = ov.layout(&renderer, taille);
+            let mut trouves = vec![];
+            chercher(Layout::new(&noeud), 310.0, 132.0, &mut trouves);
+            !trouves.is_empty()
+        };
+        let clic = Event::Mouse(Souris::ButtonPressed(Button::Left));
+        let lache = Event::Mouse(Souris::ButtonReleased(Button::Left));
+
+        // Ferme : pas de panneau. Un clic sur le bouton ouvre, sans message.
+        assert!(!ouvert(&mut vue, &mut arbre));
+        assert_eq!(base(&mut vue, &mut arbre, boulon.center(), clic.clone(), &mut messages), event::Status::Captured);
+        let _ = base(&mut vue, &mut arbre, boulon.center(), lache.clone(), &mut messages);
+        assert!(messages.is_empty());
+        assert!(ouvert(&mut vue, &mut arbre));
+
+        // Sous le bouton : 2 colonnes de 150, 3 lignes de 40, espacement 2, marges 4.
+        let panneau = {
+            let mut ov = vue.as_widget_mut().overlay(&mut arbre, Layout::new(&racine), &renderer, Vector::ZERO).expect("panneau ouvert");
+            // Les calques sont groupes (racine en 0, 0) : le panneau est le noeud de sa taille.
+            let noeud = ov.layout(&renderer, taille);
+            let mut trouves = vec![];
+            chercher(Layout::new(&noeud), 310.0, 132.0, &mut trouves);
+            trouves.first().copied().expect("panneau de 310 x 132")
+        };
+        assert_eq!((panneau.x, panneau.y), (boulon.x, boulon.y + boulon.height + 2.0));
+        assert_eq!((panneau.width, panneau.height), (2.0 * 150.0 + 2.0 + 8.0, 3.0 * 40.0 + 2.0 * 2.0 + 8.0));
+        let entree = |col: f32, ligne: f32| Point::new(panneau.x + 4.0 + col * 152.0 + 75.0, panneau.y + 4.0 + ligne * 42.0 + 20.0);
+
+        // RUSTUI_CAPTURE=dossier : le panneau ouvert, « Écrou » survole.
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            crate::testing::capture::rendre_avec_calques(&mut vue, &mut arbre, &racine, Cursor::Available(entree(1.0, 1.0)))
+                .save_png(std::path::Path::new(&d).join("menu_images.png"))
+                .unwrap();
+        }
+
+        // « Écrou » (2e ligne, 2e colonne) : son message, puis le panneau se ferme.
+        let _ = calque(&mut vue, &mut arbre, entree(1.0, 1.0), clic.clone(), &mut messages);
+        assert_eq!(calque(&mut vue, &mut arbre, entree(1.0, 1.0), lache.clone(), &mut messages), Some(event::Status::Captured));
+        assert_eq!(messages.len(), 1);
+        assert!(!ouvert(&mut vue, &mut arbre), "ferme apres l'entree");
+        drop(vue);
+        for msg in std::mem::take(&mut messages) {
+            let _ = m.mise_a_jour(msg);
+        }
+        assert_eq!((m.doc.outil, m.doc.actions), ("ecrou", 1));
+
+        // Escape ferme, et l'evenement est pris (pas de raccourci).
+        let mut vue = m.vue();
+        arbre.diff(&vue);
+        let _ = base(&mut vue, &mut arbre, boulon.center(), clic.clone(), &mut messages);
+        assert!(ouvert(&mut vue, &mut arbre));
+        let echap = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(Named::Escape),
+            modified_key: Key::Named(Named::Escape),
+            physical_key: Physical::Code(Code::Escape),
+            location: Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+        });
+        assert_eq!(calque(&mut vue, &mut arbre, Point::ORIGIN, echap, &mut messages), Some(event::Status::Captured));
+        assert!(!ouvert(&mut vue, &mut arbre));
+
+        // Un clic dehors ferme seulement ; un clic sur le bouton du panneau ouvert le referme.
+        let _ = base(&mut vue, &mut arbre, boulon.center(), clic.clone(), &mut messages);
+        assert_eq!(calque(&mut vue, &mut arbre, Point::new(700.0, 500.0), clic.clone(), &mut messages), Some(event::Status::Captured));
+        assert!(!ouvert(&mut vue, &mut arbre));
+        let _ = base(&mut vue, &mut arbre, boulon.center(), clic.clone(), &mut messages);
+        assert_eq!(calque(&mut vue, &mut arbre, boulon.center(), clic.clone(), &mut messages), Some(event::Status::Captured));
+        assert!(!ouvert(&mut vue, &mut arbre));
+        assert!(messages.is_empty());
+        assert_eq!(m.doc.actions, 1);
     }
 }

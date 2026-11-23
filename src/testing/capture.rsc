@@ -80,3 +80,29 @@ pub(crate) fn rendre_arbre<M>(vue: &Element<'_, M>, arbre: &Tree, racine: &layou
     }
     pixels
 }
+
+/// Comme `rendre_arbre`, avec par-dessus les calques des widgets (un panneau
+/// deroule, une bulle), comme dans la fenetre.
+#[cfg(feature = "testing")]
+pub(crate) fn rendre_avec_calques<M>(vue: &mut Element<'_, M>, arbre: &mut Tree, racine: &layout::Node, curseur: mouse::Cursor) -> tiny_skia::Pixmap {
+    use iced::advanced::Renderer as _;
+    let mut renderer = moteur();
+    let taille = racine.size();
+    let zone = Rectangle::with_size(taille);
+    let style = Style { text_color: Color::WHITE };
+    vue.as_widget().draw(arbre, &mut renderer, &Theme::Dark, &style, Layout::new(racine), curseur, &zone);
+    if let Some(mut calque) = vue.as_widget_mut().overlay(arbre, Layout::new(racine), &renderer, iced::Vector::ZERO) {
+        let noeud = calque.layout(&renderer, taille);
+        renderer.with_layer(zone, |r| calque.draw(r, &Theme::Dark, &style, Layout::new(&noeud), curseur));
+    }
+    let (largeur, hauteur) = (taille.width as u32, taille.height as u32);
+    let mut pixels = tiny_skia::Pixmap::new(largeur, hauteur).expect("taille de capture non nulle");
+    let mut masque = tiny_skia::Mask::new(largeur, hauteur).expect("taille de capture non nulle");
+    if let Renderer::Secondary(r) = &mut renderer {
+        r.draw::<&str>(&mut pixels.as_mut(), &mut masque, &iced_graphics::Viewport::with_physical_size(Size::new(largeur, hauteur), 1.0), &[zone], crate::VIEW_BG, &[]);
+    }
+    for pixel in pixels.data_mut().chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    pixels
+}

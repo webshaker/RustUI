@@ -83,7 +83,7 @@ pub use application::{AppResult, AppWindow, Application, exit, new_app};
 
 // Application decrite par ecrans : fenetre, ecrans, decoupages, panneaux remplis
 // par des fonctions, actions qui modifient directement les donnees.
-pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, Input, MenuBar, MenuBuilder, MenuButton, Panel, Screen, Splitter, SubMenu, Text, Window};
+pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, ImageMenu, Input, MenuBar, MenuBuilder, MenuButton, Panel, Screen, Splitter, SubMenu, Text, Window};
 pub use screens::{copy_to_clipboard, open_file, pick_folder, quit, save_file, show_screen};
 
 // Discussion avec une IA (option `ia`) : `Panel::add_chat`.

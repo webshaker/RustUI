@@ -14,6 +14,7 @@ use iced::{Border, Color, Element, Font, Length};
 
 use crate::colors::*;
 import { Msg } from "./Panel.rsc";
+import { EntreeImage } from "./ImageMenu.rsc";
 
 /// Un texte.
 pub struct Text {
@@ -119,11 +120,14 @@ pub struct Button {
     pub(crate) padding: Option<[u16; 2]>,
     pub(crate) image: Option<std::path::PathBuf>,
     pub(crate) tooltip: Option<String>,
+    /// `add_image_menu` : colonnes et entrees du panneau deroule.
+    #[cfg_attr(not(feature = "image"), allow(dead_code))]
+    pub(crate) menu: Option<(usize, Vec<EntreeImage>)>,
 }
 
 impl Button {
     pub(crate) fn new(label: String, msg: Option<Msg>) -> Self {
-        Button { label, detail: None, msg, kind: Kind::Normal, selected: false, text_color: None, mono: false, fill: false, size: None, padding: None, image: None, tooltip: None }
+        Button { label, detail: None, msg, kind: Kind::Normal, selected: false, text_color: None, mono: false, fill: false, size: None, padding: None, image: None, tooltip: None, menu: None }
     }
 
     /// Grise et inerte quand `enabled` est faux.
@@ -273,7 +277,7 @@ impl Button {
         if let Some(m) = self.msg {
             b = b.on_press(m);
         }
-        match self.tooltip {
+        let e: Element<'a, Msg> = match self.tooltip {
             Some(t) => {
                 let bulle = container(text(t).size(12))
                     .padding(6)
@@ -281,8 +285,53 @@ impl Button {
                 tooltip(b, bulle, tooltip::Position::Bottom).into()
             }
             None => b.into(),
+        };
+        #[cfg(feature = "image")]
+        if let Some((colonnes, entrees)) = self.menu {
+            return crate::widgets::Deroulant::new(e, panneau_d_images(colonnes, entrees)).into();
         }
+        e
     }
+}
+
+/// Largeur d'une entree du panneau d'un `add_image_menu`.
+#[cfg(feature = "image")]
+const LARGEUR_ENTREE: f32 = 150.0;
+/// Hauteur d'une entree : l'icone de 24 et ses marges.
+#[cfg(feature = "image")]
+const HAUTEUR_ENTREE: f32 = 40.0;
+
+/// Le panneau d'un `add_image_menu` : les entrees en grille de `colonnes`,
+/// icone a gauche et libelle a droite, surlignees au survol.
+#[cfg(feature = "image")]
+fn panneau_d_images<'a>(colonnes: usize, entrees: Vec<EntreeImage>) -> Element<'a, Msg> {
+    use iced::widget::{Row, image, row};
+    use iced::Alignment;
+    let mut lignes = column![].spacing(2);
+    let mut entrees = entrees.into_iter().peekable();
+    while entrees.peek().is_some() {
+        let mut ligne = Row::new().spacing(2);
+        for e in entrees.by_ref().take(colonnes) {
+            let contenu = row![image(e.icone).width(24).height(24), text(e.libelle).size(13).color(TEXT)].spacing(10).align_y(Alignment::Center);
+            let b = button(contenu)
+                .padding([0, 10])
+                .width(LARGEUR_ENTREE)
+                .height(HAUTEUR_ENTREE)
+                .on_press(e.message)
+                .style(|_, statut| button::Style {
+                    background: Some(if statut == button::Status::Hovered || statut == button::Status::Pressed { MENU_BG_HOVER } else { Color::TRANSPARENT }.into()),
+                    text_color: TEXT,
+                    border: Border { radius: 3.0.into(), ..Default::default() },
+                    ..Default::default()
+                });
+            ligne = ligne.push(container(b).height(HAUTEUR_ENTREE).align_y(Alignment::Center));
+        }
+        lignes = lignes.push(ligne);
+    }
+    container(lignes)
+        .padding(4)
+        .style(|_| container::Style { background: Some(MENU_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() })
+        .into()
 }
 
 fn eclairci(c: Color) -> Color {

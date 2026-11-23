@@ -246,6 +246,24 @@ pub class Panel<'a, D> {
         b
     }
 
+    /// Un bouton a image (comme `add_image_button`) qui deroule sous lui un
+    /// panneau d'entrees, en grille de `columns` colonnes, par-dessus la
+    /// fenetre. Un clic sur le bouton ouvre ou ferme le panneau ; une entree
+    /// lance son action puis le ferme ; un clic dehors ou Escape le ferme.
+    /// `fill` ajoute les entrees (`ImageMenu::entry`). Option `image`.
+    #[cfg(feature = "image")]
+    pub fn add_image_menu(&mut self, icon: impl Into<std::path::PathBuf>, columns: usize, fill: impl FnOnce(&mut crate::ImageMenu<'_, D>)) -> &mut Button {
+        let mut m = crate::ImageMenu::new(self.actions);
+        fill(&mut m);
+        let entrees = m.entrees;
+        // `Msg::Rien` : le bouton a l'allure d'un bouton actif ; c'est le
+        // deroulant qui prend le clic.
+        let b = self.bouton(Button::new(String::new(), Some(Msg::Rien))).flat().padding(4, 4);
+        b.image = Some(icon.into());
+        b.menu = Some((columns.max(1), entrees));
+        b
+    }
+
     /// Un bouton qui affiche un autre ecran.
     pub fn add_screen_button(&mut self, label: impl Into<String>, screen: &'static str) -> &mut Button {
         self.bouton(Button::new(label.into(), Some(Msg::Show(screen))))
