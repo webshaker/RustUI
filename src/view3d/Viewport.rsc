@@ -688,9 +688,11 @@ pub(crate) class Programme {
                 etat.ailleurs = false;
             }
             match event {
-                // Rendu : une image de plus tant que l'accumulation n'est pas finie.
+                // Rendu : une image de plus tant que l'accumulation n'est pas
+                // finie, ou que des pieces se preparent (hors de ce fil).
                 shader::Event::RedrawRequested(_) => {
-                    if self.vue.style_rendu == super::RenderStyle::RayTraced && self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) < self.vue.rt_max {
+                    let rendu = self.vue.style_rendu == super::RenderStyle::RayTraced && self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) < self.vue.rt_max;
+                    if rendu || self.vue.preparations.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                         shell.request_redraw(iced::window::RedrawRequest::NextFrame);
                     }
                 }

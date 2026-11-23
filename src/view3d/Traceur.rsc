@@ -109,6 +109,9 @@ struct MaillageRt {
     /// Les triangles dans l'ordre des feuilles.
     triangles: Vec<[u32; 4]>,
     sommets: Vec<SommetRt>,
+    /// La boite de la geometrie de cette version (repere de l'objet).
+    min: Vec3,
+    max: Vec3,
     vu: u64,
 }
 
@@ -164,6 +167,11 @@ struct VueRt {
     report: f64,
     /// Images envoyees sans attendre depuis la derniere mesure.
     depuis_mesure: u32,
+    /// Les echantillons de la derniere image.
+    dernier_k: u32,
+    /// Les mesures faites depuis la derniere remise a zero de la duree :
+    /// d'abord souvent (apres 1, 2, 4... images), puis une sur `MESURE_TOUTES`.
+    mesures: u32,
     vu: u64,
 }
 
@@ -193,6 +201,8 @@ pub(crate) class Traceur {
     /// Les pas des passes a-trous (1, 2, 4, 8, 16 pixels).
     pas: Vec<wgpu::Buffer>,
     maillages: HashMap<(u64, MeshId), MaillageRt>,
+    /// Les arbres en construction hors du fil de l'interface.
+    atelier: super::Atelier<(u64, MeshId), MaillageRt>,
     vues: HashMap<u64, VueRt>,
     image: u64,
     limite: u64,
@@ -252,6 +262,7 @@ pub(crate) class Traceur {
             affichage,
             disposition_affichage,
             maillages: HashMap::new(),
+            atelier: super::Atelier::new(),
             vues: HashMap::new(),
             image: 0,
             limite: limites.max_storage_buffer_binding_size as u64,
@@ -281,25 +292,34 @@ pub(crate) class Traceur {
             return false;
         }
 
-        // Les maillages : arbre a chaque nouvelle geometrie, sommets a chaque nouvelle couleur.
+        // Les maillages : arbre a chaque nouvelle geometrie (hors du fil de
+        // l'interface, sauf hors fenetre ; en attendant, l'ancienne version,
+        // ou rien pour une piece nouvelle), sommets a chaque nouvelle couleur.
         for (id, m) in Self::tracees(vue) {
             let k = (vue.id, *id);
             let a_jour = self.maillages.get(&k).is_some_and(|r| r.version == m.version);
             if !a_jour {
-                self.maillages.insert(k, Self::maillage(&m.geometrie, m.couleurs.as_deref().map(|c| c.as_slice()), m.version, m.version_couleurs));
+                let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
+                if let Some(r) = self.atelier.obtenir(k, m.version, hors_ecran, move || Self::maillage(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs)) {
+                    self.maillages.insert(k, r);
+                }
             }
-            let r = self.maillages.get_mut(&k).expect("maillage pret");
-            if r.version_couleurs != m.version_couleurs {
+            let Some(r) = self.maillages.get_mut(&k) else { continue };
+            if r.version == m.version && r.version_couleurs != m.version_couleurs {
                 r.sommets = Self::sommets(&m.geometrie, m.couleurs.as_deref().map(|c| c.as_slice()));
                 r.version_couleurs = m.version_couleurs;
             }
             r.vu = image;
         }
+        self.atelier.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
+        // Les pieces tracees a cette image : celles dont un arbre est pret
+        // (de cette version ou d'une ancienne).
+        let pretes: Vec<(MeshId, u64, u64)> = Self::tracees(vue).filter_map(|(id, _)| self.maillages.get(&(vue.id, *id)).map(|r| (*id, r.version, r.version_couleurs))).collect();
 
         let signature = {
             use std::hash::{Hash, Hasher};
             let mut s = std::collections::hash_map::DefaultHasher::new();
-            (vue.signature_rt(), l, h, srgb).hash(&mut s);
+            (vue.signature_rt(), l, h, srgb, &pretes).hash(&mut s);
             s.finish()
         };
         let vrt = self.vues.entry(cle).or_insert_with(|| VueRt {
@@ -325,6 +345,8 @@ pub(crate) class Traceur {
             cout: 0.0,
             report: 0.0,
             depuis_mesure: 0,
+            dernier_k: 0,
+            mesures: 0,
             a_faire: 0,
             vu: image,
         });
@@ -335,8 +357,12 @@ pub(crate) class Traceur {
             vrt.n = 0;
             vrt.a_faire = 0;
             // La geometrie bout a bout, si l'ensemble a change.
-            let cle_scene: Vec<(MeshId, u64, u64)> = Self::tracees(vue).map(|(id, m)| (*id, m.version, m.version_couleurs)).collect();
+            let cle_scene = pretes.clone();
             if vrt.scene.as_ref().is_none_or(|s| s.cle != cle_scene) {
+                // Autres pieces : la duree d'un echantillon est a remesurer.
+                vrt.cout = 0.0;
+                vrt.report = 0.0;
+                vrt.mesures = 0;
                 let (mut noeuds, mut triangles, mut sommets) = (vec![], vec![], vec![]);
                 let mut decalages = HashMap::new();
                 for (id, _, _) in &cle_scene {
@@ -360,9 +386,11 @@ pub(crate) class Traceur {
             let mut instances = vec![];
             let mut boites = vec![];
             for (id, m) in Self::tracees(vue) {
+                // La boite de la version chargee (pas forcement la derniere).
+                let Some(r) = self.maillages.get(&(vue.id, *id)) else { continue };
                 let i = &m.instance;
                 let modele = Mat4::from_cols_array_2d(&i.transform);
-                let (a, b) = (m.geometrie.min, m.geometrie.max);
+                let (a, b) = (r.min, r.max);
                 let (mut mn, mut mx) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
                 for k in 0..8 {
                     let c = Vec3::new(if k & 1 == 0 { a.x } else { b.x }, if k & 2 == 0 { a.y } else { b.y }, if k & 4 == 0 { a.z } else { b.z });
@@ -498,9 +526,14 @@ pub(crate) class Traceur {
             // Autant d'echantillons que le budget de l'image en permet, d'apres
             // la duree mesuree des precedents, la fraction reportee ; l'image
             // n'affiche que la moyenne (apres eux dans la file du GPU).
+            // Le GPU a-t-il fini ce qu'on lui a envoye ? Sinon, il est en
+            // retard : cette image mesure (et attend), le travail ne s'empile pas.
+            let en_retard = !device.poll(wgpu::Maintain::Poll).is_queue_empty();
             let k = if vrt.cout > 0.0 {
                 let possible = BUDGET_IMAGE_MS / vrt.cout + vrt.report;
-                let k = (possible as u32).clamp(1, MAX_PAR_IMAGE);
+                // Au plus le double de l'image precedente (une duree perimee
+                // ne lance pas d'un coup un enorme envoi).
+                let k = (possible as u32).clamp(1, MAX_PAR_IMAGE).min(vrt.dernier_k.max(PAR_IMAGE) * 2);
                 vrt.report = (possible - k as f64).clamp(0.0, 1.0);
                 k
             } else {
@@ -508,13 +541,18 @@ pub(crate) class Traceur {
             };
             let k = k.min(vue.rt_max.saturating_sub(vrt.n));
             if k > 0 {
+                vrt.dernier_k = k;
                 vrt.a_faire = k;
                 vrt.u.compte = [vrt.n, k, vrt.n + k, vrt.u.compte[3]];
                 queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
                 // Mesurer (attendre le GPU : iced ne demande pas la mesure du
-                // temps au GPU) a la premiere image, puis une image sur
-                // `MESURE_TOUTES` ; les autres sont envoyees sans attendre.
-                let mesurer = vrt.cout <= 0.0 || vrt.depuis_mesure >= MESURE_TOUTES;
+                // temps au GPU) a la premiere image, quand il est en retard,
+                // puis une image sur `MESURE_TOUTES` ; les autres sont
+                // envoyees sans attendre.
+                let mesurer = vrt.cout <= 0.0 || en_retard || vrt.depuis_mesure >= (1u32 << vrt.mesures.min(6)).min(MESURE_TOUTES);
+                if mesurer {
+                    vrt.mesures += 1;
+                }
                 vrt.depuis_mesure = if mesurer { 0 } else { vrt.depuis_mesure + 1 };
                 let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu") });
                 if copier {
@@ -532,8 +570,10 @@ pub(crate) class Traceur {
                 if mesurer {
                     device.poll(wgpu::Maintain::Wait);
                     let ms = debut.elapsed().as_secs_f64() * 1000.0 / k as f64;
-                    // Vite a la hausse (ne pas deborder), en douceur a la baisse.
-                    vrt.cout = if vrt.cout <= 0.0 || ms > vrt.cout { ms } else { 0.7 * vrt.cout + 0.3 * ms };
+                    // Les premieres mesures apres un changement telles quelles (le
+                    // GPU sort souvent du repos : la toute premiere est lente) ;
+                    // ensuite vite a la hausse (ne pas deborder), en douceur a la baisse.
+                    vrt.cout = if vrt.cout <= 0.0 || vrt.mesures <= 4 || ms > vrt.cout { ms } else { 0.7 * vrt.cout + 0.3 * ms };
                 }
                 vrt.n += k;
             }
@@ -551,6 +591,17 @@ pub(crate) class Traceur {
         self.maillages.retain(|_, r| image - r.vu < 600);
         self.vues.retain(|_, v| image - v.vu < 600);
         true
+    }
+
+    /// Tests : la version dont l'arbre de la piece `k` est pret.
+    #[cfg(test)]
+    pub(crate) fn version_preparee(&self, k: (u64, MeshId)) -> Option<u64> {
+        self.maillages.get(&k).map(|r| r.version)
+    }
+
+    /// Les arbres de la vue `vue` encore en construction.
+    pub(crate) fn en_preparation(&self, vue: u64) -> usize {
+        self.atelier.en_cours(|k| k.0 == vue)
     }
 
     /// Hors fenetre : `k` echantillons de plus au prochain `lancer` (0 : aucun,
@@ -630,7 +681,7 @@ pub(crate) class Traceur {
             let t = &g.indices[3 * k as usize..3 * k as usize + 3];
             [t[0], t[1], t[2], 0]
         });
-        MaillageRt { version, version_couleurs, noeuds: arbre.noeuds, triangles: triangles.collect(), sommets: Self::sommets(g, couleurs), vu: 0 }
+        MaillageRt { version, version_couleurs, noeuds: arbre.noeuds, triangles: triangles.collect(), sommets: Self::sommets(g, couleurs), min: g.min, max: g.max, vu: 0 }
     }
 
     fn sommets(g: &Geometrie, couleurs: Option<&[[f32; 4]]>) -> Vec<SommetRt> {

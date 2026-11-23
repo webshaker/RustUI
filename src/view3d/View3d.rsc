@@ -534,6 +534,9 @@ pub class View3d {
     /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
     /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
     pub(crate) rt_compteur: Arc<AtomicU32>,
+    /// Les preparations de pieces en cours hors du fil de l'interface (la
+    /// vue se redessine jusqu'a ce qu'elles soient pretes ; partage entre les copies).
+    pub(crate) preparations: Arc<AtomicU32>,
     pub(crate) survol: bool,
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
@@ -570,6 +573,7 @@ pub class View3d {
             rt_gestes: false,
             legende: None,
             rt_compteur: Arc::new(AtomicU32::new(0)),
+            preparations: Arc::new(AtomicU32::new(0)),
             survol: true,
             pointeur: false,
             cles_navigation: true,
@@ -2622,14 +2626,17 @@ mod tests {
         for (nom, vue) in [("vitesse_loin.png", &deplacee), ("vitesse_pres.png", &proche)] {
             vue.render_with_samples(800, 500, None, 64).unwrap().save_png(dossier.join(nom)).unwrap();
         }
-        let (prep, ech, debruiteur, passe) = super::super::gpu::mesurer_les_passes(&[v, changee, deplacee], l, h, &[1, 4, 16]).unwrap();
+        let (prep, ecran, ech, debruiteur, passe) = super::super::gpu::mesurer_les_passes(&[v, changee, deplacee], l, h, &[1, 4, 16]).unwrap();
         eprintln!("preparation : chargement {:.0} ms, une piece changee {:.0} ms, une piece deplacee {:.1} ms", prep[0], prep[1], prep[2]);
+        for (nom, (total, gel)) in ["chargement", "une piece changee", "une piece deplacee"].iter().zip(&ecran) {
+            eprintln!("a l'ecran, {nom} : pret en {total:.0} ms, fil de l'interface gele au plus {gel:.1} ms");
+        }
         let chemins = |ms: f64| (l * h) as f64 / ms / 1000.0;
         for (k, ms) in ech {
             eprintln!("loin, par lots de {k:2} : {ms:.2} ms par echantillon, {:.0} M chemins par seconde", chemins(ms));
         }
         eprintln!("debruiteur {debruiteur:.2} ms, affichage seul {:.2} ms", passe - debruiteur);
-        let (_, ech, _, _) = super::super::gpu::mesurer_les_passes(std::slice::from_ref(&proche), l, h, &[1, 4, 16]).unwrap();
+        let (_, _, ech, _, _) = super::super::gpu::mesurer_les_passes(std::slice::from_ref(&proche), l, h, &[1, 4, 16]).unwrap();
         for (k, ms) in ech {
             eprintln!("pres, par lots de {k:2} : {ms:.2} ms par echantillon, {:.0} M chemins par seconde", chemins(ms));
         }

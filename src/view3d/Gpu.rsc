@@ -273,6 +273,9 @@ pub(crate) class Gpu {
     textures_fantomes: Option<Fantomes>,
     profondeur_seule: wgpu::RenderPipeline,
     traceur: Option<super::Traceur>,
+    /// Les preparations en cours hors du fil de l'interface : faces, aretes.
+    atelier_faces: super::Atelier<(u64, MeshId), MaillageCpu>,
+    atelier_aretes: super::Atelier<(u64, MeshId), (Vec<SommetTrait>, u32)>,
     /// Le GPU du rendu hors fenetre (son accumulation ne s'affiche pas).
     hors_ecran: bool,
     ombre: wgpu::RenderPipeline,
@@ -604,6 +607,8 @@ pub(crate) class Gpu {
             textures_fantomes: None,
             profondeur_seule,
             traceur: super::Traceur::new(device, format),
+            atelier_faces: super::Atelier::new(),
+            atelier_aretes: super::Atelier::new(),
             hors_ecran: false,
             srgb: format.is_srgb(),
             disposition,
@@ -700,7 +705,10 @@ pub(crate) class Gpu {
         let image = self.image;
         let aspect = viewport[2] / viewport[3].max(1.0);
 
-        // Les maillages : charges, recolores, aretes au besoin.
+        // Les maillages : charges, recolores, aretes au besoin. Le calcul se
+        // fait hors du fil de l'interface (sauf hors fenetre) ; en attendant,
+        // l'ancienne version reste, ou la piece manque si elle est nouvelle.
+        let ici = self.hors_ecran;
         for (id, m) in &vue.maillages {
             if m.instance.style == Style::Hidden {
                 continue;
@@ -708,17 +716,31 @@ pub(crate) class Gpu {
             let k = (vue.id, *id);
             let a_jour = self.maillages.get(&k).is_some_and(|g| g.version == m.version);
             if !a_jour {
-                self.maillages.insert(k, MaillageGpu::new(device, m));
+                let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
+                let pret = self.atelier_faces.obtenir(k, m.version, ici, move || MaillageGpu::calculer(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs));
+                if let Some(cpu) = pret {
+                    self.maillages.insert(k, MaillageGpu::charger(device, cpu));
+                }
             }
-            let g = self.maillages.get_mut(&k).expect("maillage charge");
+            let Some(g) = self.maillages.get_mut(&k) else { continue };
+            g.vu = image;
+            // L'ancienne version en attendant la nouvelle : telle quelle.
+            if g.version != m.version {
+                continue;
+            }
             if g.version_couleurs != m.version_couleurs {
                 g.recolorer(device, queue, m);
             }
             if g.aretes.is_none() && (m.instance.edges || m.instance.style == Style::Wire) {
-                g.aretes = Some(Aretes::new(device, &m.geometrie));
+                let geometrie = m.geometrie.clone();
+                if let Some(a) = self.atelier_aretes.obtenir(k, m.version, ici, move || Aretes::calculer(&geometrie)) {
+                    g.aretes = Some(Aretes::charger(device, a));
+                }
             }
-            g.vu = image;
         }
+        // Les travaux des pieces retirees de la vue : oublies.
+        self.atelier_faces.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
+        self.atelier_aretes.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
 
         // Les instances et les appels.
         let croquis = vue.style_rendu == super::RenderStyle::Sketch;
@@ -731,6 +753,13 @@ pub(crate) class Gpu {
                     false
                 }
             };
+        let de_la_vue = |k: &(u64, MeshId)| k.0 == vue.id;
+        let en_cours = self.atelier_faces.en_cours(de_la_vue) + self.atelier_aretes.en_cours(de_la_vue) + self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id));
+        // Hors fenetre (tout est fait sur place), rien a publier : le compteur
+        // est partage avec la vue a l'ecran.
+        if !self.hors_ecran {
+            vue.preparations.store(en_cours as u32, std::sync::atomic::Ordering::Relaxed);
+        }
         // Ombree : seulement s'il y a des pieces (la carte est cadree sur elles).
         let boite = vue.boite();
         let ombree = vue.style_rendu == super::RenderStyle::Shadowed && boite.is_some();
@@ -1408,31 +1437,71 @@ pub(crate) class Gpu {
     }
 }
 
+/// Un morceau calcule sur le CPU (hors du fil de l'interface), pas encore
+/// envoye au GPU : sommets, couleurs, indices opaques et translucides.
+#[cfg(feature = "view3d")]
+struct MorceauCpu {
+    t0: usize,
+    t1: usize,
+    sources: Sources,
+    sommets: Vec<Sommet>,
+    couleurs: Vec<[f32; 4]>,
+    opaques: Vec<u32>,
+    translucides: Vec<u32>,
+}
+
+/// Un maillage calcule sur le CPU, pour les versions `version`, `version_couleurs`.
+#[cfg(feature = "view3d")]
+struct MaillageCpu {
+    version: u64,
+    version_couleurs: u64,
+    morceaux: Vec<MorceauCpu>,
+}
+
+#[cfg(feature = "view3d")]
+fn tampon_indices(device: &wgpu::Device, indices: &[u32]) -> Option<(wgpu::Buffer, u32)> {
+    (!indices.is_empty()).then(|| {
+        let b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d indices"), contents: bytemuck::cast_slice(indices), usage: wgpu::BufferUsages::INDEX });
+        (b, indices.len() as u32)
+    })
+}
+
 #[cfg(feature = "view3d")]
 impl MaillageGpu {
-    fn new(device: &wgpu::Device, m: &Maillage) -> Self {
-        let g = &m.geometrie;
+    /// Le travail long, sur le CPU (n'importe quel fil).
+    fn calculer(g: &Geometrie, couleurs: Option<&[[f32; 4]]>, version: u64, version_couleurs: u64) -> MaillageCpu {
         let morceaux = Self::decouper(g)
             .into_iter()
             .map(|(t0, t1, sources)| {
-                let sommets: Vec<Sommet> = Self::sommets(g, t0, t1, &sources);
-                let sommets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("view3d sommets"),
-                    contents: bytemuck::cast_slice(&sommets),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-                let couleurs = Self::couleurs(g, m.couleurs.as_deref().map(|c| c.as_slice()), t0, t1, &sources);
-                let couleurs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("view3d couleurs"),
-                    contents: bytemuck::cast_slice(&couleurs),
-                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                });
-                let mut mc = Morceau { t0, t1, sources, sommets, couleurs, opaques: None, translucides: None };
-                Self::trier(device, g, m.couleurs.as_deref().map(|c| c.as_slice()), &mut mc);
-                mc
+                let sommets = Self::sommets(g, t0, t1, &sources);
+                let c = Self::couleurs(g, couleurs, t0, t1, &sources);
+                let (opaques, translucides) = Self::trier(g, couleurs, t0, t1, &sources);
+                MorceauCpu { t0, t1, sources, sommets, couleurs: c, opaques, translucides }
             })
             .collect();
-        MaillageGpu { version: m.version, version_couleurs: m.version_couleurs, morceaux, aretes: None, vu: 0 }
+        MaillageCpu { version, version_couleurs, morceaux }
+    }
+
+    /// L'envoi au GPU (fil de l'interface).
+    fn charger(device: &wgpu::Device, cpu: MaillageCpu) -> Self {
+        let morceaux = cpu
+            .morceaux
+            .into_iter()
+            .map(|mc| {
+                let sommets = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("view3d sommets"),
+                    contents: bytemuck::cast_slice(&mc.sommets),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let couleurs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("view3d couleurs"),
+                    contents: bytemuck::cast_slice(&mc.couleurs),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+                Morceau { t0: mc.t0, t1: mc.t1, sources: mc.sources, sommets, couleurs, opaques: tampon_indices(device, &mc.opaques), translucides: tampon_indices(device, &mc.translucides) }
+            })
+            .collect();
+        MaillageGpu { version: cpu.version, version_couleurs: cpu.version_couleurs, morceaux, aretes: None, vu: 0 }
     }
 
     /// Nouvelles couleurs : seules les couleurs et les listes de triangles
@@ -1442,7 +1511,9 @@ impl MaillageGpu {
         for mc in &mut self.morceaux {
             let c = Self::couleurs(&m.geometrie, couleurs, mc.t0, mc.t1, &mc.sources);
             queue.write_buffer(&mc.couleurs, 0, bytemuck::cast_slice(&c));
-            Self::trier(device, &m.geometrie, couleurs, mc);
+            let (opaques, translucides) = Self::trier(&m.geometrie, couleurs, mc.t0, mc.t1, &mc.sources);
+            mc.opaques = tampon_indices(device, &opaques);
+            mc.translucides = tampon_indices(device, &translucides);
         }
         self.version_couleurs = m.version_couleurs;
     }
@@ -1511,18 +1582,18 @@ impl MaillageGpu {
 
     /// Repartit les triangles du morceau : opaques, ou translucides (un
     /// sommet au moins pas tout a fait opaque).
-    fn trier(device: &wgpu::Device, g: &Geometrie, couleurs: Option<&[[f32; 4]]>, mc: &mut Morceau) {
+    fn trier(g: &Geometrie, couleurs: Option<&[[f32; 4]]>, t0: usize, t1: usize, sources: &Sources) -> (Vec<u32>, Vec<u32>) {
         let (mut opaques, mut translucides) = (vec![], vec![]);
-        for t in mc.t0..mc.t1 {
+        for t in t0..t1 {
             let originaux = &g.indices[3 * t..3 * t + 3];
-            let locaux: [u32; 3] = match &mc.sources {
+            let locaux: [u32; 3] = match sources {
                 Sources::Identite => [originaux[0], originaux[1], originaux[2]],
                 Sources::Deplie => {
-                    let k = (3 * (t - mc.t0)) as u32;
+                    let k = (3 * (t - t0)) as u32;
                     [k, k + 1, k + 2]
                 }
                 Sources::Table(_, coins) => {
-                    let k = 3 * (t - mc.t0);
+                    let k = 3 * (t - t0);
                     [coins[k], coins[k + 1], coins[k + 2]]
                 }
             };
@@ -1533,14 +1604,7 @@ impl MaillageGpu {
                 opaques.extend_from_slice(&locaux);
             }
         }
-        let tampon = |indices: Vec<u32>| {
-            (!indices.is_empty()).then(|| {
-                let b = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d indices"), contents: bytemuck::cast_slice(&indices), usage: wgpu::BufferUsages::INDEX });
-                (b, indices.len() as u32)
-            })
-        };
-        mc.opaques = tampon(opaques);
-        mc.translucides = tampon(translucides);
+        (opaques, translucides)
     }
 }
 
@@ -1548,7 +1612,9 @@ impl MaillageGpu {
 impl Aretes {
     /// Les aretes, sommets soudes par position : vives (bord, ou angle de
     /// plus de 30 degres entre les faces) en tete, puis les autres.
-    fn new(device: &wgpu::Device, g: &Geometrie) -> Self {
+    /// Le travail long, sur le CPU (n'importe quel fil) : les segments (vives
+    /// en tete) et le nombre de sommets des vives.
+    fn calculer(g: &Geometrie) -> (Vec<SommetTrait>, u32) {
         let mut soudure: HashMap<[u32; 3], u32> = HashMap::with_capacity(g.positions.len());
         let canonique: Vec<u32> = g
             .positions
@@ -1597,6 +1663,11 @@ impl Aretes {
         vives.extend(autres);
         // Pas plus d'un tampon : au-dela, les dernieres aretes (les moins vives) sautent.
         vives.truncate(LIMITE / std::mem::size_of::<SommetTrait>() / 2 * 2);
+        (vives, nb_vives)
+    }
+
+    /// L'envoi au GPU (fil de l'interface).
+    fn charger(device: &wgpu::Device, (vives, nb_vives): (Vec<SommetTrait>, u32)) -> Self {
         let toutes = vives.len() as u32;
         let contenu: &[u8] = if vives.is_empty() { &[0u8; 28] } else { bytemuck::cast_slice(&vives) };
         let tampon = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d aretes"), contents: contenu, usage: wgpu::BufferUsages::VERTEX });
@@ -1782,6 +1853,26 @@ fn axes_infinis(camera: &Camera, vue_proj: Mat4, plans: (f32, f32), taille: [f32
     morceaux
 }
 
+/// Tests : des images (`preparer`) jusqu'a ce que les pieces de `vue` soient
+/// pretes (preparees hors de ce fil). Rend le temps total (ms) et le plus
+/// long `preparer` (le gel du fil de l'interface).
+#[cfg(all(test, feature = "view3d"))]
+pub(crate) fn attendre_les_preparations(gpu: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, place: [f32; 4]) -> (f64, f64) {
+    let debut = std::time::Instant::now();
+    let mut pire: f64 = 0.0;
+    loop {
+        let t = std::time::Instant::now();
+        gpu.preparer(device, queue, vue, cle, place, 1.0);
+        pire = pire.max(t.elapsed().as_secs_f64() * 1000.0);
+        if vue.preparations.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    device.poll(wgpu::Maintain::Wait);
+    (debut.elapsed().as_secs_f64() * 1000.0, pire)
+}
+
 /// Mesure du rendu `RayTraced` a l'ecran, sans fenetre : le chemin du widget
 /// (`preparer` puis `passe`, accumulation affichee) image par image, sur un
 /// peripherique a soi. Rend, par image, le compte d'echantillons et sa duree
@@ -1807,6 +1898,8 @@ pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Res
     });
     let cible = texture.create_view(&Default::default());
     gpu.profondeur(&device, largeur, hauteur);
+    // Les pieces d'abord (preparees hors de ce fil).
+    attendre_les_preparations(&mut gpu, &device, &queue, vue, 1, [0.0, 0.0, largeur as f32, hauteur as f32]);
     let mut images = vec![];
     for _ in 0..4000 {
         let t = std::time::Instant::now();
@@ -1824,9 +1917,10 @@ pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Res
     Ok(images)
 }
 
-/// Preparations (ms), ms par echantillon selon le lot, debruiteur, affichage.
+/// Preparations hors fenetre (ms), a l'ecran (jusqu'aux pieces pretes, plus long
+/// `preparer`), ms par echantillon selon le lot, debruiteur, affichage.
 #[cfg(all(test, feature = "view3d"))]
-pub(crate) type Passes = (Vec<f64>, Vec<(u32, f64)>, f64, f64);
+pub(crate) type Passes = (Vec<f64>, Vec<(f64, f64)>, Vec<(u32, f64)>, f64, f64);
 
 /// Mesure du trace (tests, a la main) : chaque etape attendue a part, sur un
 /// peripherique a soi. `vues` : la meme scene a des etats successifs
@@ -1858,6 +1952,16 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
     gpu.profondeur(&device, largeur, hauteur);
     let (cle, place) = (7, [0.0, 0.0, largeur as f32, hauteur as f32]);
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+    // A l'ecran (preparation hors du fil) : le temps jusqu'aux pieces pretes,
+    // et le plus long `preparer` (le gel du fil de l'interface).
+    let mut a_l_ecran = vec![];
+    {
+        let mut ecran = Gpu::new(&device, FORMAT_IMAGE);
+        ecran.profondeur(&device, largeur, hauteur);
+        for v in vues {
+            a_l_ecran.push(attendre_les_preparations(&mut ecran, &device, &queue, v, 9, place));
+        }
+    }
     let mut preparations = vec![];
     for v in vues {
         let t = std::time::Instant::now();
@@ -1905,7 +2009,7 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
             ms(debut)
         })
         .fold(f64::MAX, f64::min);
-    Ok((preparations, echantillons, debruiteur, affichage))
+    Ok((preparations, a_l_ecran, echantillons, debruiteur, affichage))
 }
 
 /// Mesure d'un geste a l'ecran, sans fenetre : le chemin du widget image par
@@ -1937,6 +2041,9 @@ pub(crate) fn mesurer_un_geste(vue: &View3d, largeur: u32, hauteur: u32, cameras
     let ligne_alignee = ligne.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
     let lecture = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (ligne_alignee * hauteur) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
     let mut v = vue.clone();
+    // Les pieces d'abord (preparees hors de ce fil).
+    v.camera = cameras.first().copied().unwrap_or(v.camera);
+    attendre_les_preparations(&mut gpu, &device, &queue, &v, 1, [0.0, 0.0, largeur as f32, hauteur as f32]);
     let mut images = vec![];
     for (i, camera) in cameras.iter().enumerate() {
         v.camera = *camera;
@@ -1991,4 +2098,102 @@ fn passe_chargee<'e>(encodeur: &'e mut wgpu::CommandEncoder, nom: &str, cible: &
         timestamp_writes: None,
         occlusion_query_set: None,
     })
+}
+
+#[cfg(all(test, feature = "view3d"))]
+mod preparation_differee {
+    use super::*;
+    use crate::view3d::{Instance, MeshData, RenderStyle};
+
+    /// Une grille de `n` x `n` x 2 triangles.
+    fn grille(n: u32) -> MeshData {
+        let positions = (0..=n).flat_map(|j| (0..=n).map(move |i| [i as f32 / n as f32, j as f32 / n as f32, 0.0])).collect();
+        let mut indices = vec![];
+        for j in 0..n {
+            for i in 0..n {
+                let (a, b) = (j * (n + 1) + i, (j + 1) * (n + 1) + i);
+                indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        MeshData { positions, indices, normals: None, colors: None }
+    }
+
+    /// A l'ecran, une piece se prepare hors du fil de l'interface : absente
+    /// d'abord (nouvelle), puis la. Remplacee, elle garde son ancienne
+    /// version jusqu'a ce que la nouvelle soit prete ; de meme pour l'arbre
+    /// du rendu `RayTraced`. Chaque image se dessine en attendant.
+    #[test]
+    fn une_piece_se_prepare_hors_du_fil() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+        let Some(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
+            eprintln!("pas de GPU, test saute");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default() }, None)).unwrap();
+        let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+        let (l, h) = (160u32, 120u32);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: l, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT_IMAGE,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let cible = texture.create_view(&Default::default());
+        gpu.profondeur(&device, l, h);
+        let place = [0.0, 0.0, l as f32, h as f32];
+        let mut image = |gpu: &mut Gpu, v: &View3d| {
+            gpu.preparer(&device, &queue, v, 1, place, 1.0);
+            let mut e = device.create_command_encoder(&Default::default());
+            gpu.passe(&mut e, &cible, 1, [0, 0, l, h], Some(wgpu::Color::BLACK));
+            queue.submit([e.finish()]);
+            device.poll(wgpu::Maintain::Wait);
+        };
+        let attendre = |gpu: &mut Gpu, v: &View3d, image: &mut dyn FnMut(&mut Gpu, &View3d)| {
+            for _ in 0..20_000 {
+                image(gpu, v);
+                if v.preparations.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("preparations jamais finies");
+        };
+        for style in [RenderStyle::Shaded, RenderStyle::RayTraced] {
+            let mut v = View3d::new();
+            v.set_render_style(style);
+            let id = v.add_mesh(grille(300));
+            v.set_instance(id, Instance { edges: true, ..Default::default() });
+            let k = (v.id, id);
+            // Nouvelle : absente a la premiere image, le travail en cours.
+            image(&mut gpu, &v);
+            assert!(!gpu.maillages.contains_key(&k), "{style:?} : pas encore");
+            assert!(v.preparations.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            attendre(&mut gpu, &v, &mut image);
+            let premiere = v.maillages[&id].version;
+            assert_eq!(gpu.maillages[&k].version, premiere);
+            assert!(gpu.maillages[&k].aretes.is_some(), "{style:?} : aretes pretes");
+            let traceur = |gpu: &Gpu| gpu.traceur.as_ref().and_then(|t| t.version_preparee(k));
+            if style == RenderStyle::RayTraced {
+                assert_eq!(traceur(&gpu), Some(premiere));
+            }
+            // Remplacee : l'ancienne version reste en attendant la nouvelle.
+            v.update_mesh(id, grille(301));
+            image(&mut gpu, &v);
+            assert_eq!(gpu.maillages[&k].version, premiere, "{style:?} : l'ancienne en attendant");
+            if style == RenderStyle::RayTraced {
+                assert_eq!(traceur(&gpu), Some(premiere));
+            }
+            attendre(&mut gpu, &v, &mut image);
+            let seconde = v.maillages[&id].version;
+            assert_ne!(seconde, premiere);
+            assert_eq!(gpu.maillages[&k].version, seconde);
+            if style == RenderStyle::RayTraced {
+                assert_eq!(traceur(&gpu), Some(seconde));
+            }
+        }
+    }
 }
