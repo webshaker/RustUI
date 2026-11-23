@@ -264,7 +264,7 @@ pub(crate) class Traceur {
         self.image += 1;
         let image = self.image;
         let (l, h) = (viewport[2].round().max(1.0) as u32, viewport[3].round().max(1.0) as u32);
-        // Le plus grand tampon par pixel : 16 octets (guides, images du debruiteur).
+        // Le plus grand tampon par pixel : 16 octets (somme, guides, images du debruiteur).
         let octets = l as u64 * h as u64 * 16;
         if octets > self.limite {
             vue.rt_compteur.store(u32::MAX, Ordering::Relaxed);
@@ -295,7 +295,7 @@ pub(crate) class Traceur {
         let vrt = self.vues.entry(cle).or_insert_with(|| VueRt {
             scene: None,
             uniforme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu"), size: std::mem::size_of::<UniformeRt>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
-            somme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: 12, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
+            somme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false }),
             pixels: std::array::from_fn(|_| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: 16, usage: PIXELS, mapped_at_creation: false })),
             ancien: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d debruiteur ancien"), size: std::mem::size_of::<UniformeAncien>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
             ecrite: 0,
@@ -374,7 +374,7 @@ pub(crate) class Traceur {
             let tampon_dessus = tampon(device, "view3d rendu instances arbre", bytemuck::cast_slice(&arbre.noeuds), s);
             let histoire = !hors_ecran && vue.rt_gestes;
             if vrt.taille != (l, h) || vrt.avec_histoire != histoire {
-                vrt.somme = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: l as u64 * h as u64 * 12, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
+                vrt.somme = device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu somme"), size: l as u64 * h as u64 * 16, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
                 // Les historiques : seulement pour les gestes (sinon minuscules).
                 vrt.pixels = std::array::from_fn(|k| device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu pixels"), size: if k < 3 || histoire { octets } else { 16 }, usage: PIXELS, mapped_at_creation: false }));
                 vrt.avec_histoire = histoire;

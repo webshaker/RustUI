@@ -1,8 +1,11 @@
 // Rendu de RustUI (RenderStyle::RayTraced) : lancer de rayons progressif.
-// Un compute shader ajoute des echantillons a une somme par pixel (couleurs
-// deja compressees, 0 a 1) ; une passe plein ecran l'affiche (somme / nombre).
+// Un compute shader ajoute des echantillons a une somme par pixel (radiance
+// lineaire, sans plafond) ; une passe plein ecran l'affiche (somme / nombre,
+// puis ACES une seule fois). Le fond et le sol sont rendus par l'inverse
+// d'ACES : a l'ecran, exactement leur couleur.
 // Ciel en degrade, soleil etendu (ombres douces), deux rebonds, plastique a
-// rugosite ; sol a z = 0 qui ne recoit que les ombres.
+// rugosite (GGX, normales visibles tirees a la Heitz) ; sol a z = 0 qui ne
+// recoit que les ombres.
 
 struct Rt {
     // Du pixel (coordonnees normalisees, profondeur) a la scene.
@@ -56,9 +59,12 @@ struct Instance {
 @group(0) @binding(3) var<storage, read> sommets: array<Sommet>;
 @group(0) @binding(4) var<storage, read> instances: array<Instance>;
 @group(0) @binding(5) var<storage, read> dessus: array<Noeud>;
+// Par pixel : la somme des echantillons (rgb) et celle de leur luminance
+// comprimee (y / (1 + y), divisee par l'albedo) : pour le debruiteur.
 @group(0) @binding(6) var<storage, read_write> somme: array<f32>;
 // Par pixel : normale (pack2x16snorm de l'octaedre), distance (f32), albedo
-// (pack4x8unorm), somme des carres de la luminance (f32) : pour le debruiteur.
+// (pack4x8unorm), somme des carres de la luminance comprimee (f32) : pour le
+// debruiteur.
 @group(0) @binding(7) var<storage, read_write> guides: array<u32>;
 
 const PI: f32 = 3.14159265;
@@ -272,7 +278,13 @@ fn cache(o: vec3<f32>, d: vec3<f32>) -> bool {
     return lancer(o, d, 1e30, true).instance != 0xffffffffu;
 }
 
-// Microfacettes (GGX, Smith) : le terme speculaire pour l, normalise.
+// Smith (GGX) : Lambda pour une direction de cosinus c a la normale.
+fn lambda_(c: f32, a: f32) -> f32 {
+    let c2 = max(c * c, 1e-8);
+    return 0.5 * (sqrt(1.0 + a * a * (1.0 - c2) / c2) - 1.0);
+}
+
+// Microfacettes (GGX, Smith correle en hauteur) : le terme speculaire pour l.
 fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, a: f32, f0: f32) -> f32 {
     let h = normalize(v + l);
     let nh = max(dot(n, h), 0.0);
@@ -281,21 +293,53 @@ fn ggx(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, a: f32, f0: f32) -> f32 {
     let a2 = a * a;
     let dd = nh * nh * (a2 - 1.0) + 1.0;
     let dist = a2 / (PI * dd * dd);
-    let k = a * 0.5;
-    let g = (nv / (nv * (1.0 - k) + k)) * (nl / (nl * (1.0 - k) + k));
+    let g = 1.0 / (1.0 + lambda_(nv, a) + lambda_(nl, a));
     let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
     return dist * g * f / (4.0 * nv * nl);
 }
 
+// Une normale de microfacette visible depuis ve (repere local, normale z),
+// GGX de parametre a (Heitz 2018, « Sampling the GGX Distribution of
+// Visible Normals »).
+fn vndf(ve: vec3<f32>, a: f32) -> vec3<f32> {
+    let vh = normalize(vec3<f32>(a * ve.x, a * ve.y, ve.z));
+    let l2 = vh.x * vh.x + vh.y * vh.y;
+    var t1 = vec3<f32>(1.0, 0.0, 0.0);
+    if l2 > 0.0 {
+        t1 = vec3<f32>(-vh.y, vh.x, 0.0) * inverseSqrt(l2);
+    }
+    let t2 = cross(vh, t1);
+    let r = sqrt(hasard());
+    let phi = 2.0 * PI * hasard();
+    let p1 = r * cos(phi);
+    let s = 0.5 * (1.0 + vh.z);
+    let p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * r * sin(phi);
+    let nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+    return normalize(vec3<f32>(a * nh.x, a * nh.y, max(1e-6, nh.z)));
+}
+
+// ACES (ajustement de Narkowicz), et son inverse sur 0 a 1.
 fn aces(x: vec3<f32>) -> vec3<f32> {
     return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn aces_inverse(y0: vec3<f32>) -> vec3<f32> {
+    let y = clamp(y0, vec3<f32>(0.0), vec3<f32>(0.999));
+    let a = 2.43 * y - 2.51;
+    let b = 0.59 * y - 0.03;
+    let c = 0.14 * y;
+    return (-b - sqrt(max(b * b - 4.0 * a * c, vec3<f32>(0.0)))) / (2.0 * a);
+}
+
+fn luminance(c: vec3<f32>) -> f32 {
+    return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
 fn deballer(c: u32) -> vec3<f32> {
     return vec3<f32>(f32(c & 255u), f32((c >> 8u) & 255u), f32((c >> 16u) & 255u)) / 255.0;
 }
 
-// Un echantillon du pixel : la couleur deja compressee (0 a 1).
+// Un echantillon du pixel : la radiance lineaire.
 fn echantillon(px: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>(px.x / rt.viewport.z * 2.0 - 1.0, 1.0 - px.y / rt.viewport.w * 2.0);
     let a = rt.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
@@ -324,12 +368,12 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
                 let wc = rt.scene.w * 1.2;
                 let part = (ws * soleil_vu + wc * ciel_vu) / max(ws + wc, 1e-6);
                 g_t = ts;
-                return rt.fond.rgb * mix(1.0, part, rt.scene.y);
+                return aces_inverse(rt.fond.rgb * mix(1.0, part, rt.scene.y));
             }
         }
         if t.instance == 0xffffffffu {
             if rebond == 0 {
-                return rt.fond.rgb;
+                return aces_inverse(rt.fond.rgb);
             }
             lumiere = lumiere + poids * ciel(d);
             break;
@@ -388,26 +432,31 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             let brdf = albedo * (1.0 - fv) / PI + vec3<f32>(ggx(n, v, l, a, f0));
             lumiere = lumiere + poids * brdf * rt.scene.z * nl;
         }
-        // Le rebond : speculaire avec la probabilite de Fresnel, sinon diffus.
+        // Le rebond : speculaire avec la probabilite fv (Fresnel vu de v),
+        // sinon diffus (dont le poids, albedo, porte deja le 1 - fv du soleil).
         let fv = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
         if hasard() < fv {
-            // Une microfacette tiree autour de n (GGX).
-            let u1 = hasard();
-            let u2 = hasard();
-            let ct = sqrt((1.0 - u1) / (1.0 + (a * a - 1.0) * u1));
-            let st = sqrt(max(0.0, 1.0 - ct * ct));
-            let h = base(n) * vec3<f32>(st * cos(2.0 * PI * u2), st * sin(2.0 * PI * u2), ct);
+            // Une normale visible (VNDF) : f cos / pdf = F G2 / G1 ; divise
+            // par la probabilite du choix.
+            let repere = base(n);
+            let h = repere * vndf(transpose(repere) * v, a);
             d = reflect(-v, h);
-            if dot(d, n) <= 0.0 {
+            let nl2 = dot(d, n);
+            // Sous la surface : G2 = 0, le chemin ne porte plus rien.
+            if nl2 <= 0.0 {
                 break;
             }
+            let nv = max(dot(n, v), 1e-4);
+            let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+            let l_v = lambda_(nv, a);
+            poids = poids * (f / fv) * (1.0 + l_v) / (1.0 + l_v + lambda_(nl2, a));
         } else {
             d = cosinus_hemisphere(n);
             poids = poids * albedo;
         }
         o = po;
     }
-    return aces(lumiere);
+    return lumiere;
 }
 
 @compute @workgroup_size(8, 8)
@@ -419,14 +468,27 @@ fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let i = id.y * l + id.x;
     var c = vec3<f32>(0.0);
+    var comprimee = 0.0;
     var carres = 0.0;
+    // La luminance de l'albedo du premier impact (celle du debruiteur).
+    var ya = 1.0;
+    if rt.compte.x > 0u {
+        ya = max(luminance(max(unpack4x8unorm(guides[4u * i + 2u]).rgb, vec3<f32>(0.02))), 0.02);
+    }
     for (var k = 0u; k < rt.compte.y; k = k + 1u) {
         graine = melanger(i ^ melanger(rt.compte.x + k + 1u));
         let px = vec2<f32>(f32(id.x) + hasard(), f32(id.y) + hasard());
         let e = echantillon(px);
+        if rt.compte.x == 0u && k == 0u {
+            ya = max(luminance(max(clamp(g_albedo, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.02))), 0.02);
+        }
         c = c + e;
-        let y = dot(e, vec3<f32>(0.2126, 0.7152, 0.0722));
-        carres = carres + y * y;
+        // Comprimee (y / (1 + y)) : une luciole ne pese pas plus que 1 dans
+        // la variance du debruiteur.
+        let y = max(luminance(e), 0.0) / ya;
+        let yc = y / (1.0 + y);
+        comprimee = comprimee + yc;
+        carres = carres + yc * yc;
         // Les guides : le premier impact du tout premier echantillon.
         if rt.compte.x == 0u && k == 0u {
             let n = g_n / (abs(g_n.x) + abs(g_n.y) + abs(g_n.z));
@@ -440,12 +502,14 @@ fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
         }
     }
     if rt.compte.x > 0u {
-        c = c + vec3<f32>(somme[3u * i], somme[3u * i + 1u], somme[3u * i + 2u]);
+        c = c + vec3<f32>(somme[4u * i], somme[4u * i + 1u], somme[4u * i + 2u]);
+        comprimee = comprimee + somme[4u * i + 3u];
         carres = carres + bitcast<f32>(guides[4u * i + 3u]);
     }
     guides[4u * i + 3u] = bitcast<u32>(carres);
-    somme[3u * i] = c.x;
-    somme[3u * i + 1u] = c.y;
-    somme[3u * i + 2u] = c.z;
+    somme[4u * i] = c.x;
+    somme[4u * i + 1u] = c.y;
+    somme[4u * i + 2u] = c.z;
+    somme[4u * i + 3u] = comprimee;
 }
 

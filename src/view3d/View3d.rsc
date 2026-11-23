@@ -2514,6 +2514,90 @@ mod tests {
         }
     }
 
+    /// Une sphere lisse (normales) de rayon 1, posee sur le sol.
+    fn sphere_lisse(nu: usize, nv: usize) -> MeshData {
+        let mut positions = vec![];
+        for j in 0..=nv {
+            for i in 0..=nu {
+                let (t, p) = (i as f32 / nu as f32 * std::f32::consts::TAU, j as f32 / nv as f32 * std::f32::consts::PI);
+                positions.push([p.sin() * t.cos(), p.sin() * t.sin(), p.cos() + 1.0]);
+            }
+        }
+        let mut indices = vec![];
+        let ligne = nu as u32 + 1;
+        for j in 0..nv as u32 {
+            for i in 0..nu as u32 {
+                let (a, b) = (j * ligne + i, (j + 1) * ligne + i);
+                indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+        let normals = Some(positions.iter().map(|p: &[f32; 3]| Vec3::new(p[0], p[1], p[2] - 1.0).normalize().into()).collect());
+        MeshData { positions, indices, normals, colors: None }
+    }
+
+    /// Mesure (a la main) : la justesse du trace, sur le bloc brillant et la
+    /// sphere brillante. Rend chaque scene a 16, 64, 256 et 2048 echantillons
+    /// (bruts, et debruites a 16 et 64) dans target/view3d-tests/justesse,
+    /// prefixes par RUSTUI_ETIQUETTE (« avant » par defaut). Avec « apres »,
+    /// compare aussi aux images « avant » : ecart quadratique (sur 255) de
+    /// chaque nombre d'echantillons a la reference de 2048 de sa version, et
+    /// des deux references entre elles (le biais).
+    /// `RUSTUI_ETIQUETTE=avant cargo test --release --features "view3d testing" --lib mesure_de_la_justesse -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_de_la_justesse() {
+        let etiquette = std::env::var("RUSTUI_ETIQUETTE").unwrap_or_else(|_| "avant".into());
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/justesse");
+        std::fs::create_dir_all(&dossier).unwrap();
+        let mut bloc = View3d::new();
+        let b = bloc.add_mesh(cube());
+        bloc.set_instance(b, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        bloc.set_instance_material(b, Material { roughness: 0.15, specular: 0.8 });
+        let mut sphere = View3d::new();
+        let s = sphere.add_mesh(sphere_lisse(128, 64));
+        sphere.set_instance(s, Instance { color: [0.25, 0.45, 0.8, 1.0], ..Default::default() });
+        sphere.set_instance_material(s, Material { roughness: 0.25, specular: 1.0 });
+        let rmse = |a: &Image, b: &Image| (a.rgba.iter().zip(&b.rgba).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.rgba.len() as f64).sqrt();
+        let lire = |nom: &str| -> Option<Image> {
+            let mut lecteur = png::Decoder::new(std::fs::File::open(dossier.join(nom)).ok()?).read_info().ok()?;
+            let mut rgba = vec![0; lecteur.output_buffer_size()];
+            let info = lecteur.next_frame(&mut rgba).ok()?;
+            rgba.truncate(info.buffer_size());
+            (info.color_type == png::ColorType::Rgba).then_some(Image { width: info.width, height: info.height, rgba })
+        };
+        for (nom, mut v) in [("bloc", bloc), ("sphere", sphere)] {
+            v.set_background_preset(BackgroundPreset::LightGrey);
+            v.set_render_style(RenderStyle::RayTraced);
+            v.set_view(StdView::Iso);
+            let mut images = std::collections::HashMap::new();
+            for (spp, debruite) in [(2048, false), (16, false), (64, false), (256, false), (16, true), (64, true)] {
+                v.set_raytrace_denoise(debruite);
+                let debut = std::time::Instant::now();
+                let i = v.render_with_samples(480, 360, None, spp).unwrap();
+                let fichier = format!("{etiquette}_{nom}_{spp}{}.png", if debruite { "_debruite" } else { "" });
+                i.save_png(dossier.join(&fichier)).unwrap();
+                eprintln!("{fichier} en {:.0} ms", debut.elapsed().as_secs_f64() * 1000.0);
+                images.insert((spp, debruite), i);
+            }
+            let reference = &images[&(2048, false)];
+            for (spp, debruite) in [(16, false), (64, false), (256, false), (16, true), (64, true)] {
+                let suffixe = if debruite { "_debruite" } else { "" };
+                let ici = rmse(&images[&(spp, debruite)], reference);
+                match (lire(&format!("avant_{nom}_{spp}{suffixe}.png")), lire(&format!("avant_{nom}_2048.png"))) {
+                    (Some(a), Some(ra)) if etiquette != "avant" => {
+                        eprintln!("{nom} {spp:4}{suffixe:9} : ecart a la reference avant {:6.2}, apres {ici:6.2} (avant contre la reference apres : {:6.2})", rmse(&a, &ra), rmse(&a, reference))
+                    }
+                    _ => eprintln!("{nom} {spp:4}{suffixe:9} : ecart a la reference {ici:6.2}"),
+                }
+            }
+            if etiquette != "avant"
+                && let Some(ra) = lire(&format!("avant_{nom}_2048.png"))
+            {
+                eprintln!("{nom} : le biais, reference avant contre reference apres : {:.2}", rmse(&ra, reference));
+            }
+        }
+    }
+
     /// Mesure (a la main) : l'ecart a une image de 2048 echantillons (brute),
     /// avec et sans debruiteur, selon le nombre d'echantillons ; images dans
     /// target/view3d-tests (debruite_8.png, brut_8.png, reference.png).

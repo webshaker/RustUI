@@ -2,10 +2,13 @@
 // les aretes (a la SVGF). Guides du premier impact (rendu.wgsl) : normale,
 // distance, albedo ; et la variance de la luminance par pixel.
 // cs_preparer : la moyenne des echantillons divisee par l'albedo (les
-// couleurs des pieces ne sont pas floutees), et sa variance ; pendant un
+// couleurs des pieces ne sont pas floutees), comprimee (c / (1 + y) : la
+// radiance est lineaire, sans plafond ; une luciole ne pese pas plus que 1
+// dans les poids et la variance), et sa variance ; pendant un
 // geste, melangee a l'historique de l'image precedente, reprojete (la partie
 // temporelle de SVGF) ; puis cs_atrous cinq fois (pas de 1, 2, 4, 8, 16
-// pixels). L'affichage remultiplie par l'albedo. Meme uniforme que rendu.wgsl.
+// pixels). L'affichage decomprime et remultiplie par l'albedo. Meme uniforme
+// que rendu.wgsl.
 
 struct Rt {
     inv_view_proj: mat4x4<f32>,
@@ -91,13 +94,14 @@ fn cs_preparer(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let i = id.y * l + id.x;
     let n = f32(max(rt.compte.z, 1u));
-    let moyenne = vec3<f32>(somme[3u * i], somme[3u * i + 1u], somme[3u * i + 2u]) / n;
+    let moyenne = vec3<f32>(somme[4u * i], somme[4u * i + 1u], somme[4u * i + 2u]) / n;
     let a = albedo(i);
-    let ya = max(luminance(a), 0.02);
-    // Couleur et moments de la luminance, a l'echelle divisee par l'albedo.
-    let c = moyenne / a;
-    let m1 = luminance(moyenne) / ya;
-    let m2 = bitcast<f32>(guides[4u * i + 3u]) / n / (ya * ya);
+    // Couleur divisee par l'albedo, comprimee ; moments de la luminance
+    // comprimee de chaque echantillon (rendu.wgsl).
+    let lin = moyenne / a;
+    let c = lin / (1.0 + max(luminance(lin), 0.0));
+    let m1 = somme[4u * i + 3u] / n;
+    let m2 = bitcast<f32>(guides[4u * i + 3u]) / n;
 
     // L'historique : le meme point de la scene dans l'image precedente
     // (bilineaire), sauf la ou la surface n'y est plus la meme (normale, plan).
@@ -179,13 +183,13 @@ fn cs_preparer(@builtin(global_invocation_id) id: vec3<u32>) {
                 let qx = clamp(i32(id.x) + dx, 0, i32(l) - 1);
                 let qy = clamp(i32(id.y) + dy, 0, i32(h) - 1);
                 let j = u32(qy) * l + u32(qx);
-                let yq = luminance(vec3<f32>(somme[3u * j], somme[3u * j + 1u], somme[3u * j + 2u]) / n);
+                let yq = somme[4u * j + 3u] / n;
                 s1 = s1 + yq;
                 s2 = s2 + yq * yq;
                 k = k + 1.0;
             }
         }
-        let spatiale = max(s2 / k - (s1 / k) * (s1 / k), 0.0) / (ya * ya);
+        let spatiale = max(s2 / k - (s1 / k) * (s1 / k), 0.0);
         v = mix(spatiale, v, total / 8.0);
     }
     sortie[i] = vec4<f32>(cc, v);

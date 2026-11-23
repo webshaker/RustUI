@@ -1,4 +1,5 @@
-// Affichage du rendu (RenderStyle::RayTraced) : la moyenne des echantillons,
+// Affichage du rendu (RenderStyle::RayTraced) : la moyenne des echantillons
+// (radiance lineaire), debruitee ou non, puis ACES,
 // sur toute la place. Meme uniforme que rendu.wgsl.
 
 struct Rt {
@@ -48,14 +49,20 @@ fn fs_afficher(v: PleinOut) -> @location(0) vec4<f32> {
     let x = min(u32(max(v.clip.x - rt.viewport.x, 0.0)), l - 1u);
     let y = min(u32(max(v.clip.y - rt.viewport.y, 0.0)), h - 1u);
     let i = y * l + x;
-    var c = vec3<f32>(somme[3u * i], somme[3u * i + 1u], somme[3u * i + 2u]) / f32(max(rt.compte.z, 1u));
+    // La moyenne de la radiance lineaire.
+    var c = vec3<f32>(somme[4u * i], somme[4u * i + 1u], somme[4u * i + 2u]) / f32(max(rt.compte.z, 1u));
     // Debruite tant que les echantillons sont peu nombreux, puis l'image
-    // brute a l'approche du nombre vise ; pas sur le fond.
+    // brute a l'approche du nombre vise ; pas sur le fond. Le debruiteur
+    // rend une couleur comprimee (c / (1 + y)) : decomprimee ici.
     if rt.tailles.z != 0u && bitcast<f32>(guides[4u * i + 1u]) >= 0.0 {
         let part = 1.0 - smoothstep(0.25, 1.0, f32(rt.compte.z) / f32(max(rt.tailles.y, 1u)));
         let a = max(unpack4x8unorm(guides[4u * i + 2u]).rgb, vec3<f32>(0.02));
-        c = mix(c, filtre[i].rgb * a, part);
+        let f = max(filtre[i].rgb, vec3<f32>(0.0));
+        let y = dot(f, vec3<f32>(0.2126, 0.7152, 0.0722));
+        c = mix(c, f / max(1.0 - y, 1e-3) * a, part);
     }
+    // ACES, une seule fois, sur la moyenne.
+    c = clamp(c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
     if (rt.compte.w & 4u) != 0u {
         return vec4<f32>(c, 1.0);
     }
