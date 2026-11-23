@@ -14,6 +14,8 @@ use iced::{Border, Color, Element, Font, Length};
 
 use crate::colors::*;
 import { Msg } from "./Panel.rsc";
+import { ElementImage } from "./ImageMenu.rsc";
+#[cfg(feature = "image")]
 import { EntreeImage } from "./ImageMenu.rsc";
 
 /// Un texte.
@@ -122,7 +124,7 @@ pub struct Button {
     pub(crate) tooltip: Option<String>,
     /// `add_image_menu` : colonnes et entrees du panneau deroule.
     #[cfg_attr(not(feature = "image"), allow(dead_code))]
-    pub(crate) menu: Option<(usize, Vec<EntreeImage>)>,
+    pub(crate) menu: Option<(usize, Vec<ElementImage>)>,
 }
 
 impl Button {
@@ -301,17 +303,48 @@ const LARGEUR_ENTREE: f32 = 150.0;
 #[cfg(feature = "image")]
 const HAUTEUR_ENTREE: f32 = 40.0;
 
+/// Hauteur d'un titre de section du panneau.
+#[cfg(feature = "image")]
+const HAUTEUR_SECTION: f32 = 24.0;
+
 /// Le panneau d'un `add_image_menu` : les entrees en grille de `colonnes`,
 /// icone a gauche et libelle a droite, surlignees au survol.
 #[cfg(feature = "image")]
-fn panneau_d_images<'a>(colonnes: usize, entrees: Vec<EntreeImage>) -> Element<'a, Msg> {
+fn panneau_d_images<'a>(colonnes: usize, elements: Vec<ElementImage>) -> Element<'a, Msg> {
     use iced::widget::{Row, image, row};
     use iced::Alignment;
+    // Les lignes de la grille (`Ok`) et les titres (`Err`) : une section
+    // coupe la ligne en cours.
+    let mut blocs: Vec<Result<Vec<EntreeImage>, String>> = vec![];
+    for el in elements {
+        match (el, blocs.last_mut()) {
+            (ElementImage::Entree(e), Some(Ok(l))) if l.len() < colonnes => l.push(e),
+            (ElementImage::Entree(e), _) => blocs.push(Ok(vec![e])),
+            (ElementImage::Section(t), _) => blocs.push(Err(t)),
+        }
+    }
+    let largeur = colonnes as f32 * (LARGEUR_ENTREE + 2.0) - 2.0;
     let mut lignes = column![].spacing(2);
-    let mut entrees = entrees.into_iter().peekable();
-    while entrees.peek().is_some() {
+    for (i, bloc) in blocs.into_iter().enumerate() {
+        let entrees = match bloc {
+            Ok(entrees) => entrees,
+            Err(titre) => {
+                // Un trait fin apres ce qui precede, puis le titre.
+                if i > 0 {
+                    lignes = lignes.push(container(Space::new(largeur, 1)).style(|_| container::Style { background: Some(BORDER.into()), ..Default::default() }));
+                }
+                lignes = lignes.push(
+                    container(text(titre).size(13).color(TEXT_SECONDARY))
+                        .width(largeur)
+                        .height(HAUTEUR_SECTION)
+                        .padding([0, 10])
+                        .align_y(Alignment::Center),
+                );
+                continue;
+            }
+        };
         let mut ligne = Row::new().spacing(2);
-        for e in entrees.by_ref().take(colonnes) {
+        for e in entrees {
             let contenu = row![image(e.icone).width(24).height(24), text(e.libelle).size(13).color(TEXT)].spacing(10).align_y(Alignment::Center);
             let b = button(contenu)
                 .padding([0, 10])

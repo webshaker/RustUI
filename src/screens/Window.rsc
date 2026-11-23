@@ -1441,4 +1441,83 @@ mod tests {
         assert!(messages.is_empty());
         assert_eq!(m.doc.actions, 1);
     }
+
+    /// `ImageMenu::section` : un titre sur toute la largeur, les entrees
+    /// suivantes a une nouvelle ligne, un trait fin entre deux sections.
+    #[cfg(all(feature = "testing", feature = "image"))]
+    #[test]
+    fn sections_du_menu_a_images() {
+        use iced::advanced::layout::{self, Layout};
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Shell, clipboard};
+        use iced::mouse::{Button, Cursor, Event as Souris};
+        use iced::{Event, Rectangle, Size, Vector};
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let accueil = w.add_screen("accueil");
+        accueil.add_panel(|_, p: &mut Panel<DocQuincaillerie>, _| { p.add_text("vide"); });
+        accueil.add_toolbar(|_, p: &mut Panel<DocQuincaillerie>, _| {
+            p.add_image_menu("images/boulon.png", 2, |m: &mut crate::ImageMenu<DocQuincaillerie>| {
+                m.section("Métal (du commerce)");
+                m.entry("images/vis.png", "Vis", |d: &mut DocQuincaillerie| d.outil = "vis");
+                m.entry("images/boulon.png", "Boulon", |d: &mut DocQuincaillerie| d.outil = "boulon");
+                m.entry("images/ecrou.png", "Écrou", |d: &mut DocQuincaillerie| d.outil = "ecrou");
+                m.section("Impression 3D");
+                m.entry("images/clip.png", "Clip", |d: &mut DocQuincaillerie| d.outil = "clip");
+            });
+        });
+        let mut m = Moteur::new(w, DocQuincaillerie::default());
+        let renderer = crate::testing::capture::moteur();
+        let taille = Size::new(800.0, 600.0);
+        let mut vue = m.vue();
+        let mut arbre = Tree::new(&vue);
+        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let mut boutons = vec![];
+        chercher(Layout::new(&racine), 40.0, 40.0, &mut boutons);
+        boutons.dedup();
+        assert_eq!(boutons.len(), 1, "{boutons:?}");
+        let mut messages = vec![];
+        {
+            let mut shell = Shell::new(&mut messages);
+            let _ = vue.as_widget_mut().on_event(&mut arbre, Event::Mouse(Souris::ButtonPressed(Button::Left)), Layout::new(&racine), Cursor::Available(boutons[0].center()), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+        }
+        // RUSTUI_CAPTURE=dossier : le panneau ouvert, avec ses deux sections.
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            crate::testing::capture::rendre_avec_calques(&mut vue, &mut arbre, &racine, Cursor::Available(boutons[0].center()))
+                .save_png(std::path::Path::new(&d).join("menu_images_sections.png"))
+                .unwrap();
+        }
+        let mut ov = vue.as_widget_mut().overlay(&mut arbre, Layout::new(&racine), &renderer, Vector::ZERO).expect("panneau ouvert");
+        let noeud = ov.layout(&renderer, taille);
+        // Titre 24, deux lignes de 40, trait 1, titre 24, une ligne de 40 ;
+        // 5 espacements de 2 et les marges de 4.
+        let mut panneau = vec![];
+        chercher(Layout::new(&noeud), 310.0, 24.0 + 40.0 + 40.0 + 1.0 + 24.0 + 40.0 + 10.0 + 8.0, &mut panneau);
+        assert_eq!(panneau.len(), 1, "panneau introuvable");
+        let p = panneau[0];
+        // Les titres et le trait sur toute la largeur de la grille.
+        let (mut titres, mut traits) = (vec![], vec![]);
+        chercher(Layout::new(&noeud), 302.0, 24.0, &mut titres);
+        chercher(Layout::new(&noeud), 302.0, 1.0, &mut traits);
+        traits.dedup();
+        assert_eq!(titres.iter().map(|r| r.y - p.y).collect::<Vec<_>>(), vec![4.0, 4.0 + 24.0 + 2.0 + 84.0 + 3.0]);
+        assert_eq!(traits.iter().map(|r| r.y - p.y).collect::<Vec<_>>(), vec![4.0 + 24.0 + 2.0 + 84.0]);
+        // « Clip » : seul sur sa ligne, a gauche, sous le second titre.
+        let mut entrees = vec![];
+        chercher(Layout::new(&noeud), 150.0, 40.0, &mut entrees);
+        entrees.dedup();
+        assert_eq!(entrees.len(), 4, "{entrees:?}");
+        let clip = entrees[3];
+        assert_eq!((clip.x, clip.y), (p.x + 4.0, titres[1].y + 26.0));
+        for e in [Souris::ButtonPressed(Button::Left), Souris::ButtonReleased(Button::Left)] {
+            let mut shell = Shell::new(&mut messages);
+            let _ = ov.on_event(Event::Mouse(e), Layout::new(&noeud), Cursor::Available(clip.center()), &renderer, &mut clipboard::Null, &mut shell);
+        }
+        drop(ov);
+        drop(vue);
+        assert_eq!(messages.len(), 1);
+        for msg in std::mem::take(&mut messages) {
+            let _ = m.mise_a_jour(msg);
+        }
+        assert_eq!(m.doc.outil, "clip");
+    }
 }
