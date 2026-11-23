@@ -32,11 +32,17 @@ const SOURCE_DEBRUITEUR: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"),
 const SOURCE_AFFICHAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu_affichage.wgsl"));
 
 /// Echantillons par pixel a l'ecran : a la premiere image (avant toute
-/// mesure), puis autant que `BUDGET_IMAGE_MS` en permet (au plus `MAX_PAR_IMAGE`).
+/// mesure), puis autant que `BUDGET_IMAGE_MS` en permet (au plus
+/// `MAX_PAR_IMAGE`), la fraction d'echantillon reportee a l'image suivante.
+/// Le budget laisse a 60 Hz de quoi debruiter, afficher et dessiner le reste.
 #[cfg(feature = "view3d")]
 const PAR_IMAGE: u32 = 2;
 #[cfg(feature = "view3d")]
-const BUDGET_IMAGE_MS: f64 = 10.0;
+const BUDGET_IMAGE_MS: f64 = 14.0;
+/// A l'ecran, la duree des echantillons est mesuree (le GPU attendu) une
+/// image sur tant ; les autres sont envoyees sans attendre.
+#[cfg(feature = "view3d")]
+const MESURE_TOUTES: u32 = 60;
 #[cfg(feature = "view3d")]
 const MAX_PAR_IMAGE: u32 = 128;
 /// Hors fenetre : le premier envoi, puis autant que `BUDGET_ENVOI_MS` en
@@ -154,6 +160,10 @@ struct VueRt {
     a_faire: u32,
     /// Duree mesuree d'un echantillon (ms, moyenne glissante ; 0 : pas encore).
     cout: f64,
+    /// La fraction d'echantillon que le budget permettait en plus (reportee).
+    report: f64,
+    /// Images envoyees sans attendre depuis la derniere mesure.
+    depuis_mesure: u32,
     vu: u64,
 }
 
@@ -313,6 +323,8 @@ pub(crate) class Traceur {
             signature: signature.wrapping_add(1),
             n: 0,
             cout: 0.0,
+            report: 0.0,
+            depuis_mesure: 0,
             a_faire: 0,
             vu: image,
         });
@@ -484,28 +496,45 @@ pub(crate) class Traceur {
         }
         if !hors_ecran {
             // Autant d'echantillons que le budget de l'image en permet, d'apres
-            // la duree mesuree des precedents : envoyes ici et attendus (iced
-            // ne demande pas la mesure du temps au GPU) ; l'image n'affiche
-            // ensuite que la moyenne.
-            let k = if vrt.cout > 0.0 { (BUDGET_IMAGE_MS / vrt.cout) as u32 } else { PAR_IMAGE };
-            let k = k.clamp(1, MAX_PAR_IMAGE).min(vue.rt_max.saturating_sub(vrt.n));
+            // la duree mesuree des precedents, la fraction reportee ; l'image
+            // n'affiche que la moyenne (apres eux dans la file du GPU).
+            let k = if vrt.cout > 0.0 {
+                let possible = BUDGET_IMAGE_MS / vrt.cout + vrt.report;
+                let k = (possible as u32).clamp(1, MAX_PAR_IMAGE);
+                vrt.report = (possible - k as f64).clamp(0.0, 1.0);
+                k
+            } else {
+                PAR_IMAGE
+            };
+            let k = k.min(vue.rt_max.saturating_sub(vrt.n));
             if k > 0 {
                 vrt.a_faire = k;
                 vrt.u.compte = [vrt.n, k, vrt.n + k, vrt.u.compte[3]];
                 queue.write_buffer(&vrt.uniforme, 0, bytemuck::bytes_of(&vrt.u));
-                let debut = std::time::Instant::now();
+                // Mesurer (attendre le GPU : iced ne demande pas la mesure du
+                // temps au GPU) a la premiere image, puis une image sur
+                // `MESURE_TOUTES` ; les autres sont envoyees sans attendre.
+                let mesurer = vrt.cout <= 0.0 || vrt.depuis_mesure >= MESURE_TOUTES;
+                vrt.depuis_mesure = if mesurer { 0 } else { vrt.depuis_mesure + 1 };
                 let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu") });
                 if copier {
                     let v = &self.vues[&cle];
                     e.copy_buffer_to_buffer(&v.pixels[0], 0, &v.pixels[5], 0, v.pixels[0].size());
                 }
                 self.lancer(&mut e, cle);
+                if mesurer {
+                    // Ce qui precede dans la file d'abord (hors mesure).
+                    device.poll(wgpu::Maintain::Wait);
+                }
+                let debut = std::time::Instant::now();
                 queue.submit([e.finish()]);
-                device.poll(wgpu::Maintain::Wait);
-                let ms = debut.elapsed().as_secs_f64() * 1000.0 / k as f64;
                 let vrt = self.vues.get_mut(&cle).expect("vue prete");
-                // Vite a la hausse (ne pas deborder), en douceur a la baisse.
-                vrt.cout = if vrt.cout <= 0.0 || ms > vrt.cout { ms } else { 0.7 * vrt.cout + 0.3 * ms };
+                if mesurer {
+                    device.poll(wgpu::Maintain::Wait);
+                    let ms = debut.elapsed().as_secs_f64() * 1000.0 / k as f64;
+                    // Vite a la hausse (ne pas deborder), en douceur a la baisse.
+                    vrt.cout = if vrt.cout <= 0.0 || ms > vrt.cout { ms } else { 0.7 * vrt.cout + 0.3 * ms };
+                }
                 vrt.n += k;
             }
             let vrt = self.vues.get_mut(&cle).expect("vue prete");

@@ -2496,15 +2496,19 @@ mod tests {
     fn mesurer_jusqu_a_propre(v: &View3d) {
         for _ in 0..2 {
             let images = super::super::gpu::mesurer_a_l_ecran(v, 1600, 1000).unwrap();
-            let total: f64 = images.iter().skip(1).map(|(_, ms)| ms.max(1000.0 / 60.0)).sum();
+            // Synchronise a 60 Hz : une image trop longue en coute deux (ou plus).
+            let periode = 1000.0 / 60.0;
+            let affichee = |ms: f64| (ms / periode).ceil().max(1.0) * periode;
+            let total: f64 = images.iter().skip(1).map(|(_, ms)| affichee(*ms)).sum();
             let gpu: f64 = images.iter().skip(1).map(|(_, ms)| ms).sum();
             let n = images.last().map(|i| i.0).unwrap_or(0);
             let pire = images.iter().skip(1).map(|i| i.1).fold(0.0, f64::max);
-            eprintln!("{n} echantillons en {} images : {total:.0} ms a 60 Hz ({gpu:.0} ms de calcul, pire image {pire:.1} ms)", images.len() - 1);
+            let longues = images.iter().skip(1).filter(|i| i.1 > periode).count();
+            eprintln!("{n} echantillons en {} images : {total:.0} ms a 60 Hz ({gpu:.0} ms de calcul, pire image {pire:.1} ms, {longues} images de plus de 16,7 ms)", images.len() - 1);
             for k in [8u32, 16, 64] {
                 let mut t = 0.0;
                 for (c, ms) in images.iter().skip(1) {
-                    t += ms.max(1000.0 / 60.0);
+                    t += affichee(*ms);
                     if *c >= k {
                         eprintln!("  {k} echantillons apres {t:.0} ms");
                         break;
@@ -2610,6 +2614,7 @@ mod tests {
         i.transform = Mat4::from_translation(places[0] + Vec3::new(0.0, 0.0, 0.5)).to_cols_array_2d();
         deplacee.set_instance(ids[0], i);
         // De pres : les pieces remplissent l'image (le tore et la plaque).
+        let vue_loin = deplacee.camera;
         let mut proche = deplacee.clone();
         proche.camera.target = [2.0, 0.5, 0.5];
         proche.camera.distance *= 0.3;
@@ -2628,10 +2633,14 @@ mod tests {
         for (k, ms) in ech {
             eprintln!("pres, par lots de {k:2} : {ms:.2} ms par echantillon, {:.0} M chemins par seconde", chemins(ms));
         }
-        // A l'ecran (budget de 10 ms d'echantillons par image), jusqu'a 256.
+        // A l'ecran (le chemin du widget image par image), jusqu'a 256.
         proche.set_raytrace_samples(256);
         eprintln!("pres, a l'ecran :");
         mesurer_jusqu_a_propre(&proche);
+        let mut loin = proche.clone();
+        loin.camera = vue_loin;
+        eprintln!("loin, a l'ecran :");
+        mesurer_jusqu_a_propre(&loin);
     }
 
     /// Une boite ouverte vers le haut (fond et quatre parois, sans epaisseur),
