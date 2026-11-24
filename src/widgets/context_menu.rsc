@@ -17,9 +17,17 @@ use iced::widget::container::Style;
 use iced::widget::{Space, column, container, mouse_area};
 use iced::{Border, Element, Length, Padding, Point};
 use crate::colors::*;
-use crate::menu::{MenuItem, item_button};
+use crate::menu::{MenuItem, item_button, largeur_texte};
 
-const LARGEUR: f32 = 250.0;
+/// Largeur de la boite ; plus, pour loger une entree a raccourci.
+pub(crate) const LARGEUR: f32 = 250.0;
+
+/// La largeur de la boite pour des entrees dont le texte (sans padding) a
+/// cette largeur `texte` : 250, ou plus. `marges` : le padding des entrees.
+pub(crate) fn largeur_boite(texte: f32, marges: f32) -> f32 {
+    // 4 de padding de la boite et 1 de bordure, de chaque cote.
+    (texte + marges + 10.0).max(LARGEUR)
+}
 
 /// Hauteur d'un item : padding 7 + texte 13 + padding 7, plus l'espacement.
 const HAUTEUR_ITEM: f32 = 31.0;
@@ -38,10 +46,13 @@ pub fn context_menu<'a, Message: Clone + 'a>(
     let hauteur = items.len() as f32 * HAUTEUR_ITEM;
     let boutons: Vec<Element<'a, Message>> =
         items.iter().map(|item| item_button(item, [7, 16])).collect();
-    poser(position, taille_fenetre, boutons, hauteur, fermer, None)
+    // Les entrees sans tabulation n'elargissent pas la boite (comme avant).
+    let texte = items.iter().filter(|i| i.label.contains('\t')).map(|i| largeur_texte(&i.label)).fold(0.0, f32::max);
+    poser(position, taille_fenetre, boutons, hauteur, largeur_boite(texte, 32.0), fermer, None)
 }
 
-/// La boite des `lignes` (hauteur totale `hauteur`, sans les marges) posee
+/// La boite des `lignes` (hauteur totale `hauteur`, sans les marges ; large
+/// de `largeur`) posee
 /// en `position`, rabattue dans la fenetre, et le fond qui ferme. Partage avec
 /// le menu contextuel des ecrans (`Window::add_context_menu`).
 pub(crate) fn poser<'a, Message: Clone + 'a>(
@@ -49,17 +60,18 @@ pub(crate) fn poser<'a, Message: Clone + 'a>(
     taille_fenetre: iced::Size,
     lignes: Vec<Element<'a, Message>>,
     hauteur: f32,
+    largeur: f32,
     fermer: Message,
     // Un clic dans la boite hors des entrees actives (grisee, separateur,
     // marge) : ce message, au lieu de fermer. `None` : il ferme.
     rien: Option<Message>,
 ) -> Element<'a, Message> {
     let hauteur = 8.0 + hauteur;
-    let x = position.x.min((taille_fenetre.width - LARGEUR - 4.0).max(0.0)).max(0.0);
+    let x = position.x.min((taille_fenetre.width - largeur - 4.0).max(0.0)).max(0.0);
     let y = position.y.min((taille_fenetre.height - hauteur - 4.0).max(0.0)).max(0.0);
 
     let boite = container(column(lignes).padding(4))
-        .width(LARGEUR)
+        .width(largeur)
         .style(|_| Style {
             background: Some(MENU_BG.into()),
             border: Border {

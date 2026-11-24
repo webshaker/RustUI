@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 
-use iced::widget::{Space, button, container, row, text};
+use iced::widget::{Space, button, container, row};
 use iced::{Border, Color, Element, Length, Point, Size};
 
 use crate::colors::*;
@@ -81,6 +81,7 @@ pub class ContextMenu<'a, D> {
     /// Le calque du menu, pose en `position` dans une fenetre de `taille`.
     pub(crate) fn element(self, position: Point, taille: Size) -> Element<'a, Msg> {
         let cases = self.entrees.iter().any(|e| matches!(e, Entree::Item { coche: Some(_), .. }));
+        let largeur = largeur(&self.entrees, cases);
         let mut hauteur = 0.0;
         let lignes: Vec<Element<'a, Msg>> = self
             .entrees
@@ -98,11 +99,27 @@ pub class ContextMenu<'a, D> {
                 }
             })
             .collect();
-        crate::context_menu::poser(position, taille, lignes, hauteur, Msg::ContextClose(self.menu), Some(Msg::Rien))
+        crate::context_menu::poser(position, taille, lignes, hauteur, largeur, Msg::ContextClose(self.menu), Some(Msg::Rien))
     }
 }
 
-/// Une entree : la case (si une entree du menu en a une), puis le libelle.
+/// La largeur de la boite : 250, ou plus pour loger une entree a raccourci
+/// (libelle, tabulation, raccourci). Les autres ne l'elargissent pas.
+fn largeur(entrees: &[Entree], cases: bool) -> f32 {
+    let texte = entrees
+        .iter()
+        .filter_map(|e| match e {
+            Entree::Item { label, .. } if label.contains('\t') => Some(crate::menu::largeur_texte(label)),
+            _ => None,
+        })
+        .fold(0.0, f32::max);
+    // Padding des entrees (16 de chaque cote), et la case et son espacement.
+    let marges = 32.0 + if cases { COTE + 8.0 } else { 0.0 };
+    crate::context_menu::largeur_boite(texte, marges)
+}
+
+/// Une entree : la case (si une entree du menu en a une), puis le libelle,
+/// et son raccourci (apres une tabulation) aligne a droite.
 fn ligne<'a>(label: Cow<'static, str>, message: Option<Msg>, coche: Option<bool>, cases: bool) -> Element<'a, Msg> {
     let actif = message.is_some();
     let couleur = if actif { Color::WHITE } else { TEXT_MUTED };
@@ -110,7 +127,8 @@ fn ligne<'a>(label: Cow<'static, str>, message: Option<Msg>, coche: Option<bool>
     if cases {
         contenu = contenu.push(case(coche));
     }
-    contenu = contenu.push(text(label.into_owned()).size(13).color(couleur));
+    // Le libelle prend la place restante : le raccourci tombe au bord droit.
+    contenu = contenu.push(container(crate::menu::texte_item::<Msg>(&label, actif)).width(Length::Fill));
     let mut b = button(contenu).width(Length::Fill).padding([7, 16]).style(move |_theme, statut| button::Style {
         background: Some(match statut {
             button::Status::Hovered if actif => MENU_BG_HOVER,
@@ -146,4 +164,27 @@ fn case<'a>(coche: Option<bool>) -> Element<'a, Msg> {
         .center_y(COTE)
         .style(|_| container::Style { border: Border { color: TEXT_SECONDARY, width: 1.0, radius: 2.0.into() }, ..Default::default() })
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(label: &'static str, coche: Option<bool>) -> Entree {
+        Entree::Item { label: label.into(), message: None, coche }
+    }
+
+    /// Un raccourci apres une tabulation elargit la boite s'il le faut (la
+    /// case comprise) ; sans tabulation, elle garde ses 250.
+    #[test]
+    fn un_raccourci_elargit_le_menu_contextuel_s_il_le_faut() {
+        let l = crate::context_menu::LARGEUR;
+        assert_eq!(largeur(&[item("Supprimer la selection et ses enfants", None), Entree::Separateur], false), l);
+        assert_eq!(largeur(&[item("Supprimer\tSuppr", None)], false), l);
+        let long = [item("Exporter la selection en STL\tCtrl+Maj+E", None)];
+        let sans_case = largeur(&long, false);
+        assert!(sans_case > l);
+        assert!((largeur(&long, true) - sans_case - (COTE + 8.0)).abs() < 1e-3);
+        let _ = ligne("Supprimer\tSuppr".into(), Some(Msg::Rien), Some(true), true);
+    }
 }

@@ -77,6 +77,42 @@ pub class MenuItem<Message> {
     }
 }
 
+/// Ecart minimal entre un libelle et son raccourci.
+const ECART_RACCOURCI: f32 = 24.0;
+
+/// Le libelle et son raccourci, separes par une tabulation (convention de
+/// Windows) : `"Nouveau\tCtrl+N"` donne `("Nouveau", Some("Ctrl+N"))`.
+pub(crate) fn libelle_et_raccourci(label: &str) -> (&str, Option<&str>) {
+    match label.split_once('\t') {
+        Some((gauche, droite)) => (gauche, Some(droite)),
+        None => (label, None),
+    }
+}
+
+/// Largeur du texte d'une entree, sans son padding : le libelle, et s'il y en
+/// a un, l'ecart et le raccourci.
+pub(crate) fn largeur_texte(label: &str) -> f32 {
+    let n = |s: &str| s.chars().count() as f32 * LARGEUR_CARACTERE;
+    match libelle_et_raccourci(label) {
+        (gauche, Some(droite)) => n(gauche) + ECART_RACCOURCI + n(droite),
+        (gauche, None) => n(gauche),
+    }
+}
+
+/// Le texte d'une entree : le libelle a gauche, le raccourci (s'il y en a un)
+/// aligne a droite, en gris. Sans tabulation, le texte seul, comme avant.
+pub(crate) fn texte_item<'a, Message: 'a>(label: &str, actif: bool) -> Element<'a, Message> {
+    match libelle_et_raccourci(label) {
+        (gauche, Some(droite)) => row![
+            text(gauche.to_string()).size(13).width(Length::Fill),
+            text(droite.to_string()).size(13).color(if actif { TEXT_SECONDARY } else { TEXT_MUTED }),
+        ]
+        .spacing(ECART_RACCOURCI)
+        .into(),
+        (gauche, None) => text(gauche.to_string()).size(13).into(),
+    }
+}
+
 /// Le bouton d'un item, pour un deroulant comme pour un menu contextuel.
 ///
 /// Partage entre les deux parce qu'ils rendaient le **meme** bouton a un
@@ -87,7 +123,7 @@ pub(super) fn item_button<'a, Message: Clone + 'a>(
     padding: [u16; 2],
 ) -> Element<'a, Message> {
     let actif = item.message.is_some();
-    let mut b = button(text(item.label.to_string()).size(13))
+    let mut b = button(texte_item(&item.label, actif))
         .width(Length::Fill)
         .padding(padding)
         .style(move |_theme, statut| {
@@ -296,6 +332,25 @@ fn boite_menu<'a, Message: 'a>(boutons: Vec<Element<'a, Message>>, largeur: f32)
         .into()
 }
 
+/// Padding horizontal (20 de chaque cote) et bordure (1 de chaque cote) d'une
+/// entree de deroulant.
+const MARGES_ITEM: f32 = 42.0;
+
+/// Largeur du deroulant d'un menu : 230, ou plus pour loger une entree a
+/// raccourci. Les entrees sans tabulation ne l'elargissent pas (comme avant).
+fn largeur_deroulant<Message>(items: &[MenuItem<Message>]) -> f32 {
+    items
+        .iter()
+        .filter(|c| c.label.contains('\t'))
+        .map(|c| largeur_texte(&c.label) + MARGES_ITEM)
+        .fold(LARGEUR_DEROULANT, f32::max)
+}
+
+/// Largeur d'un sous-menu : 230, ou plus pour loger la plus longue entree.
+fn largeur_sous_menu<Message>(items: &[MenuItem<Message>]) -> f32 {
+    items.iter().map(|c| largeur_texte(&c.label) + MARGES_ITEM).fold(LARGEUR_DEROULANT, f32::max)
+}
+
 /// Comme `menu_dropdown`, avec des sous-menus : survoler une entree qui en a
 /// un envoie `ouvrir_sous(k)` ; `sous` est l'entree dont le sous-menu est ouvert.
 pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
@@ -323,10 +378,10 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
             mouse_area(item_button(&tete, [8, 20])).on_enter(ouvrir_sous(k)).into()
         })
         .collect();
-    let mut groupes = row![boite_menu(boutons, LARGEUR_DEROULANT)];
+    let mut groupes = row![boite_menu(boutons, largeur_deroulant(&menus[i].items))];
     if let Some(k) = sous.filter(|k| menus[i].items.get(*k).is_some_and(|it| !it.children.is_empty())) {
         let enfants = &menus[i].items[k].children;
-        let largeur = enfants.iter().map(|c| c.label.chars().count() as f32 * LARGEUR_CARACTERE + 42.0).fold(LARGEUR_DEROULANT, f32::max);
+        let largeur = largeur_sous_menu(enfants);
         let boutons = enfants.iter().map(|c| item_button(c, [8, 20])).collect();
         // Colle au deroulant : le passage de la souris ne rencontre aucune zone de fermeture.
         groupes = groupes.push(column![Space::with_height(k as f32 * HAUTEUR_ITEM), boite_menu(boutons, largeur)]);
@@ -392,6 +447,27 @@ mod tests {
         // se construit, la ou une indexation nue aurait panique.
         let _ = menu_dropdown(&m, Some(99), Essai(1));
         let _ = menu_dropdown(&m, None, Essai(1));
+    }
+
+    /// Un raccourci apres une tabulation : la colonne de droite. Le deroulant
+    /// s'elargit pour loger les deux colonnes et l'ecart ; sans tabulation,
+    /// rien ne change (230 pour le menu).
+    #[test]
+    fn un_raccourci_apres_une_tabulation_va_a_droite() {
+        assert_eq!(libelle_et_raccourci("Nouveau\tCtrl+N"), ("Nouveau", Some("Ctrl+N")));
+        assert_eq!(libelle_et_raccourci("Nouveau"), ("Nouveau", None));
+        let sans = vec![MenuItem::new("Enregistrer sous un autre nom de fichier", Essai(0))];
+        assert_eq!(largeur_deroulant(&sans), LARGEUR_DEROULANT, "sans tabulation, la largeur d'avant");
+        let court = vec![MenuItem::new("Nouveau\tCtrl+N", Essai(0))];
+        assert_eq!(largeur_deroulant(&court), LARGEUR_DEROULANT, "deux colonnes courtes tiennent dans 230");
+        let long = vec![MenuItem::new("Exporter la selection en STL\tCtrl+Maj+E", Essai(0))];
+        let attendu = 28.0 * LARGEUR_CARACTERE + ECART_RACCOURCI + 10.0 * LARGEUR_CARACTERE + MARGES_ITEM;
+        assert!((largeur_deroulant(&long) - attendu).abs() < 1e-3 && attendu > LARGEUR_DEROULANT);
+        assert!((largeur_sous_menu(&long) - attendu).abs() < 1e-3);
+        // Le rendu se construit, grise ou non.
+        let _ = item_button(&MenuItem::when("Nouveau\tCtrl+N", false, Essai(0)), [8, 20]);
+        let m = vec![Menu::new("Fichier", long)];
+        let _ = menu_dropdown(&m, Some(0), Essai(1));
     }
 
     /// `MenuItem::when` remplace les fermetures que chaque appelant reecrivait.
