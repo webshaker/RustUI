@@ -240,6 +240,14 @@ fn dans_l_instance(k: u32, ow: vec3<f32>, dw: vec3<f32>, meilleur: ptr<function,
     return trouve;
 }
 
+// Un point de l'objet, dans la scene : l'inverse de `inv` (affine), par les
+// cofacteurs.
+fn vers_la_scene(inv: mat4x4<f32>, p: vec3<f32>) -> vec3<f32> {
+    let a = mat3x3<f32>(inv[0].xyz, inv[1].xyz, inv[2].xyz);
+    let c = transpose(mat3x3<f32>(cross(a[1], a[2]), cross(a[2], a[0]), cross(a[0], a[1])));
+    return c * (p - inv[3].xyz) / dot(a[0], cross(a[1], a[2]));
+}
+
 // Le plus proche le long du rayon (ou le premier, pour une ombre).
 fn lancer(o: vec3<f32>, d: vec3<f32>, tmax: f32, ombre: bool) -> Touche {
     var meilleur = Touche(tmax, 0xffffffffu, 0u, 0.0, 0.0);
@@ -415,7 +423,13 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
         if inst.materiau.z > 0.5 {
             albedo = mix(albedo, lineaire(SURBRILLANCE), 0.45);
         }
-        let p = o + d * t.t;
+        // Le point d'impact par les barycentriques (dans l'objet, puis dans la
+        // scene), pas par o + t d : sur un triangle long et fin, le t de
+        // Moller-Trumbore se trompe de bien plus que le decalage des rayons
+        // (0,2 mm sur une plaque de 78 mm), le point tombait sous la face et
+        // les rayons suivants la recoupaient (des traits sombres). Le point
+        // barycentrique, lui, est sur le plan du triangle.
+        let p = vers_la_scene(inst.inv, s0.p * w + s1.p * t.u + s2.p * t.v);
         // Vu par l'arriere : a travers la coupe, la matiere coupee ; sinon la face retournee.
         if dot(ng, d) > 0.0 {
             n = -n;

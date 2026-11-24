@@ -2661,6 +2661,310 @@ mod tests {
         MeshData { positions, indices, normals: None, colors: None }
     }
 
+    /// Une plaque de 78 x 21 x 1,6. `fins` : le dessus a l'eventail de longs
+    /// triangles fins de la carte de Bool3D (sommets exacts), du coin arrondi
+    /// (1, 0) au bas d'un trou de fixation (22,3 ; 1,4) ; sinon le dessus est
+    /// fait de quelques grands triangles.
+    fn plaque_a_triangles_fins(fins: bool) -> MeshData {
+        let (l, h, e) = (78.0f32, 21.0f32, 1.6f32);
+        let a = [1.0, 0.0];
+        // Le bas du trou, par angle croissant vu de a ; le premier : le bas
+        // de l'autre trou (cote USB-C).
+        let mut chaine: Vec<[f32; 2]> = vec![[75.483734, 0.97904825]];
+        if fins {
+            chaine.extend([[22.321596, 0.30021203], [22.278402, 0.30021203], [22.256815, 0.30084807], [22.235243, 0.30190784], [22.213696, 0.30339092], [22.17071, 0.3076247], [22.149286, 0.31037372]]);
+        }
+        let (premier, dernier) = (chaine[0], *chaine.last().unwrap());
+        let (coin_bd, coin_hd, coin_hg, coin_bg) = ([l, 0.0], [l, h], [0.0, h], [0.0, 0.0]);
+        let mut tris: Vec<[[f32; 2]; 3]> = vec![[a, coin_bd, premier], [coin_bd, coin_hd, premier], [coin_hd, coin_hg, dernier], [coin_hg, coin_bg, dernier], [coin_bg, a, dernier]];
+        for k in 0..chaine.len() - 1 {
+            tris.push([a, chaine[k], chaine[k + 1]]);
+            tris.push([coin_hd, chaine[k + 1], chaine[k]]);
+        }
+        let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
+        for t in tris {
+            // Vers +z.
+            let ccw = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0]) > 0.0;
+            let ordre = if ccw { [0, 1, 2] } else { [0, 2, 1] };
+            for k in ordre {
+                indices.push(positions.len() as u32);
+                positions.push([t[k][0], t[k][1], e]);
+                normals.push([0.0, 0.0, 1.0]);
+            }
+        }
+        let mut face = |coins: [[f32; 3]; 4], normale: [f32; 3]| {
+            let base = positions.len() as u32;
+            positions.extend(coins);
+            normals.extend([normale; 4]);
+            indices.extend([0, 1, 2, 0, 2, 3].map(|k| base + k));
+        };
+        face([[0.0, 0.0, 0.0], [0.0, h, 0.0], [l, h, 0.0], [l, 0.0, 0.0]], [0.0, 0.0, -1.0]);
+        face([[0.0, 0.0, 0.0], [l, 0.0, 0.0], [l, 0.0, e], [0.0, 0.0, e]], [0.0, -1.0, 0.0]);
+        face([[l, 0.0, 0.0], [l, h, 0.0], [l, h, e], [l, 0.0, e]], [1.0, 0.0, 0.0]);
+        face([[l, h, 0.0], [0.0, h, 0.0], [0.0, h, e], [l, h, e]], [0.0, 1.0, 0.0]);
+        face([[0.0, h, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, e], [0.0, h, e]], [-1.0, 0.0, 0.0]);
+        MeshData { positions, indices, normals: Some(normals), colors: None }
+    }
+
+    /// Le dessus d'une plaque est plan : des triangles longs et fins n'y
+    /// laissent pas de trait. Le point d'impact se calcule par les
+    /// barycentriques ; par o + t d, il tombait sous la face (le t de
+    /// Moller-Trumbore se trompe de dixiemes de mm sur ces triangles), et
+    /// l'ombre du soleil la recoupait. Vue de dessus en orthographique (les
+    /// rayons partent de loin), 256 echantillons, contre la meme plaque sans
+    /// l'eventail : le meme rendu, au bruit pres.
+    #[test]
+    fn des_triangles_fins_ne_laissent_pas_de_trait() {
+        let rendre = |fins: bool| {
+            let mut v = View3d::new();
+            let p = v.add_mesh(plaque_a_triangles_fins(fins));
+            v.set_instance(p, Instance { color: [0.1, 0.45, 0.2, 1.0], ..Default::default() });
+            v.set_background_preset(BackgroundPreset::LightGrey);
+            v.set_render_style(RenderStyle::RayTraced);
+            v.set_raytrace_denoise(false);
+            v.set_view(StdView::Top);
+            let mut c = v.camera();
+            c.ortho = true;
+            v.set_camera(c);
+            v.fit_all_aspect(1.6);
+            v.render_with_samples(1600, 1000, None, 256)
+        };
+        let Ok(simple) = rendre(false) else {
+            eprintln!("pas de GPU : test saute");
+            return;
+        };
+        let i = rendre(true).unwrap();
+        let d: Vec<i32> = i.rgba.iter().zip(&simple.rgba).map(|(a, b)| (*a as i32 - *b as i32).abs()).collect();
+        let au_dela = d.chunks(4).filter(|p| p[..3].iter().any(|c| *c > 3)).count();
+        let max = *d.iter().max().unwrap();
+        eprintln!("eventail fin contre grands triangles : ecart max {max}, {au_dela} pixels a plus de 3");
+        assert!(au_dela == 0, "un trait sur la face plane : {au_dela} pixels a plus de 3 (ecart max {max})");
+    }
+
+    /// Une image PNG en RGBA, s'il y en a une.
+    fn lire_png(chemin: &std::path::Path) -> Option<Image> {
+        let mut lecteur = png::Decoder::new(std::fs::File::open(chemin).ok()?).read_info().ok()?;
+        let mut rgba = vec![0; lecteur.output_buffer_size()];
+        let info = lecteur.next_frame(&mut rgba).ok()?;
+        rgba.truncate(info.buffer_size());
+        (info.color_type == png::ColorType::Rgba).then_some(Image { width: info.width, height: info.height, rgba })
+    }
+
+    /// Un STL binaire : chaque triangle a ses sommets, et la normale du fichier.
+    fn lire_stl(chemin: &std::path::Path) -> Option<MeshData> {
+        let o = std::fs::read(chemin).ok()?;
+        let n = u32::from_le_bytes(o[80..84].try_into().ok()?) as usize;
+        let f = |k: usize| f32::from_le_bytes(o[k..k + 4].try_into().unwrap());
+        let (mut positions, mut normals) = (vec![], vec![]);
+        for t in 0..n {
+            let b = 84 + 50 * t;
+            let normale = [f(b), f(b + 4), f(b + 8)];
+            for s in 0..3 {
+                let c = b + 12 + 12 * s;
+                positions.push([f(c), f(c + 4), f(c + 8)]);
+                normals.push(normale);
+            }
+        }
+        let indices = (0..positions.len() as u32).collect();
+        Some(MeshData { positions, indices, normals: Some(normals), colors: None })
+    }
+
+    /// Mesure (a la main) : la carte de Bool3D (target/bool3d-cas/esp32.stl,
+    /// exportee par `bool3d esp32_p4_eth.bool3d -o esp32.stl`), vue de dessus
+    /// en RayTraced (256 echantillons) et en Shaded ; images dans
+    /// target/view3d-tests/plaque.
+    #[test]
+    #[ignore]
+    fn mesure_de_la_carte() {
+        let etiquette = std::env::var("RUSTUI_ETIQUETTE").unwrap_or_else(|_| "avant".into());
+        let racine = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dossier = racine.join("target/view3d-tests/plaque");
+        std::fs::create_dir_all(&dossier).unwrap();
+        let Some(m) = lire_stl(&racine.join("target/bool3d-cas/esp32.stl")) else {
+            eprintln!("pas de target/bool3d-cas/esp32.stl");
+            return;
+        };
+        // Les triangles du dessus du PCB (z = 1,6) : leur forme, et l'ecart
+        // de leur normale geometrique (f32) a (0, 0, 1).
+        let (mut nombre, mut finesse, mut pente, mut zmax) = (0, f32::MAX, 0.0f32, 0.0f32);
+        for t in m.positions.chunks(3) {
+            if t.iter().all(|p| (p[2] - 1.6).abs() < 1e-3) {
+                let (a, b, c) = (Vec3::from(t[0]), Vec3::from(t[1]), Vec3::from(t[2]));
+                let n = (b - a).cross(c - a);
+                let long = (b - a).length().max((c - a).length()).max((c - b).length());
+                nombre += 1;
+                finesse = finesse.min(n.length() / (long * long));
+                pente = pente.max((n.x * n.x + n.y * n.y).sqrt() / n.length());
+                zmax = zmax.max(t.iter().map(|p| (p[2] - 1.6).abs()).fold(0.0, f32::max));
+            }
+        }
+        eprintln!("dessus : {nombre} triangles, finesse min (aire*2 / plus long cote^2) {finesse:.2e}, pente max de la normale {pente:.2e}, ecart en z {zmax:.2e}");
+        // Moller-Trumbore en f32 (comme le shader), depuis un oeil a 150 au-dessus
+        // (vue de dessus, en perspective), vers des points de chaque triangle :
+        // l'erreur sur t, contre le plan (t exact).
+        let (mut pire, mut au_dela) = ([0.0f32; 2], [0; 2]);
+        let oeil = Vec3::new(39.0, 10.5, 150.0);
+        for t in m.positions.chunks(3) {
+            if !t.iter().all(|p| (p[2] - 1.6).abs() < 1e-3) {
+                continue;
+            }
+            let (p0, p1, p2) = (Vec3::from(t[0]), Vec3::from(t[1]), Vec3::from(t[2]));
+            for (a, b) in [(0.33, 0.33), (0.1, 0.1), (0.6, 0.2), (0.2, 0.6), (0.05, 0.9)] {
+                let cible = p0 + (p1 - p0) * a + (p2 - p0) * b;
+                let d = (cible - oeil).normalize();
+                let (e1, e2) = (p1 - p0, p2 - p0);
+                let q = d.cross(e2);
+                let det = e1.dot(q);
+                let f = 1.0 / det;
+                let s = oeil - p0;
+                let r = s.cross(e1);
+                let t_mt = f * e2.dot(r);
+                // Le correctif du shader : le point par les barycentriques.
+                let (u, v) = (f * s.dot(q), f * d.dot(r));
+                let point = p0 + e1 * u + e2 * v;
+                let t_bary = (point - oeil).dot(d) / d.dot(d);
+                let exact = (1.6 - oeil.z) / d.z;
+                for (k, t) in [t_mt, t_bary].into_iter().enumerate() {
+                    let erreur = (t - exact).abs();
+                    pire[k] = pire[k].max(erreur);
+                    if erreur > 82.0 * 2e-5 {
+                        au_dela[k] += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("Moller-Trumbore : erreur max sur t {:.2e}, {} impacts au-dela du decalage des rayons", pire[0], au_dela[0]);
+        eprintln!("par les barycentriques : erreur max sur t {:.2e}, {} impacts au-dela", pire[1], au_dela[1]);
+        // Les rayons secondaires : depuis un point de chaque triangle du dessus,
+        // releve de eps selon +z, vers le haut (directions variees). Un rayon
+        // qui recoupe le dessus est une fausse ombre. Variantes : l'origine par
+        // o + t d (t de Moller-Trumbore, oeil a 150) ou par les barycentriques ;
+        // sans ou avec le triangle de depart ignore ; et le test du cote du
+        // plan (l'origine et la direction de part et d'autre).
+        let dessus: Vec<[Vec3; 3]> = m.positions.chunks(3).filter(|t| t.iter().all(|p| (p[2] - 1.6).abs() < 1e-3)).map(|t| [t[0].into(), t[1].into(), t[2].into()]).collect();
+        let eps = 82.0 * 2e-5;
+        let touche = |o: Vec3, d: Vec3, tri: &[Vec3; 3], cote: bool| -> Option<f32> {
+            let (e1, e2) = (tri[1] - tri[0], tri[2] - tri[0]);
+            let q = d.cross(e2);
+            let det = e1.dot(q);
+            if det.abs() < 1e-20 {
+                return None;
+            }
+            let f = 1.0 / det;
+            let s = o - tri[0];
+            let u = f * s.dot(q);
+            if !(0.0..=1.0).contains(&u) {
+                return None;
+            }
+            let r = s.cross(e1);
+            let v = f * d.dot(r);
+            if v < 0.0 || u + v > 1.0 {
+                return None;
+            }
+            if cote {
+                let ng = e1.cross(e2);
+                if s.dot(ng) * d.dot(ng) >= 0.0 {
+                    return None;
+                }
+            }
+            let t = f * e2.dot(r);
+            (t > eps).then_some(t)
+        };
+        let mut fausses = [0usize; 6];
+        let mut rayons = 0;
+        let mut graine = 12345u32;
+        let mut hasard = || {
+            graine = graine.wrapping_mul(1664525).wrapping_add(1013904223);
+            (graine >> 8) as f32 / (1u32 << 24) as f32
+        };
+        for (k, tri) in dessus.iter().enumerate() {
+            for (a, b) in [(0.33, 0.33), (0.1, 0.1), (0.6, 0.2), (0.2, 0.6), (0.05, 0.9)] {
+                let cible = tri[0] + (tri[1] - tri[0]) * a + (tri[2] - tri[0]) * b;
+                // Le point d'impact du rayon de l'oeil, des deux facons.
+                let d0 = (cible - oeil).normalize();
+                let (e1, e2) = (tri[1] - tri[0], tri[2] - tri[0]);
+                let q = d0.cross(e2);
+                let f = 1.0 / e1.dot(q);
+                let s = oeil - tri[0];
+                let r = s.cross(e1);
+                let (u, v) = (f * s.dot(q), f * d0.dot(r));
+                let par_t = oeil + d0 * (f * e2.dot(r));
+                let par_bary = tri[0] + e1 * u + e2 * v;
+                for _ in 0..4 {
+                    let (z, phi) = (hasard().max(0.02), hasard() * std::f32::consts::TAU);
+                    let rxy = (1.0 - z * z).sqrt();
+                    let d = Vec3::new(rxy * phi.cos(), rxy * phi.sin(), z);
+                    rayons += 1;
+                    for (variante, (depart, sauf_soi, cote)) in [(par_t, false, false), (par_bary, false, false), (par_bary, true, false), (par_bary, false, true), (par_t, true, true), (par_bary, true, true)].into_iter().enumerate() {
+                        let o = depart + Vec3::Z * eps;
+                        if let Some((j, _)) = dessus.iter().enumerate().find(|(j, t)| !(sauf_soi && *j == k) && touche(o, d, t, cote).is_some()) {
+                            fausses[variante] += 1;
+                            if variante == 0 && fausses[0] <= 3 {
+                                eprintln!("fausse ombre : depart sur {:?}, recoupe {:?}", tri, dessus[j]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("rayons secondaires : {rayons} ; fausses ombres : par t {}, barycentriques {}, + sauf soi {}, + cote du plan {}, par t + sauf soi + cote {}, barycentriques + sauf soi + cote {}", fausses[0], fausses[1], fausses[2], fausses[3], fausses[4], fausses[5]);
+        // Enregistre l'image ; apres, la compare a celle d'« avant » (le hasard
+        // est le meme d'un rendu a l'autre : ce qui change vient du correctif),
+        // et enregistre la difference, multipliee par 8.
+        let garder = |i: &Image, nom: &str| {
+            i.save_png(dossier.join(format!("{etiquette}_{nom}.png"))).unwrap();
+            let Some(a) = lire_png(&dossier.join(format!("avant_{nom}.png"))).filter(|_| etiquette != "avant") else {
+                return;
+            };
+            let d: Vec<u8> = a.rgba.iter().zip(&i.rgba).enumerate().map(|(k, (x, y))| if k % 4 == 3 { 255 } else { ((*x as i32 - *y as i32).unsigned_abs() * 8).min(255) as u8 }).collect();
+            let max = d.chunks(4).map(|p| *p[..3].iter().max().unwrap() / 8).max().unwrap();
+            let au_dela = d.chunks(4).filter(|p| p[..3].iter().any(|c| *c > 24)).count();
+            eprintln!("{nom} : contre avant, ecart max {max}, {au_dela} pixels a plus de 3");
+            Image { width: i.width, height: i.height, rgba: d }.save_png(dossier.join(format!("difference_{nom}.png"))).unwrap();
+        };
+        let mut v = View3d::new();
+        let p = v.add_mesh(m);
+        v.set_instance(p, Instance { color: [0.1, 0.45, 0.2, 1.0], ..Default::default() });
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        for (vue, nom) in [(StdView::Top, "dessus"), (StdView::Iso, "iso")] {
+            v.set_view(vue);
+            for (style, nom_style) in [(RenderStyle::RayTraced, "trace"), (RenderStyle::Shaded, "shaded")] {
+                v.set_render_style(style);
+                v.set_raytrace_denoise(false);
+                let i = v.render_with_samples(1600, 600, None, 256).unwrap();
+                garder(&i, &format!("carte_{nom}_{nom_style}"));
+            }
+        }
+        // De pres : le dessus nu, entre le RJ45 et les connecteurs.
+        v.set_view(StdView::Top);
+        let mut c = v.camera();
+        c.target = [38.0, 10.5, 1.6];
+        c.distance *= 0.3;
+        v.set_camera(c);
+        for (style, nom_style) in [(RenderStyle::RayTraced, "trace"), (RenderStyle::Shaded, "shaded")] {
+            v.set_render_style(style);
+            let i = v.render_with_samples(1600, 1000, None, 256).unwrap();
+            garder(&i, &format!("carte_pres_{nom_style}"));
+        }
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_raytrace_denoise(true);
+        for spp in [4, 16, 64, 256] {
+            let i = v.render_with_samples(1600, 1000, None, spp).unwrap();
+            garder(&i, &format!("carte_pres_debruite_{spp}"));
+        }
+        // En orthographique : les rayons partent du plan proche, loin de la piece.
+        v.set_raytrace_denoise(false);
+        for (vue, nom) in [(StdView::Top, "dessus"), (StdView::Iso, "iso")] {
+            v.set_view(vue);
+            let mut c = v.camera();
+            c.ortho = true;
+            v.set_camera(c);
+            v.fit_all_aspect(1.6);
+            let i = v.render_with_samples(1600, 1000, None, 256).unwrap();
+            garder(&i, &format!("carte_ortho_{nom}"));
+        }
+    }
+
     /// Une sphere lisse (normales) de rayon 1, posee sur le sol.
     fn sphere_lisse(nu: usize, nv: usize) -> MeshData {
         let mut positions = vec![];
