@@ -785,7 +785,7 @@ pub(crate) class Gpu {
             let hors_coupe = if i.ignore_section { 1.0 } else { 0.0 };
             let surbrillance = if i.highlight { 1.0 } else { 0.0 };
             let faces = instances.len() as u32;
-            instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: i.color, params: [hors_coupe, surbrillance, opacite, 0.0] });
+            instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: i.color, params: [hors_coupe, surbrillance, opacite, metal(&m.materiau)] });
             let teinte_aretes = if i.style == Style::Wire { i.color } else { [0.1, 0.1, 0.12, i.color[3] * opacite] };
             let aretes = instances.len() as u32;
             instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: teinte_aretes, params: [hors_coupe, surbrillance, 1.0, 0.0] });
@@ -1456,6 +1456,18 @@ struct MaillageCpu {
     version: u64,
     version_couleurs: u64,
     morceaux: Vec<MorceauCpu>,
+}
+
+/// Le metal d'une piece pour le shader des faces (params.w) : 0 sans metal ;
+/// sinon la part metallique en centiemes (partie entiere, au moins 1) plus
+/// la rugosite (partie decimale).
+#[cfg(feature = "view3d")]
+fn metal(m: &super::Material) -> f32 {
+    let part = (m.metallic.clamp(0.0, 1.0) * 100.0).round();
+    if part < 1.0 {
+        return 0.0;
+    }
+    part + m.roughness.clamp(0.0, 0.99)
 }
 
 #[cfg(feature = "view3d")]

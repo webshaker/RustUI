@@ -4,7 +4,8 @@
 // puis ACES une seule fois). Le fond et le sol sont rendus par l'inverse
 // d'ACES : a l'ecran, exactement leur couleur.
 // Ciel en degrade, soleil etendu (ombres douces), deux rebonds, plastique a
-// rugosite (GGX, normales visibles tirees a la Heitz) ; sol a z = 0 qui ne
+// rugosite (GGX, normales visibles tirees a la Heitz) ou metal (f0 = la
+// couleur), miroirs (reflets nets, de miroir en miroir) ; sol a z = 0 qui ne
 // recoit que les ombres.
 
 struct Rt {
@@ -361,6 +362,25 @@ fn plafond(c: vec3<f32>, rebond: i32) -> vec3<f32> {
     return c * (PLAFOND / y);
 }
 
+// Fresnel de Schlick, f0 colore (metal).
+fn fresnel3(f0: vec3<f32>, c: f32) -> vec3<f32> {
+    return f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - max(c, 0.0), 5.0);
+}
+
+// Un miroir : metal (metallic au moins 0,99) presque poli (rugosite sous
+// SEUIL_MIROIR). Le long d'une chaine de miroirs depuis l'oeil, l'image vue
+// reste celle d'un premier impact : ni regularisation, ni plafond, et le
+// soleil se voit (disque) au lieu d'etre echantillonne (son lobe serait trop
+// etroit : des lucioles).
+const SEUIL_MIROIR: f32 = 0.1;
+// Les reflets de miroir en miroir, en plus des trois rebonds.
+const MIROIRS_MAX: i32 = 8;
+
+// Une reflexion de Householder (le miroir de normale n) : x - 2 (n.x) n.
+fn symetrie(n: vec3<f32>) -> mat3x3<f32> {
+    return mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0) - 2.0 * n.x * n, vec3<f32>(0.0, 1.0, 0.0) - 2.0 * n.y * n, vec3<f32>(0.0, 0.0, 1.0) - 2.0 * n.z * n);
+}
+
 // Un echantillon du pixel : la radiance lineaire.
 fn echantillon(px: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>(px.x / rt.viewport.z * 2.0 - 1.0, 1.0 - px.y / rt.viewport.w * 2.0);
@@ -372,16 +392,25 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
     var poids = vec3<f32>(1.0);
     // La rugosite minimale du chemin (regularisation) : elle ne fait que
     // croitre ; 0,3 des le premier rebond, 0,5 apres un rebond diffus,
-    // et au moins celle du lobe speculaire precedent.
+    // et au moins celle du lobe speculaire precedent. Les miroirs du debut du
+    // chemin n'y comptent pas.
     var rugosite_min = 0.0;
     let eps = rt.scene.x;
     g_t = -1.0;
     g_n = vec3<f32>(0.0, 0.0, 1.0);
     g_albedo = rt.fond.rgb;
-    for (var rebond = 0; rebond < 3; rebond = rebond + 1) {
+    // Les miroirs traverses depuis l'oeil : leur nombre, la longueur du
+    // chemin, et la symetrie qui envoie l'image vue sur sa place virtuelle,
+    // derriere le miroir (les guides du debruiteur : l'image reste nette).
+    var miroirs = 0;
+    var parcours = 0.0;
+    var virtuel = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
+    for (var rebond = 0; rebond - miroirs < 3 && rebond < 3 + MIROIRS_MAX; rebond = rebond + 1) {
+        // Le rebond compte a partir du premier impact qui n'est pas un miroir.
+        let apparent = rebond - miroirs;
         let t = lancer(o, d, 1e30, false);
-        // Le sol (premier rayon seulement) : il ne recoit que les ombres.
-        if rebond == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > 0.0 {
+        // Le sol (premier rayon, ou vu dans un miroir) : il ne recoit que les ombres.
+        if apparent == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > 0.0 {
             let ts = -o.z / d.z;
             if ts < t.t {
                 let p = o + d * ts;
@@ -393,15 +422,32 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
                 let ciel_vu = select(1.0, 0.0, cache(p + z * eps, lc));
                 let wc = rt.scene.w * 1.2;
                 let part = (ws * soleil_vu + wc * ciel_vu) / max(ws + wc, 1e-6);
-                g_t = ts;
-                return aces_inverse(rt.fond.rgb * mix(1.0, part, rt.scene.y));
+                let sol = aces_inverse(rt.fond.rgb * mix(1.0, part, rt.scene.y));
+                if miroirs == 0 {
+                    g_t = ts;
+                    return sol;
+                }
+                g_t = parcours + ts;
+                g_n = virtuel * z;
+                g_albedo = poids * rt.fond.rgb;
+                return lumiere + poids * sol;
             }
         }
         if t.instance == 0xffffffffu {
             if rebond == 0 {
                 return aces_inverse(rt.fond.rgb);
             }
-            lumiere = lumiere + plafond(poids * ciel(d), rebond);
+            if apparent == 0 {
+                // Vu dans un miroir : le fond, et le disque du soleil
+                // (eclairement / angle solide du disque).
+                var vu = aces_inverse(rt.fond.rgb);
+                if dot(d, rt.soleil.xyz) >= rt.soleil.w {
+                    vu = vu + vec3<f32>(rt.scene.z / (2.0 * PI * (1.0 - rt.soleil.w)));
+                }
+                g_albedo = poids * rt.fond.rgb;
+                return lumiere + poids * vu;
+            }
+            lumiere = lumiere + plafond(poids * ciel(d), apparent);
             break;
         }
         let inst = instances[t.instance];
@@ -431,10 +477,12 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
         // barycentrique, lui, est sur le plan du triangle.
         let p = vers_la_scene(inst.inv, s0.p * w + s1.p * t.u + s2.p * t.v);
         // Vu par l'arriere : a travers la coupe, la matiere coupee ; sinon la face retournee.
+        var coupee = false;
         if dot(ng, d) > 0.0 {
             n = -n;
             if (rt.compte.w & 2u) != 0u && inst.materiau.w < 0.5 {
                 n = normalize(rt.section.xyz);
+                coupee = true;
                 if rt.cap.a >= 0.0 {
                     albedo = lineaire(rt.cap.rgb);
                 } else {
@@ -446,28 +494,50 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             n = n - 2.0 * dot(n, -d) * -d;
             n = normalize(n);
         }
-        if rebond == 0 {
-            g_t = t.t;
-            g_n = n;
-            g_albedo = albedo;
-        }
         let v = -d;
         let rugosite = max(clamp(inst.materiau.x, 0.03, 1.0), rugosite_min);
         let a = rugosite * rugosite;
         let f0 = 0.08 * clamp(inst.materiau.y, 0.0, 1.0);
+        // Metal : f0 = albedo, sans diffus ; un melange lineaire selon metallic.
+        // La matiere coupee n'est pas du metal.
+        var metal = clamp(bitcast<f32>(inst.decalages.w), 0.0, 1.0);
+        if coupee {
+            metal = 0.0;
+        }
+        let miroir = metal >= 0.99 && rugosite < SEUIL_MIROIR;
+        if apparent == 0 && !miroir {
+            if miroirs == 0 {
+                g_t = t.t;
+                g_n = n;
+                g_albedo = albedo;
+            } else {
+                g_t = parcours + t.t;
+                g_n = virtuel * n;
+                g_albedo = poids * albedo;
+            }
+        }
         let po = p + n * eps;
-        // Le soleil.
+        // Le soleil (pas sur un miroir : il s'y voit en disque).
         let l = dans_le_cone(rt.soleil.xyz, rt.soleil.w);
         let nl = dot(n, l);
-        if nl > 0.0 && !cache(po, l) {
+        if !miroir && nl > 0.0 && !cache(po, l) {
             let fv = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
-            let brdf = albedo * (1.0 - fv) / PI + vec3<f32>(ggx(n, v, l, a, f0));
-            lumiere = lumiere + plafond(poids * brdf * rt.scene.z * nl, rebond);
+            var brdf = albedo * (1.0 - fv) / PI + vec3<f32>(ggx(n, v, l, a, f0));
+            if metal > 0.0 {
+                let fm = fresnel3(albedo, dot(v, normalize(v + l)));
+                brdf = mix(brdf, ggx(n, v, l, a, 1.0) * fm, metal);
+            }
+            lumiere = lumiere + plafond(poids * brdf * rt.scene.z * nl, apparent);
         }
         // Le rebond : speculaire avec la probabilite fv (Fresnel vu de v),
         // sinon diffus (dont le poids, albedo, porte deja le 1 - fv du soleil).
+        // Metal : speculaire avec la probabilite fv + metallic (1 - fv).
         let fv = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
-        if hasard() < fv {
+        var ps = fv;
+        if metal > 0.0 {
+            ps = mix(fv, 1.0, metal);
+        }
+        if hasard() < ps {
             // Une normale visible (VNDF) : f cos / pdf = F G2 / G1 ; divise
             // par la probabilite du choix.
             let repere = base(n);
@@ -481,8 +551,19 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             let nv = max(dot(n, v), 1e-4);
             let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
             let l_v = lambda_(nv, a);
-            poids = poids * (f / fv) * (1.0 + l_v) / (1.0 + l_v + lambda_(nl2, a));
-            rugosite_min = max(rugosite_min, max(rugosite, 0.3));
+            if metal > 0.0 {
+                let g = (1.0 + l_v) / (1.0 + l_v + lambda_(nl2, a));
+                poids = poids * mix(vec3<f32>(f), fresnel3(albedo, dot(v, h)), metal) / ps * g;
+            } else {
+                poids = poids * (f / fv) * (1.0 + l_v) / (1.0 + l_v + lambda_(nl2, a));
+            }
+            if miroir {
+                miroirs = miroirs + 1;
+                parcours = parcours + t.t;
+                virtuel = virtuel * symetrie(n);
+            } else {
+                rugosite_min = max(rugosite_min, max(rugosite, 0.3));
+            }
         } else {
             d = cosinus_hemisphere(n);
             poids = poids * albedo;

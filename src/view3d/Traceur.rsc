@@ -404,7 +404,8 @@ pub(crate) class Traceur {
                     inv: modele.inverse().to_cols_array_2d(),
                     teinte: i.color,
                     materiau: [m.materiau.roughness, m.materiau.specular, if i.highlight { 1.0 } else { 0.0 }, if i.ignore_section { 1.0 } else { 0.0 }],
-                    decalages: [d[0], d[1], d[2], 0],
+                    // w : metallic (les bits du flottant).
+                    decalages: [d[0], d[1], d[2], m.materiau.metallic.clamp(0.0, 1.0).to_bits()],
                 });
             }
             let arbre = Bvh::construire(&boites);

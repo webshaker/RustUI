@@ -145,7 +145,35 @@ fn teinte_face(v: FaceOut, devant: bool, soleil: f32) -> vec4<f32> {
     // Lumiere liee a la camera, un peu en haut a gauche : les faces d un
     // cube vu en iso ne se confondent pas. Des deux cotes de la face.
     let d = abs(dot(normalize(v.normal), frame.light.xyz));
-    return sortie(base * (0.28 + 0.72 * d) * mix(1.0 - frame.shadow.w, 1.0, soleil), alpha);
+    let ombre = mix(1.0 - frame.shadow.w, 1.0, soleil);
+    let plastique = base * (0.28 + 0.72 * d) * ombre;
+    if v.params.w < 1.0 {
+        return sortie(plastique, alpha);
+    }
+    // Metal (params.w : part en centiemes + rugosite) : le reflet d'un ciel
+    // et d'un sol en degrade (comme le fond du rendu RayTraced), f0 = la
+    // couleur, sans diffus ; un reflet de la lumiere, d'autant plus large que
+    // la piece est rugueuse.
+    let part = floor(v.params.w) / 100.0;
+    let rugosite = fract(v.params.w);
+    var vers_oeil = normalize(frame.eye.xyz - v.world);
+    if frame.flags.z > 0.5 {
+        vers_oeil = -frame.forward.xyz;
+    }
+    var n = normalize(v.normal);
+    if dot(n, vers_oeil) < 0.0 {
+        n = -n;
+    }
+    let r = reflect(-vers_oeil, n);
+    let large = 0.04 + 0.5 * rugosite;
+    let ciel = mix(vec3<f32>(0.9, 0.92, 0.95), vec3<f32>(0.42, 0.56, 0.85), sqrt(max(r.z, 0.0)));
+    let sol = vec3<f32>(0.32, 0.31, 0.3);
+    let monde = mix(sol, ciel, smoothstep(-large, large, r.z)) * 0.9;
+    let brillance = 2.0 / max(rugosite * rugosite, 0.002);
+    let eclat = pow(max(dot(r, frame.light.xyz), 0.0), brillance) * (brillance + 2.0) / 8.0;
+    let f = base + (vec3<f32>(1.0) - base) * pow(1.0 - max(dot(n, vers_oeil), 0.0), 5.0);
+    let metal = f * (monde * mix(0.6, 1.0, ombre) + vec3<f32>(min(eclat, 4.0)) * ombre);
+    return sortie(mix(plastique, metal, part), alpha);
 }
 
 // ---------------------------------------------------------------------------
@@ -557,7 +585,11 @@ fn face_croquis(v: FaceOut, devant: bool) -> CroquisOut {
     let n = normalize(v.normal);
     var o: CroquisOut;
     o.normal = vec4<f32>(select(-n, n, devant) * 0.5 + 0.5, 1.0);
-    let teinte = lineaire(v.color.rgb);
+    var teinte = lineaire(v.color.rgb);
+    // Le metal : gris clair (params.w : part en centiemes + rugosite).
+    if v.params.w >= 1.0 {
+        teinte = mix(teinte, lineaire(vec3<f32>(0.8)), floor(v.params.w) / 100.0);
+    }
     let fond = papier(v.clip.xy);
     // La matiere coupee : un aplat lave, d'une normale a soi (un trait la cerne).
     if !devant && frame.flags.x > 0.5 && v.params.x < 0.5 {

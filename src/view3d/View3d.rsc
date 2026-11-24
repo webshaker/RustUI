@@ -282,17 +282,26 @@ impl RenderStyle {
 /// exemple TPU mat `{ roughness: 0.85, specular: 0.3 }`, ASA satine
 /// `{ 0.45, 0.5 }`, PETG brillant `{ 0.12, 0.7 }`. L'albedo reste la couleur
 /// (par sommet, sinon celle de l'instance).
+///
+/// `metallic` : 0 (plastique, par defaut) a 1 (metal : le reflet prend la
+/// couleur de la piece, sans diffus ; `specular` n'y compte plus). Un miroir :
+/// `{ roughness: 0.02, metallic: 1.0, .. }` et une couleur claire (au-dessous
+/// de 0,1 de rugosite, un metal plein reflete la scene nettement, de miroir
+/// en miroir) ; du chrome ou de l'aluminium : rugosite 0,15 a 0,35. En
+/// `Shaded` / `Shadowed`, un metal reflete un ciel et un sol en degrade ; en
+/// `Sketch`, il est gris clair.
 #[cfg(feature = "view3d")]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Material {
     pub roughness: f32,
     pub specular: f32,
+    pub metallic: f32,
 }
 
 #[cfg(feature = "view3d")]
 impl Default for Material {
     fn default() -> Self {
-        Material { roughness: 0.5, specular: 0.5 }
+        Material { roughness: 0.5, specular: 0.5, metallic: 0.0 }
     }
 }
 
@@ -2212,10 +2221,10 @@ mod tests {
         let mut v = View3d::new();
         let bloc = v.add_mesh(cube());
         v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], edges: true, transform: Mat4::from_translation(Vec3::new(-1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
-        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8, metallic: 0.0 });
         let t = v.add_mesh(tube());
         v.set_instance(t, Instance { color: [0.3, 0.6, 0.9, 1.0], transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
-        v.set_instance_material(t, Material { roughness: 0.9, specular: 0.2 });
+        v.set_instance_material(t, Material { roughness: 0.9, specular: 0.2, metallic: 0.0 });
         v.set_background_preset(BackgroundPreset::LightGrey);
         v.set_render_style(RenderStyle::RayTraced);
         v.set_view(StdView::Iso);
@@ -2262,10 +2271,10 @@ mod tests {
         assert!(ombre > 3000, "l'ombre au sol : {ombre} pixels");
         v.set_ground_shadows(true);
         // La matiere change l'image du bloc.
-        v.set_instance_material(bloc, Material { roughness: 1.0, specular: 0.0 });
+        v.set_instance_material(bloc, Material { roughness: 1.0, specular: 0.0, metallic: 0.0 });
         let mat = rendre(&v, 64);
         assert!(differents(&image, &mat) > 300, "brillant ou mat : {} pixels", differents(&image, &mat));
-        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8, metallic: 0.0 });
         // Par-dessus : un repere ; un fantome (pas trace : son ombre disparait).
         let dessus = pixel(&v, Vec3::new(-1.6, 0.0, 2.0));
         v.set_markers(vec![Marker { position: [-1.6, 0.0, 2.0], size_px: 12.0, color: [0.0, 1.0, 0.0, 1.0], ..Default::default() }]);
@@ -2325,7 +2334,7 @@ mod tests {
         v.set_instance(s, Instance { color: [0.8, 0.8, 0.8, 1.0], ..Default::default() });
         let bloc = v.add_mesh(cube());
         v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(3.5, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
-        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8, metallic: 0.0 });
         v.set_background_preset(BackgroundPreset::LightGrey);
         v.set_view(StdView::Iso);
         v.set_render_style(RenderStyle::RayTraced);
@@ -2603,7 +2612,7 @@ mod tests {
         }
         let bloc = v.add_mesh(cube());
         v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(0.0, -1.0, 1.0)).to_cols_array_2d(), ..Default::default() });
-        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8, metallic: 0.0 });
         v.set_background_preset(BackgroundPreset::LightGrey);
         v.set_render_style(RenderStyle::RayTraced);
         v.set_raytrace_samples(100_000);
@@ -2739,6 +2748,197 @@ mod tests {
         let max = *d.iter().max().unwrap();
         eprintln!("eventail fin contre grands triangles : ecart max {max}, {au_dela} pixels a plus de 3");
         assert!(au_dela == 0, "un trait sur la face plane : {au_dela} pixels a plus de 3 (ecart max {max})");
+    }
+
+    /// Pour les lucioles et le metal : un grand miroir derriere un coffre
+    /// ouvert jaune (une bille tres brillante au fond), une sphere chromee et
+    /// un cube d'aluminium.
+    fn scene_miroir() -> View3d {
+        let mut v = View3d::new();
+        let c = v.add_mesh(boite_ouverte(2.0, 1.8));
+        v.set_instance(c, Instance { color: [0.95, 0.78, 0.12, 1.0], ..Default::default() });
+        v.set_instance_material(c, Material { roughness: 0.35, specular: 1.0, metallic: 0.0 });
+        let bille = v.add_mesh(sphere_lisse(64, 32));
+        v.set_instance(bille, Instance { color: [0.8, 0.8, 0.8, 1.0], transform: (Mat4::from_translation(Vec3::new(0.3, -0.2, 0.0)) * Mat4::from_scale(Vec3::splat(0.45))).to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(bille, Material { roughness: 0.05, specular: 1.0, metallic: 0.0 });
+        let chrome = v.add_mesh(sphere_lisse(64, 32));
+        v.set_instance(chrome, Instance { color: [0.9, 0.9, 0.92, 1.0], transform: (Mat4::from_translation(Vec3::new(-2.4, -0.6, 0.0)) * Mat4::from_scale(Vec3::splat(0.8))).to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(chrome, Material { roughness: 0.2, specular: 0.5, metallic: 1.0 });
+        poser_cube(&mut v, [2.6, 0.0, 0.6], [0.6; 3], [0.8, 0.82, 0.85, 1.0], Material { roughness: 0.3, specular: 0.5, metallic: 1.0 });
+        poser_cube(&mut v, [0.0, 3.0, 1.6], [4.0, 0.025, 1.6], [0.95, 0.95, 0.95, 1.0], MIROIR);
+        v
+    }
+
+    /// Outil (a la main) : compare deux series d'images de
+    /// target/view3d-tests/justesse, prefixees par RUSTUI_A et RUSTUI_B :
+    /// ecart max et pixels a plus de 2 (sur 255), par image.
+    /// `RUSTUI_A=avant RUSTUI_B=apres cargo test --features "view3d testing" --lib comparer_les_images -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn comparer_les_images() {
+        let (Ok(a), Ok(b)) = (std::env::var("RUSTUI_A"), std::env::var("RUSTUI_B")) else {
+            eprintln!("RUSTUI_A et RUSTUI_B : les deux prefixes");
+            return;
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/justesse");
+        let mut noms: Vec<String> = std::fs::read_dir(&dossier).unwrap().filter_map(|e| e.ok()?.file_name().into_string().ok()).filter_map(|n| n.strip_prefix(&format!("{a}_")).map(str::to_string)).collect();
+        noms.sort();
+        for nom in noms {
+            let (Some(x), Some(y)) = (lire_png(&dossier.join(format!("{a}_{nom}"))), lire_png(&dossier.join(format!("{b}_{nom}")))) else { continue };
+            let d: Vec<i32> = x.rgba.iter().zip(&y.rgba).map(|(p, q)| (*p as i32 - *q as i32).abs()).collect();
+            let au_dela = d.chunks(4).filter(|p| p[..3].iter().any(|c| *c > 2)).count();
+            eprintln!("{nom:32} ecart max {:3}, {au_dela:6} pixels a plus de 2", d.iter().max().unwrap());
+        }
+    }
+
+    /// Mesure (a la main) : la scene du miroir dans les quatre rendus,
+    /// dans target/view3d-tests/miroir.
+    #[test]
+    #[ignore]
+    fn rendus_du_metal() {
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/miroir");
+        std::fs::create_dir_all(&dossier).unwrap();
+        let mut v = scene_miroir();
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_view(StdView::Iso);
+        for (style, nom) in [(RenderStyle::Shaded, "lissee"), (RenderStyle::Shadowed, "ombree"), (RenderStyle::Sketch, "croquis"), (RenderStyle::RayTraced, "pathtracing")] {
+            v.set_render_style(style);
+            v.render_with_samples(800, 600, None, 256).unwrap().save_png(dossier.join(format!("scene_{nom}.png"))).unwrap();
+        }
+    }
+
+    /// Un cube de cote 2 * `demi`, centre en `c`, de couleur `couleur`, et sa matiere.
+    fn poser_cube(v: &mut View3d, c: [f32; 3], demi: [f32; 3], couleur: [f32; 4], matiere: Material) -> MeshId {
+        let id = v.add_mesh(cube());
+        let t = Mat4::from_translation(Vec3::from(c)) * Mat4::from_scale(Vec3::from(demi));
+        v.set_instance(id, Instance { color: couleur, transform: t.to_cols_array_2d(), ..Default::default() });
+        v.set_instance_material(id, matiere);
+        id
+    }
+
+    const MIROIR: Material = Material { roughness: 0.02, specular: 0.5, metallic: 1.0 };
+    const MAT: Material = Material { roughness: 1.0, specular: 0.0, metallic: 0.0 };
+    const ROUGE: [f32; 4] = [0.9, 0.1, 0.1, 1.0];
+
+    /// Les pixels nettement rouges (le cube), et ceux nettement bleus.
+    fn rouges(i: &Image) -> Vec<bool> {
+        i.rgba.chunks(4).map(|p| p[0] as i32 > 60 && p[0] as i32 > p[1] as i32 + 40 && p[0] as i32 > p[2] as i32 + 40).collect()
+    }
+
+    fn bleus(i: &Image) -> Vec<bool> {
+        i.rgba.chunks(4).map(|p| p[2] as i32 > p[0] as i32 + 50 && p[2] as i32 > p[1] as i32 + 20).collect()
+    }
+
+    /// Les taches d'un masque (4-voisins), d'au moins `min` pixels.
+    fn taches(masque: &[bool], l: usize, min: usize) -> usize {
+        let mut vu = vec![false; masque.len()];
+        let mut n = 0;
+        for depart in 0..masque.len() {
+            if !masque[depart] || vu[depart] {
+                continue;
+            }
+            let (mut pile, mut taille) = (vec![depart], 0);
+            vu[depart] = true;
+            while let Some(k) = pile.pop() {
+                taille += 1;
+                let (x, y) = (k % l, k / l);
+                let mut voisin = |j: usize| {
+                    if masque[j] && !vu[j] {
+                        vu[j] = true;
+                        pile.push(j);
+                    }
+                };
+                if x > 0 { voisin(k - 1); }
+                if x + 1 < l { voisin(k + 1); }
+                if y > 0 { voisin(k - l); }
+                if k + l < masque.len() { voisin(k + l); }
+            }
+            if taille >= min {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Un miroir plan vertical (x = 0, face vers +x) et un cube rouge devant :
+    /// en RayTraced, le miroir montre le cube la ou le montrerait son image
+    /// symetrique (un cube rouge derriere le plan, sans miroir). Compare dans
+    /// la place du miroir (rendue en bleu mat a part), hors du cube lui-meme.
+    #[test]
+    fn un_miroir_montre_le_cube() {
+        let camera = Camera { target: [0.0, 0.0, 1.5], distance: 9.0, yaw: 20.0, pitch: 10.0, fov: 40.0, ortho: false };
+        let cube_reel = ([3.0, -2.5, 1.0], [0.6; 3]);
+        let rendre = |miroir: Option<Material>, image_virtuelle: bool, debruite: bool| {
+            let mut v = View3d::new();
+            poser_cube(&mut v, cube_reel.0, cube_reel.1, ROUGE, MAT);
+            if let Some(m) = miroir {
+                let couleur = if m.metallic > 0.0 { [0.95, 0.95, 0.95, 1.0] } else { [0.1, 0.2, 0.9, 1.0] };
+                poser_cube(&mut v, [-0.025, 0.0, 1.5], [0.025, 2.5, 1.5], couleur, m);
+            }
+            if image_virtuelle {
+                poser_cube(&mut v, [-3.0, cube_reel.0[1], cube_reel.0[2]], cube_reel.1, ROUGE, MAT);
+            }
+            v.set_background_preset(BackgroundPreset::LightGrey);
+            v.set_ground_shadows(false);
+            v.set_render_style(RenderStyle::RayTraced);
+            v.set_raytrace_denoise(debruite);
+            v.set_camera(camera);
+            v.render_with_samples(480, 320, None, 64)
+        };
+        let Ok(place) = rendre(Some(MAT), false, false) else {
+            eprintln!("pas de GPU : test saute");
+            return;
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/miroir");
+        std::fs::create_dir_all(&dossier).unwrap();
+        let virtuel = rendre(None, true, false).unwrap();
+        virtuel.save_png(dossier.join("image_virtuelle.png")).unwrap();
+        let place = bleus(&place);
+        let attendu = rouges(&virtuel);
+        for debruite in [false, true] {
+            let miroir = rendre(Some(MIROIR), false, debruite).unwrap();
+            miroir.save_png(dossier.join(format!("miroir{}.png", if debruite { "_debruite" } else { "" }))).unwrap();
+            let vu = rouges(&miroir);
+            let dans: Vec<usize> = (0..place.len()).filter(|k| place[*k]).collect();
+            let rouges_attendus = dans.iter().filter(|k| attendu[**k]).count();
+            let accord = dans.iter().filter(|k| attendu[**k] == vu[**k]).count() as f64 / dans.len() as f64;
+            eprintln!("debruite {debruite} : {} pixels de miroir, {rouges_attendus} rouges attendus, {} vus, accord {:.3}", dans.len(), dans.iter().filter(|k| vu[**k]).count(), accord);
+            assert!(rouges_attendus > 300, "le cube doit se voir dans le miroir (scene de test)");
+            assert!(accord > 0.97, "le reflet du cube n'est pas a sa place : accord {accord:.3}");
+        }
+    }
+
+    /// Deux miroirs face a face (x = 0 et x = 6), un cube rouge entre eux :
+    /// au moins deux reflets (le cube vu dans un miroir, et vu de miroir en
+    /// miroir), qu'un seul miroir ne donne pas.
+    #[test]
+    fn deux_miroirs_face_a_face() {
+        let camera = Camera { target: [-1.0, 0.0, 1.2], distance: 9.0, yaw: -40.0, pitch: 18.0, fov: 50.0, ortho: false };
+        let rendre = |second: Material| {
+            let mut v = View3d::new();
+            poser_cube(&mut v, [3.0, 0.0, 1.0], [0.5; 3], ROUGE, MAT);
+            poser_cube(&mut v, [-0.025, 0.0, 1.5], [0.025, 4.0, 1.5], [0.95, 0.95, 0.95, 1.0], MIROIR);
+            poser_cube(&mut v, [6.025, 0.0, 1.5], [0.025, 4.0, 1.5], [0.95, 0.95, 0.95, 1.0], second);
+            v.set_background_preset(BackgroundPreset::LightGrey);
+            v.set_ground_shadows(false);
+            v.set_render_style(RenderStyle::RayTraced);
+            v.set_raytrace_denoise(false);
+            v.set_camera(camera);
+            v.render_with_samples(640, 400, None, 64)
+        };
+        let Ok(un) = rendre(MAT) else {
+            eprintln!("pas de GPU : test saute");
+            return;
+        };
+        let deux = rendre(MIROIR).unwrap();
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/miroir");
+        std::fs::create_dir_all(&dossier).unwrap();
+        un.save_png(dossier.join("un_miroir.png")).unwrap();
+        deux.save_png(dossier.join("deux_miroirs.png")).unwrap();
+        let (n1, n2) = (taches(&rouges(&un), 640, 30), taches(&rouges(&deux), 640, 30));
+        eprintln!("cubes rouges vus : un miroir {n1}, deux miroirs {n2}");
+        assert!(n1 >= 2, "un miroir : le cube et son reflet ({n1})");
+        assert!(n2 > n1 && n2 >= 3, "deux miroirs : le cube et au moins deux reflets, de miroir en miroir ({n2})");
     }
 
     /// Une image PNG en RGBA, s'il y en a une.
@@ -3005,21 +3205,21 @@ mod tests {
         let mut bloc = View3d::new();
         let b = bloc.add_mesh(cube());
         bloc.set_instance(b, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
-        bloc.set_instance_material(b, Material { roughness: 0.15, specular: 0.8 });
+        bloc.set_instance_material(b, Material { roughness: 0.15, specular: 0.8, metallic: 0.0 });
         let mut sphere = View3d::new();
         let s = sphere.add_mesh(sphere_lisse(128, 64));
         sphere.set_instance(s, Instance { color: [0.25, 0.45, 0.8, 1.0], ..Default::default() });
-        sphere.set_instance_material(s, Material { roughness: 0.25, specular: 1.0 });
+        sphere.set_instance_material(s, Material { roughness: 0.25, specular: 1.0, metallic: 0.0 });
         // Un coffre ouvert vers le haut, interieur jaune brillant : eclaire
         // surtout en indirect (le cas des lucioles du robot de Bool3D).
         let mut coffre = View3d::new();
         let c = coffre.add_mesh(boite_ouverte(2.0, 1.8));
         coffre.set_instance(c, Instance { color: [0.95, 0.78, 0.12, 1.0], ..Default::default() });
-        coffre.set_instance_material(c, Material { roughness: 0.35, specular: 1.0 });
+        coffre.set_instance_material(c, Material { roughness: 0.35, specular: 1.0, metallic: 0.0 });
         // Au fond, une bille tres brillante : les chemins diffus -> speculaire etroit -> soleil.
         let bille = coffre.add_mesh(sphere_lisse(64, 32));
         coffre.set_instance(bille, Instance { color: [0.8, 0.8, 0.8, 1.0], transform: (Mat4::from_translation(Vec3::new(0.3, -0.2, 0.0)) * Mat4::from_scale(Vec3::splat(0.45))).to_cols_array_2d(), ..Default::default() });
-        coffre.set_instance_material(bille, Material { roughness: 0.05, specular: 1.0 });
+        coffre.set_instance_material(bille, Material { roughness: 0.05, specular: 1.0, metallic: 0.0 });
         let rmse = |a: &Image, b: &Image| (a.rgba.iter().zip(&b.rgba).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / a.rgba.len() as f64).sqrt();
         // Les points isoles : plus clairs de 40 (sur 255) que le plus clair de leurs 8 voisins.
         let isoles = |i: &Image| {
@@ -3046,7 +3246,7 @@ mod tests {
             rgba.truncate(info.buffer_size());
             (info.color_type == png::ColorType::Rgba).then_some(Image { width: info.width, height: info.height, rgba })
         };
-        for (nom, mut v) in [("bloc", bloc), ("sphere", sphere), ("coffre", coffre)] {
+        for (nom, mut v) in [("bloc", bloc), ("sphere", sphere), ("coffre", coffre), ("miroir", scene_miroir())] {
             v.set_background_preset(BackgroundPreset::LightGrey);
             v.set_render_style(RenderStyle::RayTraced);
             v.set_view(StdView::Iso);
@@ -3088,7 +3288,7 @@ mod tests {
         let mut v = View3d::new();
         let bloc = v.add_mesh(cube());
         v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], transform: Mat4::from_translation(Vec3::new(-1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
-        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8 });
+        v.set_instance_material(bloc, Material { roughness: 0.15, specular: 0.8, metallic: 0.0 });
         let t = v.add_mesh(tube());
         v.set_instance(t, Instance { color: [0.3, 0.6, 0.9, 1.0], transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
         v.set_background_preset(BackgroundPreset::LightGrey);
