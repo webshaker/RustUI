@@ -128,6 +128,16 @@ fn fs_face(v: FaceOut, @builtin(front_facing) devant: bool) -> @location(0) vec4
     return teinte_face(v, devant, 1.0);
 }
 
+// Le monde reflete dans la direction r : un ciel et un sol en degrade (les
+// couleurs du ciel du rendu RayTraced), la transition d'autant plus douce
+// que la surface est rugueuse.
+fn environnement(r: vec3<f32>, rugosite: f32) -> vec3<f32> {
+    let large = 0.04 + 0.5 * rugosite;
+    let ciel = mix(vec3<f32>(0.9, 0.92, 0.95), vec3<f32>(0.42, 0.56, 0.85), sqrt(max(r.z, 0.0)));
+    let sol = vec3<f32>(0.32, 0.31, 0.3);
+    return mix(sol, ciel, smoothstep(-large, large, r.z)) * 0.9;
+}
+
 // La couleur d'une face ; `soleil` : la part du soleil qui l'atteint (1 en Shaded).
 fn teinte_face(v: FaceOut, devant: bool, soleil: f32) -> vec4<f32> {
     var base = lineaire(v.color.rgb);
@@ -147,15 +157,9 @@ fn teinte_face(v: FaceOut, devant: bool, soleil: f32) -> vec4<f32> {
     let d = abs(dot(normalize(v.normal), frame.light.xyz));
     let ombre = mix(1.0 - frame.shadow.w, 1.0, soleil);
     let plastique = base * (0.28 + 0.72 * d) * ombre;
-    if v.params.w < 1.0 {
+    if v.params.w > -1e-6 && v.params.w < 1.0 {
         return sortie(plastique, alpha);
     }
-    // Metal (params.w : part en centiemes + rugosite) : le reflet d'un ciel
-    // et d'un sol en degrade (comme le fond du rendu RayTraced), f0 = la
-    // couleur, sans diffus ; un reflet de la lumiere, d'autant plus large que
-    // la piece est rugueuse.
-    let part = floor(v.params.w) / 100.0;
-    let rugosite = fract(v.params.w);
     var vers_oeil = normalize(frame.eye.xyz - v.world);
     if frame.flags.z > 0.5 {
         vers_oeil = -frame.forward.xyz;
@@ -165,10 +169,21 @@ fn teinte_face(v: FaceOut, devant: bool, soleil: f32) -> vec4<f32> {
         n = -n;
     }
     let r = reflect(-vers_oeil, n);
-    let large = 0.04 + 0.5 * rugosite;
-    let ciel = mix(vec3<f32>(0.9, 0.92, 0.95), vec3<f32>(0.42, 0.56, 0.85), sqrt(max(r.z, 0.0)));
-    let sol = vec3<f32>(0.32, 0.31, 0.3);
-    let monde = mix(sol, ciel, smoothstep(-large, large, r.z)) * 0.9;
+    // Verre (params.w : -transmission) : la couleur attenuee (l'opacite du
+    // style est deja reduite), et le reflet du ciel selon Fresnel, fort aux
+    // bords rasants.
+    if v.params.w < 0.0 {
+        let f = (0.04 + 0.96 * pow(1.0 - max(dot(n, vers_oeil), 0.0), 5.0)) * -v.params.w;
+        let reflet = environnement(r, 0.0);
+        return sortie(mix(plastique, reflet, f / max(mix(alpha, 1.0, f), 1e-3)), mix(alpha, 1.0, f));
+    }
+    // Metal (params.w : part en centiemes + rugosite) : le reflet d'un ciel
+    // et d'un sol en degrade (comme le fond du rendu RayTraced), f0 = la
+    // couleur, sans diffus ; un reflet de la lumiere, d'autant plus large que
+    // la piece est rugueuse.
+    let part = floor(v.params.w) / 100.0;
+    let rugosite = fract(v.params.w);
+    let monde = environnement(r, rugosite);
     let brillance = 2.0 / max(rugosite * rugosite, 0.002);
     let eclat = pow(max(dot(r, frame.light.xyz), 0.0), brillance) * (brillance + 2.0) / 8.0;
     let f = base + (vec3<f32>(1.0) - base) * pow(1.0 - max(dot(n, vers_oeil), 0.0), 5.0);

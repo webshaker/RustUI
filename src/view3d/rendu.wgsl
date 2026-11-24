@@ -5,7 +5,8 @@
 // d'ACES : a l'ecran, exactement leur couleur.
 // Ciel en degrade, soleil etendu (ombres douces), deux rebonds, plastique a
 // rugosite (GGX, normales visibles tirees a la Heitz) ou metal (f0 = la
-// couleur), miroirs (reflets nets, de miroir en miroir) ; sol a z = 0 qui ne
+// couleur), miroirs (reflets nets, de miroir en miroir), verre (refraction,
+// ombres claires) ; sol a z = 0 qui ne
 // recoit que les ombres.
 
 struct Rt {
@@ -52,6 +53,8 @@ struct Instance {
     materiau: vec4<f32>,
     // x : premier noeud ; y : premier triangle ; z : premier sommet.
     decalages: vec4<u32>,
+    // x : metallic ; y : transmission ; z : indice de refraction.
+    optique: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> rt: Rt;
@@ -82,6 +85,11 @@ var<private> graine: u32;
 var<private> g_n: vec3<f32>;
 var<private> g_t: f32;
 var<private> g_albedo: vec3<f32>;
+// Ce que laisse passer un rayon d'ombre (verre traverse).
+var<private> g_passe: vec3<f32>;
+// La suite stratifiee du pixel (decalage fixe + indice de l'echantillon
+// x nombre d'or) : le choix reflexion / refraction d'une vitre vue de l'oeil.
+var<private> g_strate: f32;
 
 fn hasard() -> f32 {
     graine = graine * 747796405u + 2891336453u;
@@ -231,6 +239,26 @@ fn dans_l_instance(k: u32, ow: vec3<f32>, dw: vec3<f32>, meilleur: ptr<function,
             if coupe(ow + dw * t, inst.materiau.w) {
                 continue;
             }
+            // Un rayon d'ombre traverse le verre, attenue (sans s'arreter) :
+            // a chaque passage, transmission x racine de la teinte (la teinte
+            // entiere pour une piece traversee) x (1 - Fresnel). Chaque
+            // triangle du chemin n'est vu qu'une fois : l'ordre est indifferent.
+            if ombre && inst.optique.y > 0.0 {
+                let cn = abs(dot(normalize(cross(e1, e2)), normalize(d)));
+                let r0 = (inst.optique.z - 1.0) / (inst.optique.z + 1.0);
+                let fr = r0 * r0 + (1.0 - r0 * r0) * pow(1.0 - cn, 5.0);
+                let w = 1.0 - u - v;
+                let c0 = sommets[inst.decalages.z + tri.x].couleur;
+                let c1 = sommets[inst.decalages.z + tri.y].couleur;
+                let c2 = sommets[inst.decalages.z + tri.z].couleur;
+                let teinte = lineaire(deballer(c0) * w + deballer(c1) * u + deballer(c2) * v) * lineaire(inst.teinte.rgb);
+                g_passe = g_passe * inst.optique.y * sqrt(teinte) * (1.0 - fr);
+                if max(g_passe.x, max(g_passe.y, g_passe.z)) < 1e-3 {
+                    *meilleur = Touche(t, k, it, u, v);
+                    return true;
+                }
+                continue;
+            }
             *meilleur = Touche(t, k, it, u, v);
             trouve = true;
             if ombre {
@@ -283,8 +311,14 @@ fn lancer(o: vec3<f32>, d: vec3<f32>, tmax: f32, ombre: bool) -> Touche {
     return meilleur;
 }
 
-fn cache(o: vec3<f32>, d: vec3<f32>) -> bool {
-    return lancer(o, d, 1e30, true).instance != 0xffffffffu;
+// Ce qu'un rayon d'ombre laisse passer : 0 s'il rencontre une piece opaque,
+// sinon ce que les verres traverses laissent passer (1 sans verre).
+fn passe(o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
+    g_passe = vec3<f32>(1.0);
+    if lancer(o, d, 1e30, true).instance != 0xffffffffu {
+        return vec3<f32>(0.0);
+    }
+    return g_passe;
 }
 
 // Smith (GGX) : Lambda pour une direction de cosinus c a la normale.
@@ -373,16 +407,18 @@ fn fresnel3(f0: vec3<f32>, c: f32) -> vec3<f32> {
 // soleil se voit (disque) au lieu d'etre echantillonne (son lobe serait trop
 // etroit : des lucioles).
 const SEUIL_MIROIR: f32 = 0.1;
-// Les reflets de miroir en miroir, en plus des trois rebonds.
-const MIROIRS_MAX: i32 = 8;
+// Les reflets de miroir en miroir et les passages par le verre, en plus des
+// trois rebonds.
+const MIROIRS_MAX: i32 = 12;
 
 // Une reflexion de Householder (le miroir de normale n) : x - 2 (n.x) n.
 fn symetrie(n: vec3<f32>) -> mat3x3<f32> {
     return mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0) - 2.0 * n.x * n, vec3<f32>(0.0, 1.0, 0.0) - 2.0 * n.y * n, vec3<f32>(0.0, 0.0, 1.0) - 2.0 * n.z * n);
 }
 
-// Un echantillon du pixel : la radiance lineaire.
-fn echantillon(px: vec2<f32>) -> vec3<f32> {
+// Un echantillon du pixel : la radiance lineaire. `guide` : celui qui donne
+// les guides du debruiteur.
+fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
     let ndc = vec2<f32>(px.x / rt.viewport.z * 2.0 - 1.0, 1.0 - px.y / rt.viewport.w * 2.0);
     let a = rt.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
     let b = rt.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
@@ -405,9 +441,12 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
     var miroirs = 0;
     var parcours = 0.0;
     var virtuel = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
-    for (var rebond = 0; rebond - miroirs < 3 && rebond < 3 + MIROIRS_MAX; rebond = rebond + 1) {
-        // Le rebond compte a partir du premier impact qui n'est pas un miroir.
-        let apparent = rebond - miroirs;
+    // Les passages par le verre plus loin dans le chemin : pas des rebonds.
+    var passages = 0;
+    for (var rebond = 0; rebond - miroirs - passages < 3 && rebond < 3 + MIROIRS_MAX; rebond = rebond + 1) {
+        // Le rebond compte a partir du premier impact qui n'est ni un miroir
+        // ni une vitre ; les passages par le verre n'y comptent pas.
+        let apparent = rebond - miroirs - passages;
         let t = lancer(o, d, 1e30, false);
         // Le sol (premier rayon, ou vu dans un miroir) : il ne recoit que les ombres.
         if apparent == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > 0.0 {
@@ -417,9 +456,11 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
                 let z = vec3<f32>(0.0, 0.0, 1.0);
                 let ls = dans_le_cone(rt.soleil.xyz, rt.soleil.w);
                 let ws = rt.scene.z * max(ls.z, 0.0);
-                let soleil_vu = select(1.0, 0.0, cache(p + z * eps, ls));
+                let vu_s = passe(p + z * eps, ls);
+                let soleil_vu = max(vu_s.x, max(vu_s.y, vu_s.z));
                 let lc = cosinus_hemisphere(z);
-                let ciel_vu = select(1.0, 0.0, cache(p + z * eps, lc));
+                let vu_c = passe(p + z * eps, lc);
+                let ciel_vu = max(vu_c.x, max(vu_c.y, vu_c.z));
                 let wc = rt.scene.w * 1.2;
                 let part = (ws * soleil_vu + wc * ciel_vu) / max(ws + wc, 1e-6);
                 let sol = aces_inverse(rt.fond.rgb * mix(1.0, part, rt.scene.y));
@@ -478,7 +519,9 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
         let p = vers_la_scene(inst.inv, s0.p * w + s1.p * t.u + s2.p * t.v);
         // Vu par l'arriere : a travers la coupe, la matiere coupee ; sinon la face retournee.
         var coupee = false;
-        if dot(ng, d) > 0.0 {
+        // Touchee par l'arriere : un rayon qui sort de la piece.
+        let dos = dot(ng, d) > 0.0;
+        if dos {
             n = -n;
             if (rt.compte.w & 2u) != 0u && inst.materiau.w < 0.5 {
                 n = normalize(rt.section.xyz);
@@ -500,12 +543,19 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
         let f0 = 0.08 * clamp(inst.materiau.y, 0.0, 1.0);
         // Metal : f0 = albedo, sans diffus ; un melange lineaire selon metallic.
         // La matiere coupee n'est pas du metal.
-        var metal = clamp(bitcast<f32>(inst.decalages.w), 0.0, 1.0);
+        var metal = inst.optique.x;
         if coupee {
             metal = 0.0;
         }
         let miroir = metal >= 0.99 && rugosite < SEUIL_MIROIR;
-        if apparent == 0 && !miroir {
+        // Le verre : transmission (pas la matiere coupee) ; une vitre presque
+        // polie se traverse comme un miroir se reflete (chaine depuis l'oeil).
+        var verre = inst.optique.y;
+        if coupee {
+            verre = 0.0;
+        }
+        let traversant = verre >= 0.99 && rugosite < SEUIL_MIROIR;
+        if apparent == 0 && !miroir && !traversant {
             if miroirs == 0 {
                 g_t = t.t;
                 g_n = n;
@@ -517,17 +567,86 @@ fn echantillon(px: vec2<f32>) -> vec3<f32> {
             }
         }
         let po = p + n * eps;
+        // Le verre (avec la probabilite transmission) : reflexion ou
+        // refraction selon Fresnel (dielectrique exact), autour d'une normale
+        // visible (VNDF). Entrant ou sortant : la normale geometrique le dit
+        // (les maillages sont fermes). La teinte : sa racine a chaque passage
+        // (la teinte entiere pour une piece traversee, quelle que soit son
+        // epaisseur). Pas de soleil echantillonne : il arrive par les ombres,
+        // qui traversent le verre. Un passage ne compte pas comme un rebond.
+        // (hasard() seulement pour le verre : le tirage des autres pieces ne change pas.)
+        var traverse = false;
+        if verre > 0.0 {
+            traverse = hasard() < verre;
+        }
+        if traverse {
+            let eta = select(1.0 / inst.optique.z, inst.optique.z, dos);
+            let repere = base(n);
+            let h = repere * vndf(transpose(repere) * v, a);
+            let ci = clamp(dot(v, h), 1e-4, 1.0);
+            let s2 = eta * eta * (1.0 - ci * ci);
+            var fr = 1.0;
+            if s2 < 1.0 {
+                let ct = sqrt(1.0 - s2);
+                let rs = (eta * ci - ct) / (eta * ci + ct);
+                let rp = (ci - eta * ct) / (ci + eta * ct);
+                fr = 0.5 * (rs * rs + rp * rp);
+            }
+            // L'echantillon qui donne les guides du debruiteur traverse une
+            // vitre vue de l'oeil : les guides sont ce qu'on voit au travers
+            // (sinon, un pixel sur douze serait pris pour du fond, non filtre).
+            var reflechi = hasard() < fr;
+            if apparent == 0 && traversant {
+                // Stratifie : sur N echantillons, la part des reflets est
+                // presque exactement fr (au hasard, un bruit visible : le
+                // reflet gris contre ce qu'on voit au travers).
+                reflechi = fract(g_strate + f32(miroirs) * 0.414214) < fr && !guide;
+            }
+            if reflechi {
+                d = reflect(-v, h);
+                if dot(d, n) <= 0.0 {
+                    break;
+                }
+                o = po;
+            } else {
+                d = refract(-v, h, eta);
+                if dot(d, n) >= 0.0 {
+                    break;
+                }
+                poids = poids * sqrt(albedo);
+                o = p - n * eps;
+            }
+            if apparent == 0 && traversant {
+                miroirs = miroirs + 1;
+                parcours = parcours + t.t;
+                if reflechi {
+                    virtuel = virtuel * symetrie(n);
+                }
+            } else if apparent == 0 {
+                // Un verre depoli vu de l'oeil : un premier impact (guides,
+                // puis regularisation), un rebond.
+                rugosite_min = max(rugosite_min, max(rugosite, 0.3));
+            } else {
+                passages = passages + 1;
+            }
+            continue;
+        }
         // Le soleil (pas sur un miroir : il s'y voit en disque).
         let l = dans_le_cone(rt.soleil.xyz, rt.soleil.w);
         let nl = dot(n, l);
-        if !miroir && nl > 0.0 && !cache(po, l) {
+        var vu = vec3<f32>(0.0);
+        if !miroir && !traversant && nl > 0.0 {
+            vu = passe(po, l);
+        }
+        if vu.x > 0.0 || vu.y > 0.0 || vu.z > 0.0 {
             let fv = f0 + (1.0 - f0) * pow(1.0 - max(dot(n, v), 0.0), 5.0);
             var brdf = albedo * (1.0 - fv) / PI + vec3<f32>(ggx(n, v, l, a, f0));
             if metal > 0.0 {
                 let fm = fresnel3(albedo, dot(v, normalize(v + l)));
                 brdf = mix(brdf, ggx(n, v, l, a, 1.0) * fm, metal);
             }
-            lumiere = lumiere + plafond(poids * brdf * rt.scene.z * nl, apparent);
+            // Le soleil passe par le verre (vu : ce qu'il en laisse passer).
+            lumiere = lumiere + plafond(poids * brdf * vu * rt.scene.z * nl, apparent);
         }
         // Le rebond : speculaire avec la probabilite fv (Fresnel vu de v),
         // sinon diffus (dont le poids, albedo, porte deja le 1 - fv du soleil).
@@ -592,8 +711,9 @@ fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     for (var k = 0u; k < rt.compte.y; k = k + 1u) {
         graine = melanger(i ^ melanger(rt.compte.x + k + 1u));
+        g_strate = f32(melanger(i * 7919u + 17u) & 0xffffffu) / 16777216.0 + f32(rt.compte.x + k) * 0.618034;
         let px = vec2<f32>(f32(id.x) + hasard(), f32(id.y) + hasard());
-        let e = echantillon(px);
+        let e = echantillon(px, rt.compte.x == 0u && k == 0u);
         if rt.compte.x == 0u && k == 0u {
             ya = max(luminance(max(clamp(g_albedo, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.02))), 0.02);
         }

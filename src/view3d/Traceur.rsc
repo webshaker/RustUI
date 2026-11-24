@@ -98,6 +98,8 @@ struct InstanceRt {
     teinte: [f32; 4],
     materiau: [f32; 4],
     decalages: [u32; 4],
+    // x : metallic ; y : transmission ; z : indice de refraction.
+    optique: [f32; 4],
 }
 
 /// Un maillage pret pour les rayons (sur le CPU).
@@ -404,8 +406,8 @@ pub(crate) class Traceur {
                     inv: modele.inverse().to_cols_array_2d(),
                     teinte: i.color,
                     materiau: [m.materiau.roughness, m.materiau.specular, if i.highlight { 1.0 } else { 0.0 }, if i.ignore_section { 1.0 } else { 0.0 }],
-                    // w : metallic (les bits du flottant).
-                    decalages: [d[0], d[1], d[2], m.materiau.metallic.clamp(0.0, 1.0).to_bits()],
+                    decalages: [d[0], d[1], d[2], 0],
+                    optique: [m.materiau.metallic.clamp(0.0, 1.0), m.materiau.transmission.clamp(0.0, 1.0), m.materiau.ior.clamp(1.0, 3.0), 0.0],
                 });
             }
             let arbre = Bvh::construire(&boites);

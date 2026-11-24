@@ -778,20 +778,23 @@ pub(crate) class Gpu {
             let modele = Mat4::from_cols_array_2d(&i.transform);
             let n = Mat3::from_mat4(modele).inverse().transpose();
             let normale = [n.x_axis.extend(0.0).into(), n.y_axis.extend(0.0).into(), n.z_axis.extend(0.0).into()];
+            // Le verre (hors RayTraced, qui le trace) : un fantome leger, avec
+            // un reflet de Fresnel aux bords (params.w negatif : -transmission).
+            let verre = if rendu { 0.0 } else { m.materiau.transmission.clamp(0.0, 1.0) };
             let opacite = match i.style {
                 Style::Ghost(a) => a.clamp(0.0, 1.0),
                 _ => 1.0,
-            };
+            } * (1.0 - 0.8 * verre);
             let hors_coupe = if i.ignore_section { 1.0 } else { 0.0 };
             let surbrillance = if i.highlight { 1.0 } else { 0.0 };
             let faces = instances.len() as u32;
-            instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: i.color, params: [hors_coupe, surbrillance, opacite, metal(&m.materiau)] });
+            instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: i.color, params: [hors_coupe, surbrillance, opacite, if verre > 0.0 { -verre } else { metal(&m.materiau) }] });
             let teinte_aretes = if i.style == Style::Wire { i.color } else { [0.1, 0.1, 0.12, i.color[3] * opacite] };
             let aretes = instances.len() as u32;
             instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: teinte_aretes, params: [hors_coupe, surbrillance, 1.0, 0.0] });
 
             if i.style != Style::Wire {
-                let tout_translucide = matches!(i.style, Style::Ghost(_)) || i.color[3] < 0.999;
+                let tout_translucide = matches!(i.style, Style::Ghost(_)) || i.color[3] < 0.999 || verre > 0.0;
                 let centre = modele.transform_point3((m.geometrie.min + m.geometrie.max) * 0.5);
                 let loin = (centre - oeil).length();
                 // En croquis, un fantome reste un croquis : dans la couche a
