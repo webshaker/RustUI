@@ -1217,6 +1217,62 @@ mod tests {
         actions: u32,
     }
 
+
+    /// Un sous-menu ouvert se ferme quand la souris passe sur une autre entree
+    /// du meme menu (simple ou a sous-menu), comme les menus Windows ; il reste
+    /// ouvert tant qu'on va de son entree a lui.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn un_sous_menu_se_ferme_au_survol_d_une_autre_entree() {
+        use iced::Point;
+        use iced::mouse::{Button, Event as Souris};
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let accueil = w.add_screen("accueil");
+        accueil.add_panel(|_, p: &mut Panel<DocLecteur>, _| { p.add_text("vide"); });
+        accueil.add_menu(|_, m: &mut MenuBar<DocLecteur>, _| {
+            m.menu("Fichier")
+                .item("Planche des 4 vues", |_| {})
+                .submenu("Exporter la video", |s| s.item("MP4", |d: &mut DocLecteur| d.arrets += 1))
+                .submenu("Importer", |s| s.item("STL", |_| {}))
+                .item("Quitter", |_| {});
+        });
+        let mut m = Moteur::new(w, DocLecteur::default());
+        // Le centre de l'entree k du deroulant, et celui de la premiere entree d'un sous-menu de l'entree k.
+        let entree = |k: usize| Point::new(60.0, 36.0 + 32.0 * k as f32 + 16.0);
+        let sous = |k: usize| Point::new(4.0 + 230.0 + 60.0, 36.0 + 32.0 * k as f32 + 16.0);
+        let passer = |m: &mut Moteur<DocLecteur>, points: &[Point]| {
+            let evenements: Vec<_> = points.iter().map(|p| (*p, Souris::CursorMoved { position: *p })).collect();
+            for msg in souris(&*m, &evenements) {
+                let _ = m.mise_a_jour(msg);
+            }
+        };
+        let cliquer = |m: &mut Moteur<DocLecteur>, p: Point| {
+            for msg in souris(&*m, &[(p, Souris::CursorMoved { position: p }), (p, Souris::ButtonPressed(Button::Left)), (p, Souris::ButtonReleased(Button::Left))]) {
+                let _ = m.mise_a_jour(msg);
+            }
+        };
+        let _ = m.mise_a_jour(Msg::OpenMenu(0));
+        // De l'entree au sous-menu : il reste ouvert, son entree marche.
+        passer(&mut m, &[entree(0), entree(1)]);
+        cliquer(&mut m, sous(1));
+        assert_eq!(m.doc.arrets, 1, "le sous-menu ouvert au survol de son entree");
+        // Rouvert, puis la souris passe sur une entree simple : il se ferme ;
+        // un clic a sa place ne lance plus rien.
+        let _ = m.mise_a_jour(Msg::OpenMenu(0));
+        for autre in [0, 3] {
+            passer(&mut m, &[entree(1)]);
+            passer(&mut m, &[entree(1), entree(autre)]);
+            assert!(m.menu_ouvert.is_some());
+            cliquer(&mut m, sous(1));
+            assert_eq!(m.doc.arrets, 1, "survol de l'entree {autre} : le sous-menu s'est ferme");
+            let _ = m.mise_a_jour(Msg::OpenMenu(0));
+        }
+        // Et sur une autre entree a sous-menu : c'est le sien qui s'ouvre.
+        passer(&mut m, &[entree(1)]);
+        passer(&mut m, &[entree(1), entree(2)]);
+        cliquer(&mut m, sous(1));
+        assert_eq!(m.doc.arrets, 1, "le sous-menu d'Exporter s'est ferme");
+    }
     /// Les boutons-icones apres le dernier menu : a la suite, de la hauteur
     /// des titres ; un clic lance l'action (par `around_actions`), un bouton
     /// grise ne fait rien.

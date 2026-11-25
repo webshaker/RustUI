@@ -360,8 +360,10 @@ fn largeur_sous_menu<Message>(items: &[MenuItem<Message>]) -> f32 {
     items.iter().map(|c| largeur_texte(&c.label) + MARGES_ITEM).fold(LARGEUR_DEROULANT, f32::max)
 }
 
-/// Comme `menu_dropdown`, avec des sous-menus : survoler une entree qui en a
-/// un envoie `ouvrir_sous(k)` ; `sous` est l'entree dont le sous-menu est ouvert.
+/// Comme `menu_dropdown`, avec des sous-menus : survoler l'entree `k`, quelle
+/// qu'elle soit, envoie `ouvrir_sous(k)` ; `sous` est la derniere entree
+/// survolee, et seul le sous-menu d'une entree qui en a un s'affiche (passer
+/// sur une autre entree ferme donc le sous-menu ouvert, comme sous Windows).
 pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
     menus: &[Menu<Message>],
     ouvert: Option<usize>,
@@ -379,7 +381,9 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
         .enumerate()
         .map(|(k, item)| {
             if item.children.is_empty() {
-                return item_button(item, [8, 20]);
+                // Son survol ferme le sous-menu ouvert : `ouvrir_sous(k)` pour
+                // une entree sans sous-menu n'en montre aucun.
+                return mouse_area(item_button(item, [8, 20])).on_enter(ouvrir_sous(k)).into();
             }
             // Entree a sous-menu : active si une de ses entrees l'est, ouverte au survol.
             let actif = item.children.iter().any(|c| c.message.is_some());
