@@ -1155,6 +1155,10 @@ pub class View3d {
             if let Some(d) = &dimensions {
                 image.texte(6, t.saturating_sub(6 + 7 * echelle), d, echelle, [255, 255, 255, 255]);
             }
+            // Les etiquettes en dernier : par-dessus le nom de la case et les dimensions.
+            for (e, [x, y]) in super::places_des_etiquettes(&v, [t as f32, t as f32]) {
+                image.etiquette(&v.etiquettes[e], x, y, echelle as f32);
+            }
             planche.coller(&image, (k as u32 % 2) * t, (k as u32 / 2) * t);
         }
         let trait_ = [90, 90, 90, 255];
@@ -2535,6 +2539,47 @@ mod tests {
         assert_eq!(v.caption(), None, "un texte vide : pas de legende");
     }
 
+
+    /// `render_sheet` : dans chacune des quatre cases, les traits par-dessus
+    /// (pleins et pointilles, epais) et les etiquettes, projetes avec la
+    /// camera de la case.
+    #[test]
+    fn planche_avec_traits_et_etiquettes() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.55, 0.6, 0.7, 1.0], ..Default::default() });
+        let Ok(sans) = v.render_sheet(512) else {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        };
+        let jaune = [1.0, 0.85, 0.0, 1.0];
+        v.set_overlay_lines(vec![
+            OverlayLine { a: [-1.0, -1.0, 1.0], b: [1.0, 1.0, 1.0], color: jaune, width: 3.0, ..Default::default() },
+            OverlayLine { a: [-1.0, 1.0, -1.0], b: [1.0, -1.0, 1.0], color: jaune, width: 2.0, style: OverlayStyle::Dashed },
+        ]);
+        let ancre = [0.6, -0.6, 1.0];
+        v.set_overlay_labels(vec![OverlayLabel { position: ancre, text: "d1 = 15.2 mm".to_string(), ..Default::default() }]);
+        let avec = v.render_sheet(512).unwrap();
+        avec.save_png(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/planche_cotes.png")).unwrap();
+        let t = 256u32;
+        for case in 0..4u32 {
+            let (x0, y0) = ((case % 2) * t, (case / 2) * t);
+            let pixels = (y0..y0 + t).flat_map(|y| (x0..x0 + t).map(move |x| (x, y)));
+            let jaunes = pixels.clone().filter(|&(x, y)| {
+                let p = avec.pixel(x, y);
+                p[0] > 200 && p[1] > 170 && p[2] < 80
+            });
+            let jaunes = jaunes.count();
+            // L'etiquette : un fond sombre la ou il n'y en avait pas, et du texte clair dessus.
+            let fond = pixels.clone().filter(|&(x, y)| {
+                let (a, s) = (avec.pixel(x, y), sans.pixel(x, y));
+                let g = |p: [u8; 4]| (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+                g(a) + 30 < g(s)
+            });
+            let fond = fond.count();
+            assert!(jaunes > 40 && fond > 300, "case {case} : {jaunes} pixels jaunes, {fond} pixels du fond de l'etiquette");
+        }
+    }
     /// `set_overlay_labels` : une cote centree sur la projection de sa
     /// position, texte clair sur fond sombre arrondi, devant le modele, dans
     /// tous les styles de rendu ; rien pour une position derriere la camera ;
