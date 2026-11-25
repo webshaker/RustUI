@@ -60,8 +60,14 @@ fn filtres(f: &[(&str, &[&str])]) -> Vec<(String, Vec<String>)> {
 /// Fait choisir un fichier a ouvrir ; `then` le recoit (rien si l'on annule).
 /// `filters` : `[("Banc", &["banc"])]`.
 pub fn open_file<D: 'static>(title: &str, filters: &[(&str, &[&str])], then: impl Fn(&mut D, PathBuf) + 'static) {
+    open_file_in(title, filters, None, then);
+}
+
+/// `open_file`, le dialogue ouvert dans `folder` (`None` : celui que choisit
+/// le systeme, comme `open_file`).
+pub fn open_file_in<D: 'static>(title: &str, filters: &[(&str, &[&str])], folder: Option<PathBuf>, then: impl Fn(&mut D, PathBuf) + 'static) {
     let suite: Suite<D> = Box::new(then);
-    demander(Effet::Fichier { titre: title.into(), filtres: filtres(filters), choix: Choix::Ouvrir, dossier: None, suite: Box::new(suite) });
+    demander(Effet::Fichier { titre: title.into(), filtres: filtres(filters), choix: Choix::Ouvrir, dossier: folder, suite: Box::new(suite) });
 }
 
 /// Fait choisir ou enregistrer, avec un nom propose et un dossier de depart.
@@ -114,5 +120,21 @@ mod tests {
         let mut doc = vec![];
         suite(&mut doc, PathBuf::from("C:/stl/sortie"));
         assert_eq!(doc, [PathBuf::from("C:/stl/sortie")]);
+    }
+
+    #[test]
+    fn open_file_in_part_du_dossier_donne() {
+        prendre();
+        open_file_in("Ouvrir une piece", &[("STL", &["stl"])], Some(PathBuf::from("C:/pieces")), |d: &mut Vec<PathBuf>, p| d.push(p));
+        open_file("Ouvrir", &[("STL", &["stl"])], |d: &mut Vec<PathBuf>, p| d.push(p));
+        let effets = prendre();
+        let dossiers: Vec<_> = effets
+            .into_iter()
+            .map(|e| match e {
+                Effet::Fichier { choix: Choix::Ouvrir, dossier, filtres, .. } => (dossier, filtres.len()),
+                _ => panic!("pas une ouverture"),
+            })
+            .collect();
+        assert_eq!(dossiers, [(Some(PathBuf::from("C:/pieces")), 1), (None, 1)]);
     }
 }
