@@ -743,7 +743,7 @@ pub class View3d {
         self.style_axes = style;
     }
 
-    /// Avec les axes `SketchUp` : les lettres X, Y, Z (gris clair, 16 pixels)
+    /// Avec les axes `SketchUp` : les lettres X, Y, Z (15 pixels, sans fond, gris fonce sur un fond clair, gris clair sur un fond sombre)
     /// la ou chaque demi-axe positif sort de la vue, juste en deca du bord ;
     /// pres du point de fuite s'il est dans la vue ; aucune pour un axe vu de
     /// bout. Oui par defaut ; aussi dans `render` et `render_sheet`.
@@ -1110,14 +1110,16 @@ pub class View3d {
     }
 
     /// Les noms des axes infinis (`set_axis_labels`) sur une image rendue
-    /// hors fenetre, en lettres de 14 pixels ; rien en haut et en bas sur
-    /// `bandeaux` pixels.
+    /// hors fenetre, comme a l'ecran : police de l'interface, 15 pixels,
+    /// sans fond, gris fonce sur un fond clair et gris clair sur un fond
+    /// sombre ; rien en haut et en bas sur `bandeaux` pixels.
     fn ecrire_lettres(&self, image: &mut Image, bandeaux: f32) {
-        const E: u32 = 2;
-        let haut = (7 * E) as f32;
+        let haut = super::LETTRE_AXES;
+        let [r, g, b] = super::encre_des_lettres(self.fond_clair());
+        let color = [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0, 1.0];
         for (k, [x, y]) in super::places_des_lettres(self, [image.width as f32, image.height as f32], haut, bandeaux) {
-            let (x, y) = ((x - 2.5 * E as f32).max(0.0) as u32, (y - 3.5 * E as f32).max(0.0) as u32);
-            image.texte(x, y, ["X", "Y", "Z"][k], E, [215, 215, 220, 255]);
+            let lettre = OverlayLabel { text: ["X", "Y", "Z"][k].to_string(), color, background: None, size_px: haut, ..Default::default() };
+            image.etiquette(&lettre, x, y, 1.0);
         }
     }
 
@@ -1794,6 +1796,59 @@ mod tests {
         v.set_axis_labels(true);
         let planche = v.render_sheet(400).unwrap();
         planche.save_png(dossier.join("lettres_planche.png")).unwrap();
+    }
+
+    /// `render` ecrit les noms des axes comme l'ecran : sans pave noir, plus
+    /// sombres que le fond clair, plus clairs que le fond sombre.
+    #[test]
+    fn lettres_des_axes_hors_fenetre_comme_a_l_ecran() {
+        let mut v = View3d::new();
+        v.show_axes(true);
+        v.set_axes_style(AxesStyle::SketchUp);
+        v.set_view(StdView::Iso);
+        let (l, h) = (480u32, 360u32);
+        if v.render(64, 48, None).is_err() {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        }
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let gris = |p: [u8; 4]| (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+        for preset in [BackgroundPreset::LightGrey, BackgroundPreset::White, BackgroundPreset::Charcoal, BackgroundPreset::Black] {
+            v.set_background_preset(preset);
+            let clair = v.fond_clair();
+            v.set_axis_labels(false);
+            let sans = v.render(l, h, None).unwrap();
+            v.set_axis_labels(true);
+            let avec = v.render(l, h, None).unwrap();
+            avec.save_png(dossier.join(format!("lettres_hors_fenetre_{preset:?}.png"))).unwrap();
+            let places = super::super::places_des_lettres(&v, [l as f32, h as f32], super::super::LETTRE_AXES, 0.0);
+            assert_eq!(places.len(), 3, "{preset:?}");
+            for (k, [cx, cy]) in places {
+                // Autour de la lettre (une boite de 24 x 24) : les pixels qui changent.
+                let (mut encre, mut noirs) = (0, 0);
+                for y in (cy - 12.0).max(0.0) as u32..((cy + 12.0) as u32).min(h) {
+                    for x in (cx - 12.0).max(0.0) as u32..((cx + 12.0) as u32).min(l) {
+                        let (p, q) = (avec.pixel(x, y), sans.pixel(x, y));
+                        if p == q {
+                            continue;
+                        }
+                        if clair {
+                            assert!(gris(p) < gris(q), "{preset:?}, lettre {k} : plus sombre que le fond ({p:?} sur {q:?})");
+                            if gris(p) < 30 {
+                                noirs += 1;
+                            }
+                        } else {
+                            assert!(gris(p) > gris(q), "{preset:?}, lettre {k} : plus claire que le fond ({p:?} sur {q:?})");
+                        }
+                        if gris(p).abs_diff(gris(q)) > 60 {
+                            encre += 1;
+                        }
+                    }
+                }
+                assert!(encre > 12 && encre < 150, "{preset:?}, lettre {k} : {encre} pixels d'encre");
+                assert_eq!(noirs, 0, "{preset:?}, lettre {k} : pas de pave noir");
+            }
+        }
     }
 
     /// Une lettre suit la profondeur : cachee quand une piece pleine passe

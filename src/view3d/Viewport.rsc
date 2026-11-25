@@ -92,9 +92,6 @@ const SEUIL_DOUBLE: f32 = 6.0;
 #[cfg(feature = "view3d")]
 const ZOOM_PAR_PIXEL: f32 = 1.01;
 
-/// Hauteur des noms des axes dans le widget, en pixels logiques.
-#[cfg(feature = "view3d")]
-const LETTRE: f32 = 15.0;
 
 /// Les noms des axes infinis X, Y, Z, en texte droit (police de
 /// l'interface), par-dessus la vue ; sans evenement ni curseur.
@@ -126,15 +123,16 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
         use iced::advanced::Renderer as _;
         use iced::advanced::text::{self, Renderer as _};
         let b = layout.bounds();
-        let places = super::places_des_lettres(&self.vue, [b.width, b.height], LETTRE, 0.0);
-        let encre = if self.vue.fond_clair() { iced::Color::from_rgb8(55, 55, 65) } else { iced::Color::from_rgb8(215, 215, 220) };
+        let places = super::places_des_lettres(&self.vue, [b.width, b.height], super::LETTRE_AXES, 0.0);
+        let [r, g, b_] = super::encre_des_lettres(self.vue.fond_clair());
+        let encre = iced::Color::from_rgb8(r, g, b_);
         // Un calque a part : au-dessus du dessin du shader.
         renderer.with_layer(b, |renderer| {
             for (k, [x, y]) in places {
                 let t = text::Text {
                     content: ["X", "Y", "Z"][k].to_string(),
-                    bounds: iced::Size::new(LETTRE * 2.0, LETTRE * 2.0),
-                    size: iced::Pixels(LETTRE),
+                    bounds: iced::Size::new(super::LETTRE_AXES * 2.0, super::LETTRE_AXES * 2.0),
+                    size: iced::Pixels(super::LETTRE_AXES),
                     line_height: text::LineHeight::default(),
                     font: renderer.default_font(),
                     horizontal_alignment: iced::alignment::Horizontal::Center,

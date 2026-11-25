@@ -1707,6 +1707,18 @@ struct MorceauAxe {
     axe: usize,
 }
 
+/// Hauteur des noms des axes infinis (`set_axis_labels`), a l'ecran comme
+/// dans `render`, en pixels logiques.
+#[cfg(feature = "view3d")]
+pub(crate) const LETTRE_AXES: f32 = 15.0;
+
+/// L'encre des noms des axes, sans fond : gris fonce sur un fond clair, gris
+/// clair sur un fond sombre (`View3d::fond_clair`).
+#[cfg(feature = "view3d")]
+pub(crate) fn encre_des_lettres(clair: bool) -> [u8; 3] {
+    if clair { [55, 55, 65] } else { [215, 215, 220] }
+}
+
 /// Ou ecrire les noms des axes infinis X, Y, Z (`AxesStyle::SketchUp`),
 /// dans une vue de `taille` pixels : le centre de chaque lettre (0, 1, 2 :
 /// X, Y, Z), la ou le demi-axe positif sort de la vue, juste en deca du bord
