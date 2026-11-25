@@ -1,5 +1,5 @@
 //! Les icones des boutons de la barre de menus (lecteur : arret, lecture,
-//! pause), dessinees en rectangles plutot qu'en caracteres : U+23F8 (pause)
+//! pause, enregistrement), dessinees en rectangles plutot qu'en caracteres : U+23F8 (pause)
 //! manque a bien des polices, et un rectangle ne depend d'aucune. Sans
 //! l'option `canvas` : le triangle est une pile de tranches fines qui se
 //! chevauchent (meme couleur opaque, le chevauchement ne se voit pas).
@@ -22,6 +22,9 @@ pub enum MenuIcon {
     Play,
     /// Deux barres : mettre en pause.
     Pause,
+    /// Un disque plein : jouer et enregistrer (rouge ; rouge vif quand
+    /// `BarButton::active`, pendant l'enregistrement ; gris s'il est grise).
+    Record,
 }
 
 /// Largeur de l'icone avec ses marges.
@@ -61,6 +64,11 @@ pub(crate) class Icone {
                 MenuIcon::Stop => {
                     let c = 10.0;
                     rect(cx - c / 2.0, cy - c / 2.0, c, c, 1.5);
+                }
+                MenuIcon::Record => {
+                    // Meme diametre que la hauteur du triangle de Play.
+                    let d = 11.0;
+                    rect(cx - d / 2.0, cy - d / 2.0, d, d, d / 2.0);
                 }
                 MenuIcon::Pause => {
                     let (h, l, ecart) = (11.0, 3.5, 3.0);

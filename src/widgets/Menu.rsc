@@ -191,9 +191,12 @@ pub class BarButton<Message> {
     }
 }
 
+/// Le disque de `MenuIcon::Record` pendant l'enregistrement (`BarButton::active`) : rouge vif.
+const ROUGE_ENREGISTREMENT: Color = Color::from_rgb(1.0, 0.12, 0.12);
+
 /// Le bouton d'un `BarButton` : meme hauteur que les titres de menus.
 fn icon_button<'a, Message: Clone + 'a>(b: &BarButton<Message>) -> Element<'a, Message> {
-    let (actif, allume) = (b.message.is_some(), b.active);
+    let (actif, allume, icone) = (b.message.is_some(), b.active, b.icon);
     let mut bouton = button(Icone::new(b.icon)).padding([5, 6]).style(move |_theme, statut| {
         let fond = match statut {
             _ if allume => MENU_BG_OPEN,
@@ -206,6 +209,12 @@ fn icon_button<'a, Message: Clone + 'a>(b: &BarButton<Message>) -> Element<'a, M
             (_, true) => GREEN,
             (false, false) => TEXT_MUTED,
             (true, false) => Color::WHITE,
+        };
+        // Enregistrer : un disque rouge, rouge vif pendant l'enregistrement.
+        let encre = match (icone, actif, allume) {
+            (MenuIcon::Record, _, true) => ROUGE_ENREGISTREMENT,
+            (MenuIcon::Record, true, false) => RED,
+            _ => encre,
         };
         button::Style { background: Some(fond.into()), text_color: encre, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }
     });
@@ -475,5 +484,52 @@ mod tests {
     fn un_item_conditionnel_est_inerte_quand_la_condition_tombe() {
         assert!(MenuItem::when("Purger", false, Essai(0)).message.is_none());
         assert_eq!(MenuItem::when("Purger", true, Essai(0)).message, Some(Essai(0)));
+    }
+
+    /// `MenuIcon::Record` : un disque plein de la taille de Play ; gris s'il
+    /// est grise, rouge s'il est actif, rouge vif pendant l'enregistrement
+    /// (`active`). Lu au centre de chaque bouton de la barre rendue.
+    #[test]
+    fn le_bouton_d_enregistrement_est_un_disque_rouge() {
+        let menus = vec![Menu::new("Fichier", vec![])];
+        let boutons = vec![
+            BarButton::new(MenuIcon::Play, Essai(0)),
+            BarButton::when(MenuIcon::Record, false, Essai(1)),
+            BarButton::new(MenuIcon::Record, Essai(2)),
+            BarButton::new(MenuIcon::Record, Essai(3)).active(true),
+        ];
+        let barre = menu_bar_with_buttons(&menus, &boutons, None, Essai);
+        let racine = crate::testing::capture::layout_of(&barre, 400, 60);
+        let cases: Vec<iced::Rectangle> = racine.children()[0].children()[0].children().iter().map(|n| n.bounds()).collect();
+        // Fichier, l'espace, quatre boutons, tous de la meme taille.
+        assert_eq!(cases.len(), 6, "{cases:?}");
+        for c in &cases[3..] {
+            assert!((c.width - cases[2].width).abs() < 0.01 && (c.height - cases[2].height).abs() < 0.01, "{c:?} contre Play {:?}", cases[2]);
+        }
+        let image = crate::testing::capture::rendre(&barre, 400, 60);
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            image.save_png(std::path::Path::new(&d).join("barre_enregistrement.png")).unwrap();
+        }
+        let centre = |k: usize| {
+            let c = cases[k];
+            let p = image.pixel((c.x + c.width / 2.0) as u32, (c.y + c.height / 2.0) as u32).unwrap();
+            [p.red() as i32, p.green() as i32, p.blue() as i32]
+        };
+        // Le disque couvre aussi un point a 4 px du centre, dans toutes les directions.
+        let autour = |k: usize| {
+            let c = cases[k];
+            let (x, y) = (c.x + c.width / 2.0, c.y + c.height / 2.0);
+            [(4.0, 0.0), (-4.0, 0.0), (0.0, 4.0), (0.0, -4.0)].map(|(dx, dy)| {
+                let p = image.pixel((x + dx) as u32, (y + dy) as u32).unwrap();
+                [p.red() as i32, p.green() as i32, p.blue() as i32]
+            })
+        };
+        let [grise, rouge, vif] = [centre(3), centre(4), centre(5)];
+        assert!((grise[0] - grise[1]).abs() < 12 && (grise[1] - grise[2]).abs() < 12, "grise : gris {grise:?}");
+        assert!(rouge[0] > 200 && rouge[1] < 120 && rouge[2] < 120, "actif : rouge {rouge:?}");
+        assert!(vif[0] > 200 && vif[1] < rouge[1] && vif[2] < rouge[2], "enregistrement : plus vif {vif:?} que {rouge:?}");
+        for p in autour(4) {
+            assert_eq!(p, rouge, "un disque plein");
+        }
     }
 }
