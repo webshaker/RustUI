@@ -136,6 +136,32 @@ impl Default for OverlayLine {
     }
 }
 
+/// Une etiquette de texte ancree en 3D (`View3d::set_overlay_labels`) : une
+/// cote, un nom. Centree sur la projection de `position`, devant tout (pas de
+/// test de profondeur), a taille fixe a l'ecran ; cachee si `position` est
+/// derriere la camera. Hors coupe, non designable ; dans tous les styles de
+/// rendu, et dans `render`.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayLabel {
+    pub position: [f32; 3],
+    /// Le texte (une ou plusieurs lignes).
+    pub text: String,
+    /// La couleur du texte (blanc par defaut).
+    pub color: [f32; 4],
+    /// Un fond arrondi derriere le texte (noir a 60 % par defaut) ; `None` : sans fond.
+    pub background: Option<[f32; 4]>,
+    /// La taille du texte en pixels (13 par defaut), quel que soit le zoom.
+    pub size_px: f32,
+}
+
+#[cfg(feature = "view3d")]
+impl Default for OverlayLabel {
+    fn default() -> Self {
+        OverlayLabel { position: [0.0; 3], text: String::new(), color: [1.0, 1.0, 1.0, 1.0], background: Some([0.0, 0.0, 0.0, 0.6]), size_px: 13.0 }
+    }
+}
+
 /// Plan de coupe : ce qui est du cote de `normal` disparait. La matiere coupee
 /// se voit pleine : l'interieur (faces arriere) est peint en `cap_color`, ou
 /// dans la couleur du maillage assombrie si `None`. Suppose des maillages
@@ -532,6 +558,7 @@ pub class View3d {
     pub(crate) lignes: Arc<Vec<Line>>,
     pub(crate) reperes: Arc<Vec<Marker>>,
     pub(crate) dessus: Arc<Vec<OverlayLine>>,
+    pub(crate) etiquettes: Arc<Vec<OverlayLabel>>,
     pub(crate) axes: bool,
     pub(crate) style_axes: AxesStyle,
     pub(crate) lettres_axes: bool,
@@ -577,6 +604,7 @@ pub class View3d {
             lignes: Arc::new(vec![]),
             reperes: Arc::new(vec![]),
             dessus: Arc::new(vec![]),
+            etiquettes: Arc::new(vec![]),
             axes: false,
             style_axes: AxesStyle::Gizmo,
             lettres_axes: true,
@@ -685,6 +713,15 @@ pub class View3d {
     /// pointille la ou il les cache : `OverlayStyle`), remplacant les precedents.
     pub fn set_overlay_lines(&mut self, lines: Vec<OverlayLine>) {
         self.dessus = Arc::new(lines);
+    }
+
+    /// Des etiquettes de texte ancrees en 3D (`OverlayLabel`), remplacant les precedentes.
+    pub fn set_overlay_labels(&mut self, labels: Vec<OverlayLabel>) {
+        self.etiquettes = Arc::new(labels);
+    }
+
+    pub fn overlay_labels(&self) -> &[OverlayLabel] {
+        &self.etiquettes
     }
 
     /// Les reperes (poignees) a dessiner, remplacant les precedents.
@@ -1063,6 +1100,9 @@ pub class View3d {
         }
         let mut image = Gpu::hors_ecran(&v, width.max(1), height.max(1), echantillons.max(1))?;
         v.ecrire_lettres(&mut image, 0.0);
+        for (k, [x, y]) in super::places_des_etiquettes(&v, [image.width as f32, image.height as f32]) {
+            image.etiquette(&v.etiquettes[k], x, y, 1.0);
+        }
         if let Some(t) = &v.legende {
             image.legende(t, super::LEGENDE_COIN, super::LEGENDE_COIN, 1.0, v.fond_clair());
         }
@@ -2493,6 +2533,73 @@ mod tests {
         v.render_sheet(512).unwrap().save_png(dossier.join("legende_planche.png")).unwrap();
         v.set_caption(Some(String::new()));
         assert_eq!(v.caption(), None, "un texte vide : pas de legende");
+    }
+
+    /// `set_overlay_labels` : une cote centree sur la projection de sa
+    /// position, texte clair sur fond sombre arrondi, devant le modele, dans
+    /// tous les styles de rendu ; rien pour une position derriere la camera ;
+    /// le reste de l'image ne change pas.
+    #[test]
+    fn etiquettes_ancrees_en_3d() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.9, 0.35, 0.2, 1.0], ..Default::default() });
+        v.set_background_preset(BackgroundPreset::White);
+        v.set_view(StdView::Iso);
+        let Ok(_) = v.render(64, 48, None) else {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let (l, h) = (480u32, 360u32);
+        // Sur le coin du cube le plus proche (devant la piece), et une derriere l'oeil.
+        let derriere = Vec3::from(v.camera.oeil()) - v.camera.avant() * 5.0;
+        let cote = OverlayLabel { position: [0.0, 0.0, 0.0], text: "d1 = 15.2 mm".to_string(), ..Default::default() };
+        let cachee = OverlayLabel { position: derriere.into(), text: "derriere".to_string(), ..Default::default() };
+        v.set_overlay_labels(vec![cote.clone(), cachee]);
+        assert_eq!(v.overlay_labels().len(), 2);
+        let places = super::super::places_des_etiquettes(&v, [l as f32, h as f32]);
+        assert_eq!(places.len(), 1, "celle de derriere la camera n'est pas posee");
+        let [cx, cy] = places[0].1;
+        let (bl, bh) = super::super::taille_etiquette(&cote.text, cote.size_px);
+        assert!(bl > 60.0 && bl < 140.0 && bh > 15.0 && bh < 26.0, "boite {bl} x {bh}");
+        for style in [RenderStyle::Shaded, RenderStyle::Shadowed, RenderStyle::Sketch, RenderStyle::RayTraced] {
+            v.set_render_style(style);
+            v.set_overlay_labels(vec![]);
+            let sans = v.render_with_samples(l, h, None, 8).unwrap();
+            v.set_overlay_labels(vec![cote.clone()]);
+            let avec = v.render_with_samples(l, h, None, 8).unwrap();
+            avec.save_png(dossier.join(format!("etiquette_{style:?}.png"))).unwrap();
+            // Dans la boite : du fond sombre et du texte clair.
+            let (mut sombre, mut clair) = (0, 0);
+            for y in (cy - bh * 0.5 + 1.0) as u32..(cy + bh * 0.5 - 1.0) as u32 {
+                for x in (cx - bl * 0.5 + 1.0) as u32..(cx + bl * 0.5 - 1.0) as u32 {
+                    let p = avec.pixel(x, y);
+                    let g = (p[0] as u32 + p[1] as u32 + p[2] as u32) / 3;
+                    if g < 110 {
+                        sombre += 1;
+                    } else if g > 200 {
+                        clair += 1;
+                    }
+                }
+            }
+            let aire = (bl - 2.0) * (bh - 2.0);
+            assert!(sombre as f32 > 0.5 * aire && clair > 60, "{style:?} : {sombre} pixels sombres, {clair} clairs sur {aire}");
+            // Hors de la boite (un pixel de bord pour l'adoucissement), rien ne change.
+            let dehors = |x: u32, y: u32| (x as f32 - cx).abs() > bl * 0.5 + 1.0 || (y as f32 - cy).abs() > bh * 0.5 + 1.0;
+            let ailleurs = (0..h).flat_map(|y| (0..l).map(move |x| (x, y))).filter(|&(x, y)| dehors(x, y) && avec.pixel(x, y) != sans.pixel(x, y));
+            let ailleurs: Vec<_> = ailleurs.filter(|&(x, y)| (0..3).any(|i| (avec.pixel(x, y)[i] as i32 - sans.pixel(x, y)[i] as i32).abs() > 1)).collect();
+            assert!(ailleurs.is_empty(), "{style:?} : {} pixels changent hors de l'etiquette", ailleurs.len());
+        }
+        // Sans fond : le texte seul.
+        v.set_render_style(RenderStyle::Shaded);
+        v.set_overlay_labels(vec![OverlayLabel { background: None, color: [0.0, 0.0, 1.0, 1.0], ..cote }]);
+        let image = v.render(l, h, None).unwrap();
+        let bleus = (0..h).flat_map(|y| (0..l).map(move |x| (x, y))).filter(|&(x, y)| {
+            let p = image.pixel(x, y);
+            p[2] > 180 && p[0] < 90 && p[1] < 90
+        });
+        assert!(bleus.count() > 40);
     }
 
     /// La sphere de 250 000 triangles des mesures (rayon 2, posee sur z = 0).

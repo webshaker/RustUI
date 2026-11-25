@@ -1785,6 +1785,32 @@ pub(crate) fn places_des_lettres(vue: &View3d, taille: [f32; 2], haut: f32, band
     places
 }
 
+/// Ou poser les etiquettes (`View3d::set_overlay_labels`) dans une vue de
+/// `taille` pixels : le centre de chacune (son rang dans la liste), la
+/// projection de sa position ; aucune pour une position derriere la camera
+/// (en perspective) ou non finie.
+#[cfg(feature = "view3d")]
+pub(crate) fn places_des_etiquettes(vue: &View3d, taille: [f32; 2]) -> Vec<(usize, [f32; 2])> {
+    if vue.etiquettes.is_empty() {
+        return vec![];
+    }
+    let (l, h) = (taille[0].max(1.0), taille[1].max(1.0));
+    let (centre, rayon) = vue.sphere();
+    let vue_proj = vue.camera.projection(l / h, centre, rayon) * vue.camera.vue();
+    let mut places = vec![];
+    for (k, e) in vue.etiquettes.iter().enumerate() {
+        let c = vue_proj * Vec3::from(e.position).extend(1.0);
+        if c.w.partial_cmp(&1e-9) != Some(std::cmp::Ordering::Greater) {
+            continue;
+        }
+        let p = [(c.x / c.w + 1.0) * 0.5 * l, (1.0 - c.y / c.w) * 0.5 * h];
+        if p[0].is_finite() && p[1].is_finite() {
+            places.push((k, p));
+        }
+    }
+    places
+}
+
 /// Les trois axes, droites infinies, decoupes par les plans de la camera :
 /// entre les plans, la profondeur vraie (caches par le modele) ; au-dela du
 /// lointain, jusque presque au point de fuite, au fond ; en deca du proche

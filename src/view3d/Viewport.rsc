@@ -148,6 +148,68 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
     }
 }
 
+/// Les etiquettes (`View3d::set_overlay_labels`), du texte par-dessus la vue,
+/// chacune centree sur la projection de sa position ; sans evenement ni curseur.
+#[cfg(feature = "view3d")]
+pub(crate) struct Etiquettes {
+    pub(crate) vue: View3d,
+}
+
+#[cfg(feature = "view3d")]
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Etiquettes {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::text::{self, Renderer as _};
+        let b = layout.bounds();
+        let places = super::places_des_etiquettes(&self.vue, [b.width, b.height]);
+        let couleur = |c: [f32; 4]| iced::Color::from_rgba(c[0], c[1], c[2], c[3]);
+        // Un calque a part : au-dessus du dessin du shader.
+        renderer.with_layer(b, |renderer| {
+            for (k, [x, y]) in places {
+                let e = &self.vue.etiquettes[k];
+                let (l, h) = super::taille_etiquette(&e.text, e.size_px);
+                let centre = Point::new(b.x + x, b.y + y);
+                if let Some(f) = e.background {
+                    let r = Rectangle { x: centre.x - l * 0.5, y: centre.y - h * 0.5, width: l, height: h };
+                    renderer.fill_quad(
+                        iced::advanced::renderer::Quad { bounds: r, border: iced::Border { radius: super::ETIQUETTE_COIN.into(), ..Default::default() }, ..Default::default() },
+                        iced::Background::Color(couleur(f)),
+                    );
+                }
+                let t = text::Text {
+                    content: e.text.clone(),
+                    bounds: iced::Size::new(l, h),
+                    size: iced::Pixels(e.size_px.max(1.0)),
+                    line_height: text::LineHeight::Relative(super::ETIQUETTE_LIGNE),
+                    font: renderer.default_font(),
+                    horizontal_alignment: iced::alignment::Horizontal::Center,
+                    vertical_alignment: iced::alignment::Vertical::Center,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                };
+                renderer.fill_text(t, centre, couleur(e.color), *viewport);
+            }
+        });
+    }
+}
+
 /// La legende (`View3d::set_caption`) en haut a gauche, comme `render` ;
 /// sans evenement ni curseur.
 #[cfg(feature = "view3d")]
@@ -576,6 +638,9 @@ pub(crate) class Programme {
         let mut calques = vec![dessin];
         if vue.axes && vue.style_axes == super::AxesStyle::SketchUp && vue.lettres_axes {
             calques.push(Element::new(Lettres { vue: vue.clone() }));
+        }
+        if !vue.etiquettes.is_empty() {
+            calques.push(Element::new(Etiquettes { vue: vue.clone() }));
         }
         if vue.legende.is_some() {
             calques.push(Element::new(Legende { vue: vue.clone() }));

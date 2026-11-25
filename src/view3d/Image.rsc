@@ -101,6 +101,45 @@ pub class Image {
         });
     }
 
+    /// Une etiquette (`View3d::set_overlay_labels`) centree en (`cx`, `cy`) :
+    /// la police de l'interface, `echelle` pixels par pixel logique, sur son
+    /// fond arrondi s'il en a un.
+    pub(crate) fn etiquette(&mut self, e: &super::OverlayLabel, cx: f32, cy: f32, echelle: f32) {
+        use iced_graphics::text::cosmic_text as ct;
+        let octet = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let mut verrou = iced_graphics::text::font_system().write().expect("view3d : police");
+        let fs = verrou.raw();
+        let (tampon, l, h) = tampon_etiquette(&e.text, e.size_px, echelle, fs);
+        let (x, y) = (cx - l * 0.5, cy - h * 0.5);
+        if let Some(f) = e.background {
+            // Le rectangle arrondi, ses bords adoucis (couverture d'un demi-pixel).
+            let r = (ETIQUETTE_COIN * echelle).min(l * 0.5).min(h * 0.5);
+            let (mx, my) = (cx, cy);
+            let (dx0, dy0) = (l * 0.5 - r, h * 0.5 - r);
+            for j in y.floor() as i32..(y + h).ceil() as i32 {
+                for i in x.floor() as i32..(x + l).ceil() as i32 {
+                    let (px, py) = (i as f32 + 0.5 - mx, j as f32 + 0.5 - my);
+                    let (qx, qy) = (px.abs() - dx0, py.abs() - dy0);
+                    let d = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - r;
+                    let couverture = (0.5 - d).clamp(0.0, 1.0);
+                    if couverture > 0.0 {
+                        self.melanger(i, j, [octet(f[0]), octet(f[1]), octet(f[2]), octet(f[3] * couverture)]);
+                    }
+                }
+            }
+        }
+        let mut cache = ct::SwashCache::new();
+        let (ox, oy) = ((x + ETIQUETTE_MARGE_X * echelle).round() as i32, (y + ETIQUETTE_MARGE_Y * echelle).round() as i32);
+        let c = e.color;
+        tampon.draw(fs, &mut cache, ct::Color::rgba(octet(c[0]), octet(c[1]), octet(c[2]), octet(c[3])), |gx, gy, gl, gh, c| {
+            for j in 0..gh as i32 {
+                for i in 0..gl as i32 {
+                    self.melanger(ox + gx + i, oy + gy + j, [c.r(), c.g(), c.b(), c.a()]);
+                }
+            }
+        });
+    }
+
     /// Ecrit `texte` (majuscules, chiffres, `. - + =`), agrandi `echelle` fois,
     /// sur un bandeau sombre pour rester lisible sur n'importe quel fond.
     pub(crate) fn texte(&mut self, x: u32, y: u32, texte: &str, echelle: u32, c: [u8; 4]) {
@@ -204,5 +243,44 @@ fn tampon_legende(texte: &str, echelle: f32, fs: &mut iced_graphics::text::cosmi
 pub(crate) fn taille_legende(texte: &str) -> (f32, f32) {
     let mut verrou = iced_graphics::text::font_system().write().expect("view3d : police");
     let (_, l, h) = tampon_legende(texte, 1.0, verrou.raw());
+    (l, h)
+}
+
+/// Une etiquette (`View3d::set_overlay_labels`) : marges interieures,
+/// rayon des coins (pixels logiques), interligne (en tailles de texte).
+#[cfg(feature = "view3d")]
+pub(crate) const ETIQUETTE_MARGE_X: f32 = 5.0;
+#[cfg(feature = "view3d")]
+pub(crate) const ETIQUETTE_MARGE_Y: f32 = 2.0;
+#[cfg(feature = "view3d")]
+pub(crate) const ETIQUETTE_COIN: f32 = 4.0;
+#[cfg(feature = "view3d")]
+pub(crate) const ETIQUETTE_LIGNE: f32 = 1.3;
+
+/// Une etiquette mise en page a `echelle` pixels par pixel logique (police
+/// de l'interface, `taille` pixels logiques), et la taille de sa boite,
+/// marges comprises.
+#[cfg(feature = "view3d")]
+fn tampon_etiquette(texte: &str, taille: f32, echelle: f32, fs: &mut iced_graphics::text::cosmic_text::FontSystem) -> (iced_graphics::text::cosmic_text::Buffer, f32, f32) {
+    use iced_graphics::text::cosmic_text as ct;
+    let taille = taille.max(1.0);
+    let ligne = taille * ETIQUETTE_LIGNE * echelle;
+    let mut b = ct::Buffer::new(fs, ct::Metrics::new(taille * echelle, ligne));
+    b.set_size(fs, None, None);
+    b.set_text(fs, texte, ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced);
+    b.shape_until_scroll(fs, false);
+    let (mut l, mut n) = (0.0f32, 0);
+    for run in b.layout_runs() {
+        l = l.max(run.line_w);
+        n += 1;
+    }
+    (b, l.ceil() + 2.0 * ETIQUETTE_MARGE_X * echelle, n.max(1) as f32 * ligne + 2.0 * ETIQUETTE_MARGE_Y * echelle)
+}
+
+/// La taille de la boite d'une etiquette (pixels logiques, marges comprises).
+#[cfg(feature = "view3d")]
+pub(crate) fn taille_etiquette(texte: &str, taille: f32) -> (f32, f32) {
+    let mut verrou = iced_graphics::text::font_system().write().expect("view3d : police");
+    let (_, l, h) = tampon_etiquette(texte, taille, 1.0, verrou.raw());
     (l, h)
 }
