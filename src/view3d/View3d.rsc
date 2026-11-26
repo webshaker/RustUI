@@ -939,8 +939,8 @@ pub class View3d {
     }
 
     /// Un texte centre en haut de la vue (annotation, sous-titre en haut),
-    /// `None` ou vide : rien. Police de l'interface a 4 % de la hauteur de la
-    /// vue (18 px au moins), a 4 % de la hauteur du haut ; a la ligne aux
+    /// `None` ou vide : rien. Police de l'interface a 4 % du plus petit cote de la
+    /// vue (18 px au moins ; 43 px en 1080 x 1920 comme en 1920 x 1080), a autant du haut ; a la ligne aux
     /// mots au-dela de 80 % de la largeur, `\n` force une ligne ; lignes
     /// centrees, sur un fond translucide arrondi clair ou sombre selon le
     /// fond de la vue (comme `set_caption`, qui reste a part). Sans evenement
@@ -2748,7 +2748,7 @@ mod tests {
         assert_eq!(v.ground_height(), 0.0);
     }
 
-    /// `set_banner` dans `render` : centree en haut (4 % de la hauteur), a la
+    /// `set_banner` dans `render` : centree en haut (4 % du plus petit cote), a la
     /// ligne au-dela de 80 % de la largeur, la taille suit l'image (portrait
     /// 1080 x 1920 compris) ; encre claire sur fond sombre, sombre sur fond
     /// clair ; le reste de l'image ne change pas ; la legende reste a part.
@@ -2812,8 +2812,9 @@ mod tests {
             let clair = v.fond_clair();
             assert!(encre > 200 && (sens < 0) == clair, "{nom} : {encre} pixels d'encre, sens {sens}, fond clair {clair}");
         }
-        // Le 1080 x 1920 : le texte a 4 % de 1920 = 77 px.
-        assert!((super::super::place_banniere(1080.0, 1920.0).taille - 76.8).abs() < 0.01);
+        // Le plus petit cote : 43 px en portrait 1080 x 1920 comme en paysage.
+        assert!((super::super::place_banniere(1080.0, 1920.0).taille - 43.2).abs() < 0.01 && (super::super::place_banniere(1920.0, 1080.0).taille - 43.2).abs() < 0.01);
+        assert_eq!(super::super::place_banniere(1080.0, 1920.0).haut, super::super::place_banniere(1080.0, 1920.0).taille);
         assert_eq!(super::super::place_banniere(400.0, 200.0).taille, 18.0, "18 px au moins");
         v.set_banner(Some("  ".to_string()));
         assert_eq!(v.banner(), None);

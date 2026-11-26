@@ -326,8 +326,8 @@ pub(crate) fn taille_etiquette(texte: &str, taille: f32) -> (f32, f32) {
 }
 
 /// La banniere (`View3d::set_banner`) dans une vue de `l` x `h` pixels
-/// logiques : taille du texte (4 % de la hauteur, 18 au moins), marge au
-/// haut de la vue (4 % de la hauteur), largeur ou le texte passe a la ligne
+/// logiques : taille du texte et marge au haut de la vue (4 % du plus petit
+/// cote, 18 au moins : 43 en 1080 x 1920 comme en 1920 x 1080), largeur ou le texte passe a la ligne
 /// (80 % de la vue), marges interieures, rayon des coins.
 #[cfg(feature = "view3d")]
 pub(crate) struct PlaceBanniere {
@@ -342,8 +342,9 @@ pub(crate) struct PlaceBanniere {
 
 #[cfg(feature = "view3d")]
 pub(crate) fn place_banniere(l: f32, h: f32) -> PlaceBanniere {
-    let taille = (0.04 * h).max(18.0);
-    PlaceBanniere { taille, ligne: taille * 1.3, haut: 0.04 * h, largeur_max: (0.8 * l).max(taille * 4.0), marge_x: taille * 0.6, marge_y: taille * 0.3, coin: taille * 0.35 }
+    let cote = l.min(h);
+    let taille = (0.04 * cote).max(18.0);
+    PlaceBanniere { taille, ligne: taille * 1.3, haut: (0.04 * cote).max(18.0), largeur_max: (0.8 * l).max(taille * 4.0), marge_x: taille * 0.6, marge_y: taille * 0.3, coin: taille * 0.35 }
 }
 
 /// La banniere mise en page (police de l'interface, lignes centrees dans
