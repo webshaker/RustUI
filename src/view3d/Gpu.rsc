@@ -38,6 +38,11 @@ pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 #[cfg(feature = "view3d")]
 const LIMITE: usize = 128 << 20;
 
+/// Les preparations d'avance de pieces cachees (`View3d::set_preload`) en
+/// cours a la fois, par vue (faces et aretes ensemble ; arbres du rendu a part).
+#[cfg(feature = "view3d")]
+pub(crate) const PRECHARGES: usize = 3;
+
 /// Format des images hors fenetre.
 #[cfg(feature = "view3d")]
 const FORMAT_IMAGE: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -738,6 +743,49 @@ pub(crate) class Gpu {
                 }
             }
         }
+        // Les pieces cachees a preparer d'avance (`set_preload`) : apres les
+        // visibles (aucun travail d'une piece visible en cours), quelques-unes
+        // a la fois (une piece qui se montre n'attend pas derriere toutes) ;
+        // aretes comprises, qu'elle en montre ou non une fois visible. Celles
+        // qui attendent leur tour comptent dans `vue.preparations` : la vue
+        // se redessine jusqu'a ce qu'elles soient pretes.
+        let mut attente = 0;
+        if !ici {
+            let visible = |k: &(u64, MeshId)| k.0 == vue.id && vue.maillages.get(&k.1).is_some_and(|m| m.instance.style != Style::Hidden);
+            let cachee = |k: &(u64, MeshId)| k.0 == vue.id && vue.maillages.get(&k.1).is_some_and(|m| m.instance.style == Style::Hidden);
+            let libre = self.atelier_faces.en_cours(visible) + self.atelier_aretes.en_cours(visible) == 0;
+            let mut place = PRECHARGES.saturating_sub(self.atelier_faces.en_cours(cachee) + self.atelier_aretes.en_cours(cachee));
+            for (id, m) in vue.maillages.iter().filter(|(_, m)| m.precharger && m.instance.style == Style::Hidden) {
+                let k = (vue.id, *id);
+                if self.maillages.get(&k).is_none_or(|g| g.version != m.version) {
+                    let lance = self.atelier_faces.en_cours(|c| *c == k) > 0;
+                    if !lance && (!libre || place == 0) {
+                        attente += 1;
+                        continue;
+                    }
+                    place -= usize::from(!lance);
+                    let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
+                    if let Some(cpu) = self.atelier_faces.obtenir(k, m.version, false, move || MaillageGpu::calculer(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs)) {
+                        self.maillages.insert(k, MaillageGpu::charger(device, cpu));
+                    }
+                }
+                let Some(g) = self.maillages.get_mut(&k) else { continue };
+                g.vu = image;
+                if g.version != m.version || g.aretes.is_some() {
+                    continue;
+                }
+                let lance = self.atelier_aretes.en_cours(|c| *c == k) > 0;
+                if !lance && (!libre || place == 0) {
+                    attente += 1;
+                    continue;
+                }
+                place -= usize::from(!lance);
+                let geometrie = m.geometrie.clone();
+                if let Some(a) = self.atelier_aretes.obtenir(k, m.version, false, move || Aretes::calculer(&geometrie)) {
+                    g.aretes = Some(Aretes::charger(device, a));
+                }
+            }
+        }
         // Les travaux des pieces retirees de la vue : oublies.
         self.atelier_faces.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
         self.atelier_aretes.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
@@ -753,8 +801,13 @@ pub(crate) class Gpu {
                     false
                 }
             };
+        if vue.style_rendu != super::RenderStyle::RayTraced
+            && let Some(t) = &mut self.traceur
+        {
+            t.sans_attente(vue.id);
+        }
         let de_la_vue = |k: &(u64, MeshId)| k.0 == vue.id;
-        let en_cours = self.atelier_faces.en_cours(de_la_vue) + self.atelier_aretes.en_cours(de_la_vue) + self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id));
+        let en_cours = attente + self.atelier_faces.en_cours(de_la_vue) + self.atelier_aretes.en_cours(de_la_vue) + self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id));
         // Hors fenetre (tout est fait sur place), rien a publier : le compteur
         // est partage avec la vue a l'ecran.
         if !self.hors_ecran {
@@ -2156,7 +2209,7 @@ fn passe_chargee<'e>(encodeur: &'e mut wgpu::CommandEncoder, nom: &str, cible: &
 #[cfg(all(test, feature = "view3d"))]
 mod preparation_differee {
     use super::*;
-    use crate::view3d::{Instance, MeshData, RenderStyle};
+    use crate::view3d::{Instance, MeshData, MeshId, RenderStyle};
 
     /// Une grille de `n` x `n` x 2 triangles.
     fn grille(n: u32) -> MeshData {
@@ -2246,6 +2299,99 @@ mod preparation_differee {
             assert_eq!(gpu.maillages[&k].version, seconde);
             if style == RenderStyle::RayTraced {
                 assert_eq!(traceur(&gpu), Some(seconde));
+            }
+        }
+    }
+
+    /// `set_preload` : une piece cachee se prepare d'avance, apres les
+    /// visibles et quelques-unes a la fois (faces, aretes, arbre du rendu) ;
+    /// montree ensuite, elle est la des la premiere image, sans travail. Une
+    /// piece cachee sans `set_preload` ne se prepare pas.
+    #[test]
+    fn une_piece_cachee_se_prepare_d_avance() {
+        use crate::view3d::Style;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+        let Some(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
+            eprintln!("pas de GPU, test saute");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default() }, None)).unwrap();
+        let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+        let (l, h) = (160u32, 120u32);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: l, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT_IMAGE,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let cible = texture.create_view(&Default::default());
+        gpu.profondeur(&device, l, h);
+        let place = [0.0, 0.0, l as f32, h as f32];
+        let image = |gpu: &mut Gpu, v: &View3d| {
+            gpu.preparer(&device, &queue, v, 1, place, 1.0);
+            let mut e = device.create_command_encoder(&Default::default());
+            gpu.passe(&mut e, &cible, 1, [0, 0, l, h], Some(wgpu::Color::BLACK));
+            queue.submit([e.finish()]);
+            device.poll(wgpu::Maintain::Wait);
+        };
+        let en_cours = |v: &View3d| v.preparations.load(std::sync::atomic::Ordering::Relaxed);
+        for style in [RenderStyle::Shaded, RenderStyle::RayTraced] {
+            let mut v = View3d::new();
+            v.set_render_style(style);
+            let visible = v.add_mesh(grille(300));
+            let cachees: Vec<MeshId> = (0..8)
+                .map(|n| {
+                    let id = v.add_mesh(grille(150 + n));
+                    v.set_instance(id, Instance { style: Style::Hidden, ..Default::default() });
+                    v.set_preload(id, true);
+                    id
+                })
+                .collect();
+            assert!(v.preload(cachees[0]));
+            let oubliee = v.add_mesh(grille(100));
+            v.set_instance(oubliee, Instance { style: Style::Hidden, ..Default::default() });
+            assert!(!v.preload(oubliee));
+            let vid = v.id;
+            let k = |id: MeshId| (vid, id);
+            let cachee = |c: &(u64, MeshId)| cachees.iter().any(|id| k(*id) == *c);
+            let preparees = |gpu: &Gpu| {
+                let faces = gpu.atelier_faces.en_cours(cachee) + gpu.atelier_aretes.en_cours(cachee);
+                let arbres = gpu.traceur.as_ref().map_or(0, |t| t.en_construction(cachee));
+                (faces, arbres)
+            };
+            // La premiere image : la piece visible d'abord, aucune cachee lancee.
+            image(&mut gpu, &v);
+            assert_eq!(preparees(&gpu), (0, 0), "{style:?} : les visibles d'abord");
+            // Puis toutes, quelques-unes a la fois.
+            let mut n = 0;
+            while en_cours(&v) > 0 {
+                n += 1;
+                assert!(n < 20_000, "{style:?} : preparations jamais finies");
+                image(&mut gpu, &v);
+                let (faces, arbres) = preparees(&gpu);
+                assert!(faces <= PRECHARGES && arbres <= PRECHARGES, "{style:?} : {faces} + {arbres} a la fois");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(gpu.maillages.contains_key(&k(visible)));
+            for id in &cachees {
+                let g = &gpu.maillages[&k(*id)];
+                assert!(g.version == v.maillages[id].version && g.aretes.is_some(), "{style:?} : cachee preparee, aretes comprises");
+                if style == RenderStyle::RayTraced {
+                    assert_eq!(gpu.traceur.as_ref().and_then(|t| t.version_preparee(k(*id))), Some(v.maillages[id].version));
+                }
+            }
+            assert!(!gpu.maillages.contains_key(&k(oubliee)), "{style:?} : sans set_preload, rien");
+            // Montree : la des la premiere image, sans travail.
+            v.set_instance(cachees[3], Instance { edges: true, ..Default::default() });
+            image(&mut gpu, &v);
+            assert_eq!(en_cours(&v), 0, "{style:?} : rien a preparer en la montrant");
+            if style == RenderStyle::RayTraced {
+                let t = gpu.traceur.as_ref().unwrap();
+                assert!(t.version_preparee(k(cachees[3])).is_some());
             }
         }
     }

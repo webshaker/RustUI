@@ -529,6 +529,8 @@ pub(crate) struct Maillage {
     pub(crate) instance: Instance,
     pub(crate) materiau: Material,
     pub(crate) etiquette: u64,
+    /// Preparee meme cachee (`set_preload`).
+    pub(crate) precharger: bool,
 }
 
 #[cfg(feature = "view3d")]
@@ -645,7 +647,7 @@ pub class View3d {
             instance.color = [1.0; 4];
         }
         let (geometrie, couleurs) = Self::verifier(data);
-        self.maillages.insert(id, Maillage { geometrie, couleurs, version: version(), version_couleurs: version(), instance, materiau: Material::default(), etiquette: 0 });
+        self.maillages.insert(id, Maillage { geometrie, couleurs, version: version(), version_couleurs: version(), instance, materiau: Material::default(), etiquette: 0, precharger: false });
         id
     }
 
@@ -847,6 +849,23 @@ pub class View3d {
 
     pub fn instance_material(&self, id: MeshId) -> Option<Material> {
         self.maillages.get(&id).map(|m| m.materiau)
+    }
+
+    /// Prepare la piece `id` meme cachee (`Style::Hidden`) : ses sommets, ses
+    /// aretes (si son instance en montre), son arbre du rendu `RayTraced`
+    /// (si c'est le style de la vue) se calculent en tache de fond, apres
+    /// ceux des pieces visibles, et sont envoyes au GPU ; la montrer ensuite
+    /// ne la fait pas manquer une image. Pour les pieces qu'on montrera au fil
+    /// du temps (animation, resultat d'une operation). Non par defaut : une
+    /// piece cachee ne coute rien.
+    pub fn set_preload(&mut self, id: MeshId, on: bool) {
+        if let Some(m) = self.maillages.get_mut(&id) {
+            m.precharger = on;
+        }
+    }
+
+    pub fn preload(&self, id: MeshId) -> bool {
+        self.maillages.get(&id).is_some_and(|m| m.precharger)
     }
 
     /// Rendu `RayTraced` : les echantillons par pixel ou l'image s'arrete de
@@ -2653,7 +2672,7 @@ mod tests {
         let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
         let (l, h) = (480u32, 360u32);
         // Sur le coin du cube le plus proche (devant la piece), et une derriere l'oeil.
-        let derriere = Vec3::from(v.camera.oeil()) - v.camera.avant() * 5.0;
+        let derriere = v.camera.oeil() - v.camera.avant() * 5.0;
         let cote = OverlayLabel { position: [0.0, 0.0, 0.0], text: "d1 = 15.2 mm".to_string(), ..Default::default() };
         let cachee = OverlayLabel { position: derriere.into(), text: "derriere".to_string(), ..Default::default() };
         v.set_overlay_labels(vec![cote.clone(), cachee]);

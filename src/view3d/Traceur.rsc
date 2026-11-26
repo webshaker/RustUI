@@ -205,6 +205,8 @@ pub(crate) class Traceur {
     maillages: HashMap<(u64, MeshId), MaillageRt>,
     /// Les arbres en construction hors du fil de l'interface.
     atelier: super::Atelier<(u64, MeshId), MaillageRt>,
+    /// Par vue : les pieces cachees a preparer d'avance qui attendent leur tour.
+    attentes: HashMap<u64, usize>,
     vues: HashMap<u64, VueRt>,
     image: u64,
     limite: u64,
@@ -265,6 +267,7 @@ pub(crate) class Traceur {
             disposition_affichage,
             maillages: HashMap::new(),
             atelier: super::Atelier::new(),
+            attentes: HashMap::new(),
             vues: HashMap::new(),
             image: 0,
             limite: limites.max_storage_buffer_binding_size as u64,
@@ -313,6 +316,33 @@ pub(crate) class Traceur {
             }
             r.vu = image;
         }
+        // Les pieces cachees a preparer d'avance (`View3d::set_preload`),
+        // pleines et opaques une fois montrees : apres les tracees, quelques-unes a la fois.
+        let mut attente = 0;
+        if !hors_ecran {
+            let tracee = |k: &(u64, MeshId)| k.0 == vue.id && vue.maillages.get(&k.1).is_some_and(|m| m.instance.style != Style::Hidden);
+            let libre = self.atelier.en_cours(tracee) == 0;
+            let mut place = super::PRECHARGES.saturating_sub(self.atelier.en_cours(|k| k.0 == vue.id) - self.atelier.en_cours(tracee));
+            for (id, m) in vue.maillages.iter().filter(|(_, m)| m.precharger && m.instance.style == Style::Hidden && m.instance.color[3] >= 0.999 && !m.geometrie.indices.is_empty()) {
+                let k = (vue.id, *id);
+                if self.maillages.get(&k).is_none_or(|r| r.version != m.version) {
+                    let lance = self.atelier.en_cours(|c| *c == k) > 0;
+                    if !lance && (!libre || place == 0) {
+                        attente += 1;
+                        continue;
+                    }
+                    place -= usize::from(!lance);
+                    let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
+                    if let Some(r) = self.atelier.obtenir(k, m.version, false, move || Self::maillage(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs)) {
+                        self.maillages.insert(k, r);
+                    }
+                }
+                if let Some(r) = self.maillages.get_mut(&k) {
+                    r.vu = image;
+                }
+            }
+        }
+        self.attentes.insert(vue.id, attente);
         self.atelier.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
         // Les pieces tracees a cette image : celles dont un arbre est pret
         // (de cette version ou d'une ancienne).
@@ -602,9 +632,20 @@ pub(crate) class Traceur {
         self.maillages.get(&k).map(|r| r.version)
     }
 
+    /// Tests : les arbres en construction dont la piece plait a `filtre`.
+    #[cfg(test)]
+    pub(crate) fn en_construction(&self, filtre: impl Fn(&(u64, MeshId)) -> bool) -> usize {
+        self.atelier.en_cours(filtre)
+    }
+
     /// Les arbres de la vue `vue` encore en construction.
     pub(crate) fn en_preparation(&self, vue: u64) -> usize {
-        self.atelier.en_cours(|k| k.0 == vue)
+        self.atelier.en_cours(|k| k.0 == vue) + self.attentes.get(&vue).copied().unwrap_or(0)
+    }
+
+    /// La vue `vue` n'est plus tracee : ses pieces cachees n'attendent plus.
+    pub(crate) fn sans_attente(&mut self, vue: u64) {
+        self.attentes.remove(&vue);
     }
 
     /// Hors fenetre : `k` echantillons de plus au prochain `lancer` (0 : aucun,
