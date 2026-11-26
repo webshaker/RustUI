@@ -583,6 +583,8 @@ pub class View3d {
     pub(crate) rt_gestes: bool,
     /// Le texte en haut a gauche (`set_caption`).
     pub(crate) legende: Option<String>,
+    /// Le texte centre en haut (`set_banner`).
+    pub(crate) banniere: Option<String>,
     /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
     /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
     pub(crate) rt_compteur: Arc<AtomicU32>,
@@ -626,6 +628,7 @@ pub class View3d {
             debruiteur: true,
             rt_gestes: false,
             legende: None,
+            banniere: None,
             rt_compteur: Arc::new(AtomicU32::new(0)),
             preparations: Arc::new(AtomicU32::new(0)),
             survol: true,
@@ -935,6 +938,22 @@ pub class View3d {
         self.legende.as_deref()
     }
 
+    /// Un texte centre en haut de la vue (annotation, sous-titre en haut),
+    /// `None` ou vide : rien. Police de l'interface a 4 % de la hauteur de la
+    /// vue (18 px au moins), a 4 % de la hauteur du haut ; a la ligne aux
+    /// mots au-dela de 80 % de la largeur, `\n` force une ligne ; lignes
+    /// centrees, sur un fond translucide arrondi clair ou sombre selon le
+    /// fond de la vue (comme `set_caption`, qui reste a part). Sans evenement
+    /// ni curseur (les clics passent au travers). Dans tous les styles, et
+    /// dans `render` et `render_with_samples` (tailles selon l'image).
+    pub fn set_banner(&mut self, text: Option<String>) {
+        self.banniere = text.filter(|t| !t.trim().is_empty());
+    }
+
+    pub fn banner(&self) -> Option<&str> {
+        self.banniere.as_deref()
+    }
+
     /// Rendu `RayTraced` : les echantillons par pixel deja accumules a l'ecran
     /// (0 pendant un geste, sauf avec `set_raytrace_during_gestures`).
     pub fn raytrace_progress(&self) -> u32 {
@@ -1140,6 +1159,9 @@ pub class View3d {
         }
         if let Some(t) = &v.legende {
             image.legende(t, super::LEGENDE_COIN, super::LEGENDE_COIN, 1.0, v.fond_clair());
+        }
+        if let Some(t) = &v.banniere {
+            image.banniere(t, v.fond_clair());
         }
         Ok(image)
     }
@@ -2724,6 +2746,112 @@ mod tests {
         }
         v.set_ground_height(f32::NAN);
         assert_eq!(v.ground_height(), 0.0);
+    }
+
+    /// `set_banner` dans `render` : centree en haut (4 % de la hauteur), a la
+    /// ligne au-dela de 80 % de la largeur, la taille suit l'image (portrait
+    /// 1080 x 1920 compris) ; encre claire sur fond sombre, sombre sur fond
+    /// clair ; le reste de l'image ne change pas ; la legende reste a part.
+    #[test]
+    fn banniere_centree_en_haut() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.5, 0.55, 0.6, 1.0], ..Default::default() });
+        v.set_view(StdView::Iso);
+        if v.render(64, 48, None).is_err() {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        }
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let texte = "Volume des crampons : carcasse grossie de 7,5 mm, limitee a la bande de roulement du pneu avant";
+        assert_eq!(v.banner(), None);
+        v.set_banner(Some(texte.to_string()));
+        assert_eq!(v.banner(), Some(texte));
+        assert_eq!(v.caption(), None, "la legende reste a part");
+        let gris = |p: [u8; 4]| (p[0] as i32 + p[1] as i32 + p[2] as i32) / 3;
+        for (preset, l, h, style) in [
+            (BackgroundPreset::Charcoal, 640u32, 360u32, RenderStyle::Shaded),
+            (BackgroundPreset::White, 640, 360, RenderStyle::Sketch),
+            (BackgroundPreset::LightGrey, 360, 640, RenderStyle::RayTraced),
+            (BackgroundPreset::Charcoal, 1080, 1920, RenderStyle::Shadowed),
+        ] {
+            v.set_background_preset(preset);
+            v.set_render_style(style);
+            v.set_banner(None);
+            let sans = v.render_with_samples(l, h, None, 4).unwrap();
+            v.set_banner(Some(texte.to_string()));
+            let avec = v.render_with_samples(l, h, None, 4).unwrap();
+            avec.save_png(dossier.join(format!("banniere_{l}x{h}_{style:?}.png"))).unwrap();
+            // La boite des pixels qui changent.
+            let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
+            let (mut encre, mut sens) = (0, 0i64);
+            for y in 0..h {
+                for x in 0..l {
+                    let (p, q) = (avec.pixel(x, y), sans.pixel(x, y));
+                    if p == q {
+                        continue;
+                    }
+                    (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                    let d = gris(p) - gris(q);
+                    if d.abs() > 80 {
+                        encre += 1;
+                        sens += d.signum() as i64;
+                    }
+                }
+            }
+            let p = super::super::place_banniere(l as f32, h as f32);
+            let nom = format!("{l}x{h} {style:?}");
+            assert!((y0 as f32 - p.haut).abs() <= 2.0, "{nom} : en haut a {y0}, attendu {}", p.haut);
+            let milieu = (x0 + x1) as f32 * 0.5;
+            assert!((milieu - l as f32 * 0.5).abs() <= 2.0, "{nom} : centree ({x0} a {x1})");
+            assert!((x1 - x0) as f32 <= 0.8 * l as f32 + 2.0 * p.marge_x + 2.0, "{nom} : a la ligne au-dela de 80 % ({x0} a {x1})");
+            // Deux lignes au moins : plus haute que deux interlignes.
+            assert!((y1 - y0) as f32 > 2.0 * p.ligne, "{nom} : {} pixels de haut pour une ligne de {}", y1 - y0, p.ligne);
+            assert!(y1 < h / 3, "{nom} : seulement en haut ({y1})");
+            // L'encre : claire sur fond sombre, sombre sur fond clair.
+            let clair = v.fond_clair();
+            assert!(encre > 200 && (sens < 0) == clair, "{nom} : {encre} pixels d'encre, sens {sens}, fond clair {clair}");
+        }
+        // Le 1080 x 1920 : le texte a 4 % de 1920 = 77 px.
+        assert!((super::super::place_banniere(1080.0, 1920.0).taille - 76.8).abs() < 0.01);
+        assert_eq!(super::super::place_banniere(400.0, 200.0).taille, 18.0, "18 px au moins");
+        v.set_banner(Some("  ".to_string()));
+        assert_eq!(v.banner(), None);
+    }
+
+    /// Dans le widget : la banniere centree en haut, chaque ligne centree.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn banniere_dans_le_widget() {
+        let mut v = View3d::new();
+        let rendre = |v: &View3d| {
+            let calque: iced::Element<'_, ()> = iced::Element::new(super::super::Banniere { vue: v.clone() });
+            crate::testing::capture::rendre(&calque, 640, 400)
+        };
+        let sans = rendre(&v);
+        v.set_banner(Some("Etape 3\nperçage des fixations du garde-boue arriere".to_string()));
+        let image = rendre(&v);
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            image.save_png(std::path::Path::new(&d).join("banniere_widget.png")).unwrap();
+        }
+        let p = super::super::place_banniere(640.0, 400.0);
+        let change = |x: u32, y: u32| image.pixel(x, y) != sans.pixel(x, y);
+        let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
+        for y in 0..400 {
+            for x in 0..640 {
+                if change(x, y) {
+                    (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                }
+            }
+        }
+        assert!((y0 as f32 - p.haut).abs() <= 1.5, "en haut : {y0}");
+        assert!(((x0 + x1) as f32 * 0.5 - 320.0).abs() <= 2.0, "centree : {x0} a {x1}");
+        assert!((y1 - y0) as f32 > 2.0 * p.ligne && y1 < 200, "deux lignes : {y0} a {y1}");
+        // La premiere ligne, courte, centree elle aussi : son encre claire.
+        let haut = (p.haut + p.marge_y) as u32;
+        let encre: Vec<u32> = (haut..haut + p.ligne as u32).flat_map(|y| (0..640).map(move |x| (x, y))).filter(|&(x, y)| image.pixel(x, y).unwrap().red() > 150).map(|(x, _)| x).collect();
+        let (a, b) = (*encre.iter().min().unwrap(), *encre.iter().max().unwrap());
+        assert!(((a + b) as f32 * 0.5 - 320.0).abs() <= 3.0 && b - a < 120, "« Etape 3 » centree : {a} a {b}");
     }
     /// `set_overlay_labels` : une cote centree sur la projection de sa
     /// position, texte clair sur fond sombre arrondi, devant le modele, dans

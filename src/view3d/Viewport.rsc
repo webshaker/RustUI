@@ -208,6 +208,70 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Etiquettes {
     }
 }
 
+/// La banniere (`View3d::set_banner`) centree en haut, comme `render` ;
+/// sans evenement ni curseur.
+#[cfg(feature = "view3d")]
+pub(crate) struct Banniere {
+    pub(crate) vue: View3d,
+}
+
+#[cfg(feature = "view3d")]
+impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Banniere {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.max())
+    }
+
+    fn draw(
+        &self,
+        _: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _: &iced::Theme,
+        _: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::text::{self, Renderer as _};
+        let Some(contenu) = &self.vue.banniere else { return };
+        let b = layout.bounds();
+        let p = super::place_banniere(b.width, b.height);
+        let (l, h) = super::taille_banniere(contenu, &p);
+        let lignes = super::lignes_banniere(contenu, &p);
+        let (bl, bh) = (l + 2.0 * p.marge_x, h + 2.0 * p.marge_y);
+        let cx = b.x + b.width * 0.5;
+        let r = Rectangle { x: cx - bl * 0.5, y: b.y + p.haut, width: bl, height: bh };
+        let (fond, encre) = super::couleurs_legende(self.vue.fond_clair());
+        let couleur = |c: [u8; 4]| iced::Color::from_rgba8(c[0], c[1], c[2], c[3] as f32 / 255.0);
+        renderer.with_layer(b, |renderer| {
+            renderer.fill_quad(
+                iced::advanced::renderer::Quad { bounds: r, border: iced::Border { radius: p.coin.into(), ..Default::default() }, ..Default::default() },
+                iced::Background::Color(couleur(fond)),
+            );
+            // Une ligne a la fois, centree (iced aligne les lignes d'un bloc a
+            // gauche) : coupees comme dans `render`.
+            for (n, ligne) in lignes.into_iter().enumerate() {
+                let t = text::Text {
+                    content: ligne,
+                    bounds: iced::Size::new(p.largeur_max + p.taille, p.ligne),
+                    size: iced::Pixels(p.taille),
+                    line_height: text::LineHeight::Absolute(iced::Pixels(p.ligne)),
+                    font: renderer.default_font(),
+                    horizontal_alignment: iced::alignment::Horizontal::Center,
+                    vertical_alignment: iced::alignment::Vertical::Top,
+                    shaping: text::Shaping::Advanced,
+                    wrapping: text::Wrapping::None,
+                };
+                renderer.fill_text(t, Point::new(cx, r.y + p.marge_y + n as f32 * p.ligne), couleur(encre), *viewport);
+            }
+        });
+    }
+}
+
 /// La legende (`View3d::set_caption`) en haut a gauche, comme `render` ;
 /// sans evenement ni curseur.
 #[cfg(feature = "view3d")]
@@ -639,6 +703,9 @@ pub(crate) class Programme {
         }
         if !vue.etiquettes.is_empty() {
             calques.push(Element::new(Etiquettes { vue: vue.clone() }));
+        }
+        if vue.banniere.is_some() {
+            calques.push(Element::new(Banniere { vue: vue.clone() }));
         }
         if vue.legende.is_some() {
             calques.push(Element::new(Legende { vue: vue.clone() }));
