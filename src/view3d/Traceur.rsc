@@ -518,7 +518,7 @@ pub(crate) class Traceur {
             vrt.u = UniformeRt {
                 inv_view_proj: vue_proj.inverse().to_cols_array_2d(),
                 viewport: [viewport[0], viewport[1], l as f32, h as f32],
-                fond: [lin(vue.fond[0]), lin(vue.fond[1]), lin(vue.fond[2]), 1.0],
+                fond: [lin(vue.fond[0]), lin(vue.fond[1]), lin(vue.fond[2]), vue.hauteur_sol],
                 section,
                 cap,
                 soleil: [soleil.x, soleil.y, soleil.z, 2.5f32.to_radians().cos()],

@@ -575,6 +575,8 @@ pub class View3d {
     /// Rendu : echantillons par pixel vises, sol qui recoit les ombres.
     pub(crate) rt_max: u32,
     pub(crate) sol: bool,
+    /// La hauteur du sol (`set_ground_height`).
+    pub(crate) hauteur_sol: f32,
     /// Rendu : debruiter tant que les echantillons sont peu nombreux.
     pub(crate) debruiteur: bool,
     /// Rendu : tracer aussi pendant les gestes (sinon `Shaded`).
@@ -620,6 +622,7 @@ pub class View3d {
             lavis: 0.3,
             rt_max: 256,
             sol: true,
+            hauteur_sol: 0.0,
             debruiteur: true,
             rt_gestes: false,
             legende: None,
@@ -875,10 +878,23 @@ pub class View3d {
         self.rt_max = samples.max(1);
     }
 
-    /// Rendus `Shadowed` et `RayTraced` : le sol a z = 0, qui ne montre que les ombres des
+    /// Rendus `Shadowed` et `RayTraced` : le sol (a z = 0, ou `set_ground_height`), qui ne montre que les ombres des
     /// pieces (oui par defaut ; vu d'en dessous, il n'y est pas).
     pub fn set_ground_shadows(&mut self, on: bool) {
         self.sol = on;
+    }
+
+    /// Rendus `Shadowed` et `RayTraced` : la hauteur du sol (`set_ground_shadows`),
+    /// le plan Z = `z` (0 par defaut). Les ombres s'y portent et il cache ce
+    /// qui passe dessous ; une piece qui descend sous z = 0 (centree sur
+    /// l'origine) s'y pose entiere si `z` est le bas de la scene. La grille
+    /// et les axes restent a z = 0.
+    pub fn set_ground_height(&mut self, z: f32) {
+        self.hauteur_sol = if z.is_finite() { z } else { 0.0 };
+    }
+
+    pub fn ground_height(&self) -> f32 {
+        self.hauteur_sol
     }
 
     /// Rendu `RayTraced` : debruiter l'image tant que les echantillons sont
@@ -941,7 +957,7 @@ pub class View3d {
     pub(crate) fn signature_rt(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}{:?}{:?}{}", self.camera, self.fond, self.coupe, self.sol).hash(&mut h);
+        format!("{:?}{:?}{:?}{}{}", self.camera, self.fond, self.coupe, self.sol, self.hauteur_sol).hash(&mut h);
         for (id, m) in &self.maillages {
             (id.0, m.version, m.version_couleurs).hash(&mut h);
             format!("{:?}{:?}", m.instance, m.materiau).hash(&mut h);
@@ -2653,6 +2669,61 @@ mod tests {
             let fond = fond.count();
             assert!(jaunes > 40 && fond > 300, "case {case} : {jaunes} pixels jaunes, {fond} pixels du fond de l'etiquette");
         }
+    }
+
+    /// `set_ground_height` : en `Shadowed` et `RayTraced`, le sol au bas de
+    /// la scene. Un cube centre sur l'origine, coupe a mi-hauteur par le sol
+    /// a z = 0, s'y pose entier quand le sol est a z = -1 ; son ombre y est.
+    #[test]
+    fn hauteur_du_sol() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.85, 0.15, 0.1, 1.0], ..Default::default() });
+        v.show_axes(false);
+        v.show_grid(None);
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_view(StdView::Iso);
+        assert_eq!(v.ground_height(), 0.0);
+        if v.render(64, 48, None).is_err() {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        }
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let (l, h) = (320u32, 240u32);
+        let rouges = |i: &Image| (0..h).flat_map(|y| (0..l).map(move |x| (x, y))).filter(|&(x, y)| {
+            let p = i.pixel(x, y);
+            p[0] as i32 > p[1] as i32 + 60 && p[0] as i32 > p[2] as i32 + 60
+        }).count();
+        for style in [RenderStyle::Shadowed, RenderStyle::RayTraced] {
+            v.set_render_style(style);
+            v.set_ground_height(0.0);
+            let coupe = v.render_with_samples(l, h, None, 16).unwrap();
+            v.set_ground_height(-1.0);
+            assert_eq!(v.ground_height(), -1.0);
+            let pose = v.render_with_samples(l, h, None, 16).unwrap();
+            pose.save_png(dossier.join(format!("sol_{style:?}.png"))).unwrap();
+            let (a, b) = (rouges(&coupe), rouges(&pose));
+            if style == RenderStyle::RayTraced {
+                // Le sol a z = 0 cachait la moitie basse.
+                assert!(b as f32 > a as f32 * 1.25, "{style:?} : le cube entier ({b} pixels rouges) contre coupe ({a})");
+            } else {
+                // Le sol n'y cache rien, mais l'ombre partait de mi-hauteur : elle descend.
+                assert_eq!(a, b, "{style:?} : le cube entier dans les deux cas");
+                let bouge = (0..h).flat_map(|y| (0..l).map(move |x| (x, y))).filter(|&(x, y)| coupe.pixel(x, y) != pose.pixel(x, y)).count();
+                assert!(bouge > 500, "{style:?} : l'ombre descend au bas du cube ({bouge} pixels changent)");
+            }
+            // L'ombre sur le sol abaisse : des pixels plus sombres que sans sol.
+            v.set_ground_shadows(false);
+            let sans = v.render_with_samples(l, h, None, 16).unwrap();
+            v.set_ground_shadows(true);
+            let ombre = (0..h).flat_map(|y| (0..l).map(move |x| (x, y))).filter(|&(x, y)| {
+                let (p, q) = (pose.pixel(x, y), sans.pixel(x, y));
+                (q[0] as i32 + q[1] as i32 + q[2] as i32) - (p[0] as i32 + p[1] as i32 + p[2] as i32) > 45
+            }).count();
+            assert!(ombre > 500, "{style:?} : l'ombre sur le sol abaisse : {ombre} pixels");
+        }
+        v.set_ground_height(f32::NAN);
+        assert_eq!(v.ground_height(), 0.0);
     }
     /// `set_overlay_labels` : une cote centree sur la projection de sa
     /// position, texte clair sur fond sombre arrondi, devant le modele, dans

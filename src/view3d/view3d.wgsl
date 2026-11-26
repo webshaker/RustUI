@@ -38,7 +38,7 @@ struct Frame {
     shadow: vec4<f32>,
     // Sol qui recoit les ombres : xy son centre, z sa demi-largeur, w force (0 : pas de sol).
     ground: vec4<f32>,
-    // xyz : vers le soleil.
+    // xyz : vers le soleil ; w : la hauteur du sol.
     sun: vec4<f32>,
 };
 
@@ -194,7 +194,7 @@ fn teinte_face(v: FaceOut, devant: bool, soleil: f32) -> vec4<f32> {
 // ---------------------------------------------------------------------------
 // Rendu Ombree (frame.shadow.x) : une carte des ombres vue du soleil (passe
 // de profondeur seule, vs_ombre), lue avec un flou (PCF) par les faces
-// opaques (fs_face_ombre) et par le sol a z = 0 (vs_sol / fs_sol).
+// opaques (fs_face_ombre) et par le sol a z = frame.sun.w (vs_sol / fs_sol).
 
 @group(1) @binding(2) var carte_ombres: texture_depth_2d;
 @group(1) @binding(3) var comparaison: sampler_comparison;
@@ -274,7 +274,7 @@ struct SolOut {
 @vertex
 fn vs_sol(@builtin(vertex_index) i: u32) -> SolOut {
     var coins = array<vec2<f32>, 6>(vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0));
-    let w = vec3<f32>(frame.ground.xy + coins[i] * frame.ground.z, 0.0);
+    let w = vec3<f32>(frame.ground.xy + coins[i] * frame.ground.z, frame.sun.w);
     var o: SolOut;
     o.clip = frame.view_proj * vec4<f32>(w, 1.0);
     o.world = w;

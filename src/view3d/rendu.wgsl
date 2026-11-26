@@ -6,7 +6,7 @@
 // Ciel en degrade, soleil etendu (ombres douces), deux rebonds, plastique a
 // rugosite (GGX, normales visibles tirees a la Heitz) ou metal (f0 = la
 // couleur), miroirs (reflets nets, de miroir en miroir), verre (refraction,
-// ombres claires) ; sol a z = 0 qui ne
+// ombres claires) ; sol a z = fond.w qui ne
 // recoit que les ombres.
 
 struct Rt {
@@ -14,7 +14,7 @@ struct Rt {
     inv_view_proj: mat4x4<f32>,
     // La place dans la cible (pixels physiques) : x, y, largeur, hauteur.
     viewport: vec4<f32>,
-    // Le fond (lineaire), la ou les rayons ne touchent rien.
+    // Le fond (lineaire), la ou les rayons ne touchent rien ; w : la hauteur du sol.
     fond: vec4<f32>,
     // Coupe : normale (vers ce qui disparait), w = -dot(normale, point).
     section: vec4<f32>,
@@ -449,8 +449,8 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         let apparent = rebond - miroirs - passages;
         let t = lancer(o, d, 1e30, false);
         // Le sol (premier rayon, ou vu dans un miroir) : il ne recoit que les ombres.
-        if apparent == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > 0.0 {
-            let ts = -o.z / d.z;
+        if apparent == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > rt.fond.w {
+            let ts = (rt.fond.w - o.z) / d.z;
             if ts < t.t {
                 let p = o + d * ts;
                 let z = vec3<f32>(0.0, 0.0, 1.0);

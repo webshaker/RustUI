@@ -916,7 +916,7 @@ pub(crate) class Gpu {
         // Ombree : les opaques portent ombre (carte des ombres d'abord) ; le
         // sol, vu d'en dessus seulement, apres eux.
         let porteurs = ombree.then(|| opaques.clone());
-        let au_dessus = if camera.ortho { camera.avant().z < -1e-3 } else { oeil.z > 0.0 };
+        let au_dessus = if camera.ortho { camera.avant().z < -1e-3 } else { oeil.z > vue.hauteur_sol };
         let sol = ombree && vue.sol && au_dessus;
         // En croquis, les opaques font leur propre passe (avec les normales).
         let (mut appels, premiers, profondeurs) = if croquis {
@@ -1008,7 +1008,7 @@ pub(crate) class Gpu {
             None => ([0.0; 4], [0.0; 4], 0.0),
         };
         // Ombree : la carte cadree sur les pieces et sur leur ombre au sol
-        // (leurs coins projetes a z = 0 le long du soleil), vue du soleil.
+        // (leurs coins projetes sur le sol le long du soleil), vue du soleil.
         let soleil = camera.soleil();
         let (vue_soleil, ombres, sol_u) = match boite.filter(|_| ombree) {
             Some((a, b)) => {
@@ -1019,7 +1019,7 @@ pub(crate) class Gpu {
                 let (mut mn, mut mx) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
                 for k in 0..8 {
                     let c = Vec3::new(if k & 1 == 0 { a.x } else { b.x }, if k & 2 == 0 { a.y } else { b.y }, if k & 4 == 0 { a.z } else { b.z });
-                    let au_sol = if vue.sol && c.z > 0.0 { c - soleil * (c.z / soleil.z.max(0.1)) } else { c };
+                    let au_sol = if vue.sol && c.z > vue.hauteur_sol { c - soleil * ((c.z - vue.hauteur_sol) / soleil.z.max(0.1)) } else { c };
                     for p in [c, au_sol] {
                         let q = regard.transform_point3(p);
                         (mn, mx) = (mn.min(q), mx.max(q));
@@ -1041,7 +1041,7 @@ pub(crate) class Gpu {
             vue_soleil,
             ombres,
             sol: sol_u,
-            soleil: soleil.extend(0.0).into(),
+            soleil: soleil.extend(vue.hauteur_sol).into(),
             view_proj: vue_proj.to_cols_array_2d(),
             eye: oeil.extend(1.0).into(),
             forward: camera.avant().extend(0.0).into(),
