@@ -85,6 +85,9 @@ pub(crate) struct Etat3d {
     reprise_cles: u64,
     /// La derniere `View3d::signature_preparation` vue a un dessin.
     preparation_vue: Option<u64>,
+    /// Le compte d'echantillons vu au dernier dessin : une image de plus
+    /// quand il a change (le compteur montre le dernier, et le temps final).
+    compte_vu: u32,
 }
 
 /// Au-dela de ce deplacement (pixels), l'appui est un geste, plus un clic.
@@ -338,11 +341,21 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Legende {
 /// Le texte du compteur du rendu.
 #[cfg(feature = "view3d")]
 pub(crate) fn texte_du_compteur(vue: &View3d) -> Option<String> {
+    let s = vue.raytrace_stats();
+    let coeurs = if s.rt_cores { "RT · " } else { "" };
     match vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) {
         u32::MAX => None,
         0 => Some("…".to_string()),
-        n => Some(format!("{} / {}", n.min(vue.rt_max), vue.rt_max)),
+        // Fini : le temps qu'il a fallu ; en cours : la vitesse.
+        _ if s.finished => Some(format!("{coeurs}{} / {} · {} s", s.samples, s.target, decimale(s.elapsed.as_secs_f64(), 2))),
+        _ => Some(format!("{coeurs}{} / {} · {} éch./s", s.samples, s.target, decimale(s.samples_per_second, 1))),
     }
+}
+
+/// `x` avec `chiffres` decimales et une virgule.
+#[cfg(feature = "view3d")]
+fn decimale(x: f64, chiffres: usize) -> String {
+    format!("{x:.chiffres$}").replace('.', ",")
 }
 
 /// Le rendu (`RenderStyle::RayTraced`) : le nombre d'echantillons deja
@@ -411,7 +424,7 @@ const ECART_ICONES: f32 = 6.0;
 const PASTILLE: f32 = 20.0;
 /// La liste des styles : largeur, hauteur d'une ligne, taille du texte.
 #[cfg(feature = "view3d")]
-const LISTE: f32 = 96.0;
+const LISTE: f32 = 140.0;
 #[cfg(feature = "view3d")]
 const LIGNE: f32 = 24.0;
 #[cfg(feature = "view3d")]
@@ -727,7 +740,7 @@ pub(crate) class Programme {
         if vue.legende.is_some() {
             calques.push(Element::new(Legende { vue: vue.clone() }));
         }
-        if vue.style_rendu == super::RenderStyle::RayTraced {
+        if vue.style_rendu.trace() {
             calques.push(Element::new(Compteur { vue: vue.clone() }));
         }
         if vue.selecteur_fond || vue.selecteur_style {
@@ -836,7 +849,7 @@ pub(crate) class Programme {
             // Rendu : une image de plus tant que l'accumulation n'est pas
             // finie, ou que des pieces se preparent (hors de ce fil).
             iced::Event::Window(iced::window::Event::RedrawRequested(_)) => {
-                let rendu = self.vue.style_rendu == super::RenderStyle::RayTraced && self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) < self.vue.rt_max;
+                let rendu = self.vue.style_rendu.trace() && self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) < self.vue.rt_max;
                 // iced 0.14 ne redessine que sur demande. Une scene qui change
                 // fait lancer ses preparations par le dessin qui suit cet
                 // evenement (`preparations` est encore a zero ici) : une image
@@ -844,7 +857,10 @@ pub(crate) class Programme {
                 let signature = self.vue.signature_preparation();
                 let nouvelle = etat.preparation_vue != Some(signature);
                 etat.preparation_vue = Some(signature);
-                if rendu || nouvelle || self.vue.preparations.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                let compte = self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed);
+                let compte_change = self.vue.style_rendu.trace() && etat.compte_vu != compte;
+                etat.compte_vu = compte;
+                if rendu || nouvelle || compte_change || self.vue.preparations.load(std::sync::atomic::Ordering::Relaxed) > 0 {
                     *redessin = true;
                 }
             }
@@ -1599,18 +1615,35 @@ mod tests {
         vue.set_raytrace_samples(64);
         assert!(redemande(&vue), "a zero : encore");
         assert_eq!(texte_du_compteur(&vue).as_deref(), Some("…"));
+        // En cours : la vitesse (10 echantillons en 2 s).
+        vue.rt_chrono.lock().unwrap().debut = Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
         vue.rt_compteur.store(10, Ordering::Relaxed);
         assert!(redemande(&vue));
-        assert_eq!(texte_du_compteur(&vue).as_deref(), Some("10 / 64"));
+        assert_eq!(texte_du_compteur(&vue).as_deref(), Some("10 / 64 · 5,0 éch./s"));
         assert_eq!(vue.raytrace_progress(), 10);
+        let s = vue.raytrace_stats();
+        assert_eq!((s.samples, s.target, s.finished, s.rt_cores), (10, 64, false, false));
+        assert!((s.samples_per_second - 5.0).abs() < 0.1, "{s:?}");
+        // Fini : une image de plus (le dernier compte), puis la carte se repose ;
+        // le temps qu'il a fallu, et RT avec les coeurs RT.
         vue.rt_compteur.store(64, Ordering::Relaxed);
+        {
+            let mut c = vue.rt_chrono.lock().unwrap();
+            c.duree = Some(std::time::Duration::from_millis(1500));
+            c.coeurs = true;
+        }
+        assert!(redemande(&vue), "le dernier compte s'affiche");
         assert!(!redemande(&vue), "fini : la carte se repose");
+        assert_eq!(texte_du_compteur(&vue).as_deref(), Some("RT · 64 / 64 · 1,50 s"));
+        let s = vue.raytrace_stats();
+        assert!(s.finished && s.rt_cores && (s.samples_per_second - 64.0 / 1.5).abs() < 1e-6, "{s:?}");
         vue.rt_compteur.store(u32::MAX, Ordering::Relaxed);
+        let _ = redemande(&vue);
         assert!(!redemande(&vue), "carte sans rendu");
         assert_eq!(texte_du_compteur(&vue), None);
         assert_eq!(vue.raytrace_progress(), 0);
-        // La liste des styles le propose.
-        let noms: Vec<_> = RenderStyle::ALL.iter().map(|s| s.nom()).collect();
-        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "PathTracing"]);
+        // La liste des styles les propose.
+        let noms: Vec<_> = RenderStyle::ALL.iter().map(|s| s.label()).collect();
+        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "PathTracing shader", "PathTracing RT"]);
     }
 }

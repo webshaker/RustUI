@@ -27,6 +27,8 @@ use super::{Bvh, Geometrie, MeshId, NoeudGpu, Style, View3d};
 #[cfg(feature = "view3d")]
 const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu.wgsl"));
 #[cfg(feature = "view3d")]
+const SOURCE_RT: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu_rt.wgsl"));
+#[cfg(feature = "view3d")]
 const SOURCE_DEBRUITEUR: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/debruiteur.wgsl"));
 #[cfg(feature = "view3d")]
 const SOURCE_AFFICHAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu_affichage.wgsl"));
@@ -126,6 +128,20 @@ struct SceneRt {
     sommets: wgpu::Buffer,
     /// Premier noeud, premier triangle, premier sommet de chaque maillage.
     decalages: HashMap<MeshId, [u32; 3]>,
+    /// Coeurs RT : les indices des triangles (dans l'ordre de `triangles`),
+    /// un BLAS par maillage (construit avec la scene), et s'il est construit.
+    indices: Option<wgpu::Buffer>,
+    blas: HashMap<MeshId, (wgpu::Blas, wgpu::BlasTriangleGeometrySizeDescriptor, [u32; 2])>,
+    blas_construits: bool,
+}
+
+/// Le shader des coeurs RT : `rendu.wgsl` dont la fonction `lancer` (le
+/// parcours de l'arbre) est remplacee par celle de `rendu_rt.wgsl`.
+#[cfg(feature = "view3d")]
+pub(crate) fn source_rt() -> Option<String> {
+    let debut = SOURCE.find("// Le plus proche le long du rayon")?;
+    let fin = SOURCE.find("// Ce qu'un rayon d'ombre laisse passer")?;
+    Some(format!("{}{}\n{}", &SOURCE[..debut], SOURCE_RT, &SOURCE[fin..]))
 }
 
 /// L'etat d'une vue : sa scene, sa somme, ou en est l'accumulation.
@@ -158,6 +174,8 @@ struct VueRt {
     groupes: Option<(wgpu::BindGroup, wgpu::BindGroup)>,
     /// Garde vivants les tampons des groupes.
     _instances: Option<(wgpu::Buffer, wgpu::Buffer)>,
+    /// Coeurs RT : les instances de la scene (TLAS).
+    tlas: Option<wgpu::Tlas>,
     u: UniformeRt,
     signature: u64,
     /// Echantillons accumules, et a ajouter a cette image.
@@ -212,13 +230,21 @@ pub(crate) class Traceur {
     limite: u64,
     /// La cible encode le sRGB elle-meme.
     srgb: bool,
+    /// Le parcours par les coeurs RT (`RenderStyle::RayTracedRt`, sur un
+    /// device qui a `EXPERIMENTAL_RAY_QUERY`).
+    rt: bool,
 
-    /// `None` si la carte n'a pas ce qu'il faut (stockage, compute).
-    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Option<Self> {
+    /// `None` si la carte n'a pas ce qu'il faut (stockage, compute ; ray query
+    /// pour `rt`).
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat, rt: bool) -> Option<Self> {
         let limites = device.limits();
         if limites.max_storage_buffers_per_shader_stage < 7 || limites.max_compute_invocations_per_workgroup < 64 || limites.max_compute_workgroups_per_dimension == 0 {
             return None;
         }
+        if rt && !device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY) {
+            return None;
+        }
+        let source = if rt { source_rt()? } else { SOURCE.to_string() };
         let stockage = |binding: u32, lecture: bool, visibilite: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: visibilite,
@@ -232,13 +258,14 @@ pub(crate) class Traceur {
             count: None,
         };
         let c = wgpu::ShaderStages::COMPUTE;
-        let disposition_calcul = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("view3d rendu"),
-            entries: &[uniforme(c), stockage(1, true, c), stockage(2, true, c), stockage(3, true, c), stockage(4, true, c), stockage(5, true, c), stockage(6, false, c), stockage(7, false, c)],
-        });
+        let mut entrees = vec![uniforme(c), stockage(1, true, c), stockage(2, true, c), stockage(3, true, c), stockage(4, true, c), stockage(5, true, c), stockage(6, false, c), stockage(7, false, c)];
+        if rt {
+            entrees.push(wgpu::BindGroupLayoutEntry { binding: 8, visibility: c, ty: wgpu::BindingType::AccelerationStructure { vertex_return: false }, count: None });
+        }
+        let disposition_calcul = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("view3d rendu"), entries: &entrees });
         let f = wgpu::ShaderStages::FRAGMENT;
         let disposition_affichage = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("view3d rendu affichage"), entries: &[uniforme(f), stockage(1, true, f), stockage(2, true, f), stockage(3, true, f)] });
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu"), source: wgpu::ShaderSource::Wgsl(SOURCE.into()) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu"), source: wgpu::ShaderSource::Wgsl(source.into()) });
         let agencement = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d rendu"), bind_group_layouts: &[&disposition_calcul], push_constant_ranges: &[] });
         let calcul = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d rendu"), layout: Some(&agencement), module: &module, entry_point: Some("cs_rendu"), compilation_options: Default::default(), cache: None });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu affichage"), source: wgpu::ShaderSource::Wgsl(SOURCE_AFFICHAGE.into()) });
@@ -273,6 +300,7 @@ pub(crate) class Traceur {
             image: 0,
             limite: limites.max_storage_buffer_binding_size as u64,
             srgb: format.is_srgb(),
+            rt,
         })
     }
 
@@ -298,6 +326,7 @@ pub(crate) class Traceur {
             return false;
         }
 
+        let rt = self.rt;
         // Les maillages : arbre a chaque nouvelle geometrie (hors du fil de
         // l'interface, sauf hors fenetre ; en attendant, l'ancienne version,
         // ou rien pour une piece nouvelle), sommets a chaque nouvelle couleur.
@@ -306,7 +335,7 @@ pub(crate) class Traceur {
             let a_jour = self.maillages.get(&k).is_some_and(|r| r.version == m.version);
             if !a_jour {
                 let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
-                if let Some(r) = self.atelier.obtenir(k, m.version, hors_ecran, move || Self::maillage(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs)) {
+                if let Some(r) = self.atelier.obtenir(k, m.version, hors_ecran, move || Self::maillage(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs, rt)) {
                     self.maillages.insert(k, r);
                 }
             }
@@ -334,7 +363,7 @@ pub(crate) class Traceur {
                     }
                     place -= usize::from(!lance);
                     let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
-                    if let Some(r) = self.atelier.obtenir(k, m.version, false, move || Self::maillage(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs)) {
+                    if let Some(r) = self.atelier.obtenir(k, m.version, false, move || Self::maillage(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs, rt)) {
                         self.maillages.insert(k, r);
                     }
                 }
@@ -372,6 +401,7 @@ pub(crate) class Traceur {
             taille: (0, 0),
             groupes: None,
             _instances: None,
+            tlas: None,
             u: bytemuck::Zeroable::zeroed(),
             signature: signature.wrapping_add(1),
             n: 0,
@@ -389,6 +419,9 @@ pub(crate) class Traceur {
             vrt.signature = signature;
             vrt.n = 0;
             vrt.a_faire = 0;
+            if !hors_ecran && let Ok(mut c) = vue.rt_chrono.lock() {
+                c.repartir(self.rt);
+            }
             // La geometrie bout a bout, si l'ensemble a change.
             let cle_scene = pretes.clone();
             if vrt.scene.as_ref().is_none_or(|s| s.cle != cle_scene) {
@@ -406,17 +439,45 @@ pub(crate) class Traceur {
                     sommets.extend_from_slice(&r.sommets);
                 }
                 let s = wgpu::BufferUsages::STORAGE;
+                // Coeurs RT : les sommets servent aussi aux BLAS, avec les indices a plat.
+                let rt = self.rt;
+                let entree_blas = if rt { s | wgpu::BufferUsages::BLAS_INPUT } else { s };
+                let indices: Vec<u32> = if rt { triangles.iter().flat_map(|t| [t[0], t[1], t[2]]).collect() } else { vec![] };
+                let mut blas = HashMap::new();
+                if rt {
+                    for (id, _, _) in &cle_scene {
+                        let r = &self.maillages[&(vue.id, *id)];
+                        let d = decalages[id];
+                        let taille = wgpu::BlasTriangleGeometrySizeDescriptor {
+                            vertex_format: wgpu::VertexFormat::Float32x3,
+                            vertex_count: r.sommets.len() as u32,
+                            index_format: Some(wgpu::IndexFormat::Uint32),
+                            index_count: Some(r.triangles.len() as u32 * 3),
+                            // Pas opaque : la coupe et le verre des ombres trient les candidats.
+                            flags: wgpu::AccelerationStructureGeometryFlags::empty(),
+                        };
+                        let b = device.create_blas(
+                            &wgpu::CreateBlasDescriptor { label: Some("view3d rendu blas"), flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE, update_mode: wgpu::AccelerationStructureUpdateMode::Build },
+                            wgpu::BlasGeometrySizeDescriptors::Triangles { descriptors: vec![taille.clone()] },
+                        );
+                        blas.insert(*id, (b, taille, [d[2], d[1] * 3]));
+                    }
+                }
                 vrt.scene = Some(SceneRt {
                     cle: cle_scene,
                     noeuds: tampon(device, "view3d rendu noeuds", bytemuck::cast_slice(&noeuds), s),
                     triangles: tampon(device, "view3d rendu triangles", bytemuck::cast_slice(&triangles), s),
-                    sommets: tampon(device, "view3d rendu sommets", bytemuck::cast_slice(&sommets), s),
+                    sommets: tampon(device, "view3d rendu sommets", bytemuck::cast_slice(&sommets), entree_blas),
                     decalages,
+                    indices: rt.then(|| tampon(device, "view3d rendu indices", bytemuck::cast_slice(&indices), wgpu::BufferUsages::BLAS_INPUT)),
+                    blas,
+                    blas_construits: false,
                 });
             }
             let scene = vrt.scene.as_ref().expect("scene prete");
             // Les instances et leur arbre.
             let mut instances = vec![];
+            let mut poses: Vec<(MeshId, Mat4)> = vec![];
             let mut boites = vec![];
             for (id, m) in Self::tracees(vue) {
                 // La boite de la version chargee (pas forcement la derniere).
@@ -432,6 +493,7 @@ pub(crate) class Traceur {
                     mx = mx.max(p);
                 }
                 boites.push((mn, mx));
+                poses.push((*id, modele));
                 let d = scene.decalages[id];
                 instances.push(InstanceRt {
                     inv: modele.inverse().to_cols_array_2d(),
@@ -443,6 +505,43 @@ pub(crate) class Traceur {
             }
             let arbre = Bvh::construire(&boites);
             let instances: Vec<InstanceRt> = arbre.ordre.iter().map(|&k| instances[k as usize]).collect();
+            let poses: Vec<(MeshId, Mat4)> = arbre.ordre.iter().map(|&k| poses[k as usize]).collect();
+            let verre = instances.iter().any(|i| i.optique[1] > 0.0);
+            // Coeurs RT : les instances (leur rang dans `instances` en custom
+            // data), construites avec les BLAS de la scene s'ils ne le sont pas.
+            if self.rt {
+                let scene = vrt.scene.as_mut().expect("scene prete");
+                let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+                    label: Some("view3d rendu tlas"),
+                    max_instances: poses.len().max(1) as u32,
+                    flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+                });
+                for (k, (id, modele)) in poses.iter().enumerate() {
+                    let Some((b, _, _)) = scene.blas.get(id) else { continue };
+                    let m = modele.transpose().to_cols_array();
+                    tlas[k] = Some(wgpu::TlasInstance::new(b, m[..12].try_into().expect("3 lignes"), k as u32, 0xff));
+                }
+                let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu tlas") });
+                let indices = scene.indices.as_ref().expect("indices des blas");
+                let geometries: Vec<(MeshId, wgpu::BlasTriangleGeometry)> = if scene.blas_construits {
+                    vec![]
+                } else {
+                    scene
+                        .blas
+                        .iter()
+                        .map(|(id, (_, taille, [premier_sommet, premier_indice]))| {
+                            (*id, wgpu::BlasTriangleGeometry { size: taille, vertex_buffer: &scene.sommets, first_vertex: *premier_sommet, vertex_stride: std::mem::size_of::<SommetRt>() as u64, index_buffer: Some(indices), first_index: Some(*premier_indice), transform_buffer: None, transform_buffer_offset: None })
+                        })
+                        .collect()
+                };
+                let entrees: Vec<wgpu::BlasBuildEntry> = geometries.into_iter().map(|(id, g)| wgpu::BlasBuildEntry { blas: &scene.blas[&id].0, geometry: wgpu::BlasGeometries::TriangleGeometries(vec![g]) }).collect();
+                e.build_acceleration_structures(entrees.iter(), std::iter::once(&tlas));
+                queue.submit([e.finish()]);
+                scene.blas_construits = true;
+                vrt.tlas = Some(tlas);
+            }
+            let scene = vrt.scene.as_ref().expect("scene prete");
             let s = wgpu::BufferUsages::STORAGE;
             let tampon_instances = tampon(device, "view3d rendu instances", bytemuck::cast_slice(&instances), s);
             let tampon_dessus = tampon(device, "view3d rendu instances arbre", bytemuck::cast_slice(&arbre.noeuds), s);
@@ -489,7 +588,10 @@ pub(crate) class Traceur {
                     wgpu::BindGroupEntry { binding: 5, resource: tampon_dessus.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: vrt.somme.as_entire_binding() },
                     entree(7, guides),
-                ],
+                ]
+                .into_iter()
+                .chain(vrt.tlas.as_ref().filter(|_| self.rt).map(|t| wgpu::BindGroupEntry { binding: 8, resource: t.as_binding() }))
+                .collect::<Vec<_>>(),
             });
             let affichage = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("view3d rendu affichage"),
@@ -525,7 +627,7 @@ pub(crate) class Traceur {
                 soleil: [soleil.x, soleil.y, soleil.z, 2.5f32.to_radians().cos()],
                 scene: [diagonale * 2e-5, 0.85, 2.8, 0.9],
                 compte: [0, 0, 0, drapeaux],
-                tailles: [instances.len() as u32, 0, 0, 0],
+                tailles: [instances.len() as u32, 0, 0, verre as u32],
             };
         }
         // L'historique du debruiteur (`rt_gestes`) : une image de geste lit
@@ -615,6 +717,9 @@ pub(crate) class Traceur {
             vrt.a_faire = 0;
             vrt.u.compte = [vrt.n, 0, vrt.n, vrt.u.compte[3]];
             vue.rt_compteur.store(vrt.n, Ordering::Relaxed);
+            if let Ok(mut c) = vue.rt_chrono.lock() {
+                c.avancer(vrt.n, vue.rt_max);
+            }
         }
         let vrt = self.vues.get_mut(&cle).expect("vue prete");
         vrt.u.tailles[1] = vue.rt_max;
@@ -637,6 +742,12 @@ pub(crate) class Traceur {
     #[cfg(test)]
     pub(crate) fn en_construction(&self, filtre: impl Fn(&(u64, MeshId)) -> bool) -> usize {
         self.atelier.en_cours(filtre)
+    }
+
+    /// Ou en est l'accumulation de la vue `cle` (echantillons, signature) :
+    /// la meme image tant qu'il ne change pas.
+    pub(crate) fn etat(&self, cle: u64) -> Option<(u32, u64)> {
+        self.vues.get(&cle).map(|v| (v.n, v.signature))
     }
 
     /// Les arbres de la vue `vue` encore en construction.
@@ -710,8 +821,14 @@ pub(crate) class Traceur {
         passe.draw(0..3, 0..1);
     }
 
-    /// L'arbre, les triangles (dans l'ordre des feuilles) et les sommets d'un maillage.
-    fn maillage(g: &Geometrie, couleurs: Option<&[[f32; 4]]>, version: u64, version_couleurs: u64) -> MaillageRt {
+    /// L'arbre, les triangles (dans l'ordre des feuilles) et les sommets d'un
+    /// maillage. Coeurs RT (`rt`) : pas d'arbre (le BLAS est construit par la
+    /// carte), les triangles dans leur ordre.
+    fn maillage(g: &Geometrie, couleurs: Option<&[[f32; 4]]>, version: u64, version_couleurs: u64, rt: bool) -> MaillageRt {
+        if rt {
+            let triangles = g.indices.chunks_exact(3).map(|t| [t[0], t[1], t[2], 0]).collect();
+            return MaillageRt { version, version_couleurs, noeuds: vec![], triangles, sommets: Self::sommets(g, couleurs), min: g.min, max: g.max, vu: 0 };
+        }
         let p = |i: u32| Vec3::from(g.positions[i as usize]);
         let boites: Vec<(Vec3, Vec3)> = g
             .indices

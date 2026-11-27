@@ -3,7 +3,7 @@
 //! Glisser a gauche : tourner autour du point sous le curseur ; au milieu (ou
 //! Maj + gauche) : deplacer ; molette : zoomer vers le curseur ; clic : designer.
 //! La bordure entre les panneaux se tire.
-use rust_ui::view3d::{AxesStyle, Instance, MeshData, Navigation, Plane, StdView, View3d, View3dEvent};
+use rust_ui::view3d::{AxesStyle, Instance, MeshData, Navigation, Plane, RenderStyle, StdView, View3d, View3dEvent};
 use rust_ui::{Direction, Panel, Window};
 
 struct Document {
@@ -31,6 +31,14 @@ fn main() -> rust_ui::AppResult {
     vue.show_axes(true);
     vue.show_grid(Some(1.0));
     vue.set_view(StdView::Iso);
+    // L'icone du coin choisit le style ; VUE3D_STYLE=rt ou shader : demarrer
+    // en path tracing (coeurs RT ou shader), pour les comparer.
+    vue.set_render_style_picker(true);
+    match std::env::var("VUE3D_STYLE").as_deref() {
+        Ok("rt") => vue.set_render_style(RenderStyle::RayTracedRt),
+        Ok("shader") => vue.set_render_style(RenderStyle::RayTraced),
+        _ => {}
+    }
 
     let mut window = Window::new("Vue 3D", 1200.0, 700.0);
     let ecran = window.add_screen("vue");

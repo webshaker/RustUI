@@ -193,7 +193,30 @@ Ce qui n'est **pas** dans cette migration : le path tracing sur les cœurs RT (`
   - clippy : les 3 avertissements habituels ;
   - l'exemple `vue3d` ouvert dans une vraie fenêtre : les pièces s'affichent sans geste.
 
+## 7. PathTracing RT (cœurs RT), après la migration
+
+Demandé par Etienne le 2026-11-27 (option A).
+
+- `RenderStyle::RayTracedRt`, « PathTracing RT », ajouté à `RenderStyle::ALL`. `RayTraced` s'appelle maintenant « PathTracing shader ». `RenderStyle::label()` donne le nom de l'icône.
+- **Même image :** même shader (`rendu.wgsl`), dont seule la fonction `lancer` est remplacée par un `rayQuery` (`rendu_rt.wgsl`), avec les mêmes matières, les mêmes tirages, le même débruiteur et le même affichage. Les deux images sont identiques au pixel près (test `pathtracing_rt_comme_le_shader`, avec coupe, verre et miroir).
+- **Pourquoi un device à part :** iced 0.14 crée le device de la fenêtre sans aucune feature, et rien ne permet de le changer. Le ray query de wgpu 27 (`EXPERIMENTAL_RAY_QUERY`, `unsafe ExperimentalFeatures::enabled()`, Vulkan seulement) doit être demandé à la création du device. `PontRt` ouvre donc un device Vulkan à lui, un seul pour tout le programme, et y fait tourner le `Traceur` en mode RT :
+  - un BLAS par maillage, construit par la carte, sans arbre sur le CPU ;
+  - un TLAS des instances, refait à chaque changement ;
+  - l'image débruitée et affichée y est relue, puis recopiée dans une texture du device de la fenêtre, seulement quand elle a changé ;
+  - une passe pose ensuite cette texture à la place de la vue.
+- **Repli :** sans ray query sur la machine (`View3d::rt_cores_available()`), `RayTracedRt` se rabat sur `RayTraced`, sans plantage. Les applications n'ont rien à régler : ni `WGPU_BACKEND`, ni option.
+- **Indicateur :** en bas à droite, `RT · 37 / 64 · 152,0 éch./s` pendant l'accumulation, puis `RT · 64 / 64 · 0,42 s` une fois fini. `View3d::raytrace_stats()` rend un `RaytraceStats` (samples, target, elapsed, samples_per_second, finished, rt_cores).
+- **Banc :** `comparer_shader_et_coeurs_rt` (ignoré), en 1280 × 720, `--release`, sur RTX 5090. Le temps par échantillon et par pixel est le plus court de 3 rendus.
+
+| Scène | Préparation shader / RT | Par échantillon shader / RT | Rapport |
+|---|---|---|---|
+| 1 sphère, 250 000 triangles | 0,5–0,7 s / 0,13 s | 4,6–4,8 ms / 0,25–0,31 ms | ≈ 15–19× |
+| 8 sphères (2 M de triangles), verre, miroir, coupe | 1,7–1,8 s / 0,8 s | 12,5–12,8 ms / 0,48–0,60 ms | ≈ 21–26× |
+
+- **À l'écran :** la recopie entre les deux devices coûte un peu à chaque image. Sur une petite scène, comme les deux cubes de l'exemple, le shader reste plus rapide ; c'est sur une scène lourde que les cœurs RT gagnent. L'exemple `vue3d` démarre dans un style avec `VUE3D_STYLE=rt` ou `shader`.
+
 ## Journal
 
 - 2026-11-27 : doc écrite, inventaire fait, sources iced 0.14 lues. Aucun code modifié.
 - 2026-11-27 : accord d'Etienne pour la migration. RustUI migré sur la branche `iced-0.14` (commits locaux). Les applications restent à adapter : Bool3D d'abord, par son `[patch]` local.
+- 2026-11-27 : PathTracing RT (option A d'Etienne) : voir partie 7.

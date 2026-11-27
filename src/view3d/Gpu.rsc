@@ -250,12 +250,18 @@ struct Cible {
     fantomes: Option<(Vec<Appel>, Vec<Appel>, Vec<Appel>)>,
     /// Ou dessiner, en pixels physiques (x, y, largeur, hauteur).
     viewport: [f32; 4],
+    /// Le rendu vient des coeurs RT (`PontRt`), pas de `traceur`.
+    par_pont: bool,
     vu: u64,
 }
 
 #[cfg(feature = "view3d")]
 pub(crate) class Gpu {
     srgb: bool,
+    format: wgpu::TextureFormat,
+    /// Les coeurs RT (`RenderStyle::RayTracedRt`) : ouvert a la premiere
+    /// vue qui les demande ; `Some(None)` : pas de coeurs RT ici.
+    pont: Option<Option<super::PontRt>>,
     disposition: wgpu::BindGroupLayout,
     faces: wgpu::RenderPipeline,
     translucides: wgpu::RenderPipeline,
@@ -621,11 +627,13 @@ pub(crate) class Gpu {
             disposition_fantomes,
             textures_fantomes: None,
             profondeur_seule,
-            traceur: super::Traceur::new(device, format),
+            traceur: super::Traceur::new(device, format, false),
             atelier_faces: super::Atelier::new(),
             atelier_aretes: super::Atelier::new(),
             hors_ecran: false,
             srgb: format.is_srgb(),
+            format,
+            pont: None,
             disposition,
             faces,
             translucides,
@@ -803,21 +811,36 @@ pub(crate) class Gpu {
         // Les instances et les appels.
         let croquis = vue.style_rendu == super::RenderStyle::Sketch;
         // Le rendu : trace a cette image (sinon, pendant un geste, Shaded).
-        let rendu = vue.style_rendu == super::RenderStyle::RayTraced
-            && match &mut self.traceur {
-                Some(t) => t.preparer(device, queue, vue, cle, viewport, self.hors_ecran),
-                None => {
+        // Les coeurs RT : par le pont (sinon, le traceur du shader).
+        if vue.style_rendu == super::RenderStyle::RayTracedRt && self.pont.is_none() {
+            self.pont = Some(super::PontRt::new(device, self.format));
+        }
+        let par_pont = vue.style_rendu == super::RenderStyle::RayTracedRt && matches!(self.pont, Some(Some(_)));
+        let rendu = vue.style_rendu.trace()
+            && match (par_pont, &mut self.traceur, &mut self.pont) {
+                (true, _, Some(Some(p))) => p.preparer(device, queue, vue, cle, viewport, self.hors_ecran),
+                (false, Some(t), _) => t.preparer(device, queue, vue, cle, viewport, self.hors_ecran),
+                _ => {
                     vue.rt_compteur.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
                     false
                 }
             };
-        if vue.style_rendu != super::RenderStyle::RayTraced
+        if (!vue.style_rendu.trace() || par_pont)
             && let Some(t) = &mut self.traceur
         {
             t.sans_attente(vue.id);
         }
+        if !par_pont
+            && let Some(Some(p)) = &mut self.pont
+        {
+            p.sans_attente(vue.id);
+        }
         let de_la_vue = |k: &(u64, MeshId)| k.0 == vue.id;
-        let en_cours = attente + self.atelier_faces.en_cours(de_la_vue) + self.atelier_aretes.en_cours(de_la_vue) + self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id));
+        let en_cours = attente
+            + self.atelier_faces.en_cours(de_la_vue)
+            + self.atelier_aretes.en_cours(de_la_vue)
+            + self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id))
+            + self.pont.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.en_preparation(vue.id));
         // Hors fenetre (tout est fait sur place), rien a publier : le compteur
         // est partage avec la vue a l'ecran.
         if !self.hors_ecran {
@@ -1081,7 +1104,7 @@ pub(crate) class Gpu {
                 layout: &self.disposition,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniforme.as_entire_binding() }],
             });
-            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, rendu: None, ombres: None, fantomes: None, viewport, vu: image });
+            self.cibles.insert(cle, Cible { uniforme, groupe, instances: None, traits: None, reperes: None, dessus: None, appels: vec![], croquis: None, rendu: None, ombres: None, fantomes: None, viewport, par_pont: false, vu: image });
         }
         let cible = self.cibles.get_mut(&cle).expect("cible creee");
         queue.write_buffer(&cible.uniforme, 0, bytemuck::bytes_of(&u));
@@ -1108,6 +1131,7 @@ pub(crate) class Gpu {
         cible.appels = appels;
         cible.croquis = premiers;
         cible.rendu = profondeurs;
+        cible.par_pont = par_pont;
         cible.ombres = porteurs;
         cible.viewport = viewport;
         cible.vu = image;
@@ -1133,9 +1157,16 @@ pub(crate) class Gpu {
         };
         // Rendu : les echantillons de cette image, l'image du traceur, puis par-dessus
         // (sur la profondeur des faces opaques) fantomes, traits, reperes.
-        if let (Some(profondeurs), Some(t)) = (&c.rendu, &self.traceur) {
-            t.lancer(encodeur, cle);
-            t.debruiter(encodeur, cle);
+        let pont = self.pont.as_ref().and_then(|p| p.as_ref()).filter(|_| c.par_pont);
+        if let Some(profondeurs) = &c.rendu
+            && (pont.is_some() || self.traceur.is_some())
+        {
+            // Le traceur du shader trace ici ; les coeurs RT ont deja trace
+            // (sur leur device) et recopie l'image.
+            if let (None, Some(t)) = (pont, &self.traceur) {
+                t.lancer(encodeur, cle);
+                t.debruiter(encodeur, cle);
+            }
             {
                 let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("view3d rendu"),
@@ -1145,7 +1176,11 @@ pub(crate) class Gpu {
                     occlusion_query_set: None,
                 });
                 placer(&mut passe);
-                t.afficher(&mut passe, cle);
+                match (pont, &self.traceur) {
+                    (Some(p), _) => p.afficher(&mut passe, cle),
+                    (None, Some(t)) => t.afficher(&mut passe, cle),
+                    _ => {}
+                }
             }
             let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("view3d rendu dessus"),
@@ -1430,7 +1465,11 @@ pub(crate) class Gpu {
         gpu.preparer(device, queue, vue, cle, [0.0, 0.0, largeur as f32, hauteur as f32], 1.0);
         // Rendu : les echantillons par envois (un envoi trop long ferait
         // abandonner le pilote), puis l'affichage de leur moyenne.
-        if gpu.cibles.get(&cle).is_some_and(|c| c.rendu.is_some())
+        if gpu.cibles.get(&cle).is_some_and(|c| c.rendu.is_some() && c.par_pont)
+            && let Some(Some(p)) = gpu.pont.as_mut()
+        {
+            p.accumuler(queue, cle, echantillons);
+        } else if gpu.cibles.get(&cle).is_some_and(|c| c.rendu.is_some())
             && let Some(t) = gpu.traceur.as_mut()
         {
             let (mut n, mut precedent) = (0, None);

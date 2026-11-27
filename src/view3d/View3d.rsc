@@ -282,14 +282,22 @@ pub enum RenderStyle {
     /// echantillons par pixel, puis le calcul s'arrete (compteur en bas a
     /// droite). Les pieces pleines et opaques sont tracees ; fantomes,
     /// surbrillance, traits par-dessus, reperes, grille et axes : comme en
-    /// `Shaded`, par-dessus.
+    /// `Shaded`, par-dessus. Le parcours de la scene est fait par le shader
+    /// (« PathTracing shader »).
     RayTraced,
+    /// Comme `RayTraced`, meme image (memes matieres, memes tirages), mais la
+    /// scene est parcourue par les coeurs RT de la carte (ray query de wgpu,
+    /// experimental, Vulkan) : « PathTracing RT ». Le calcul se fait sur un
+    /// device Vulkan a part (celui de la fenetre ne peut pas l'activer) et
+    /// l'image est recopiee dans la vue a chaque image. Sans ray query sur la
+    /// machine (`View3d::rt_cores_available`), il se rabat sur `RayTraced`.
+    RayTracedRt,
 }
 
 #[cfg(feature = "view3d")]
 impl RenderStyle {
     /// Dans l'ordre de l'icone.
-    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Shadowed, Self::Sketch, Self::RayTraced];
+    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Shadowed, Self::Sketch, Self::RayTraced, Self::RayTracedRt];
 
     /// Le nom dans la liste de l'icone.
     pub(crate) fn nom(self) -> &'static str {
@@ -297,7 +305,67 @@ impl RenderStyle {
             Self::Shaded => "Lissée",
             Self::Shadowed => "Ombrée",
             Self::Sketch => "Croquis",
-            Self::RayTraced => "PathTracing",
+            Self::RayTraced => "PathTracing shader",
+            Self::RayTracedRt => "PathTracing RT",
+        }
+    }
+
+    /// Le nom montre par l'icone du coin (« Lissée », « PathTracing RT »...),
+    /// pour qu'une application l'affiche pareil.
+    pub fn label(self) -> &'static str {
+        self.nom()
+    }
+
+    /// Un des deux path tracing (`RayTraced`, `RayTracedRt`).
+    pub(crate) fn trace(self) -> bool {
+        matches!(self, Self::RayTraced | Self::RayTracedRt)
+    }
+}
+
+/// Ou en est le path tracing a l'ecran (`View3d::raytrace_stats`) : pour
+/// comparer `RayTraced` et `RayTracedRt`.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RaytraceStats {
+    /// Echantillons par pixel accumules depuis le dernier changement.
+    pub samples: u32,
+    /// Ceux qu'on vise (`set_raytrace_samples`).
+    pub target: u32,
+    /// Depuis le debut de l'accumulation, ou le temps qu'il a fallu pour
+    /// atteindre `target` une fois atteint.
+    pub elapsed: std::time::Duration,
+    /// `samples` / `elapsed` (echantillons par pixel et par seconde).
+    pub samples_per_second: f64,
+    /// `target` atteint.
+    pub finished: bool,
+    /// Le parcours se fait par les coeurs RT (`RayTracedRt` disponible).
+    pub rt_cores: bool,
+}
+
+/// Le chronometre partage du path tracing (`RaytraceStats`) : le debut de
+/// l'accumulation, sa duree une fois finie, et les coeurs RT.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Default)]
+pub(crate) struct ChronoRt {
+    pub(crate) debut: Option<std::time::Instant>,
+    pub(crate) duree: Option<std::time::Duration>,
+    pub(crate) coeurs: bool,
+}
+
+#[cfg(feature = "view3d")]
+impl ChronoRt {
+    /// L'accumulation repart de zero.
+    pub(crate) fn repartir(&mut self, coeurs: bool) {
+        *self = ChronoRt { debut: Some(std::time::Instant::now()), duree: None, coeurs };
+    }
+
+    /// `n` echantillons faits sur `vise` : la duree se fige quand c'est atteint.
+    pub(crate) fn avancer(&mut self, n: u32, vise: u32) {
+        if n >= vise
+            && self.duree.is_none()
+            && let Some(d) = self.debut
+        {
+            self.duree = Some(d.elapsed());
         }
     }
 }
@@ -588,6 +656,8 @@ pub class View3d {
     /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
     /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
     pub(crate) rt_compteur: Arc<AtomicU32>,
+    /// Rendu : le chronometre de l'accumulation a l'ecran (`raytrace_stats`).
+    pub(crate) rt_chrono: Arc<std::sync::Mutex<ChronoRt>>,
     /// Les preparations de pieces en cours hors du fil de l'interface (la
     /// vue se redessine jusqu'a ce qu'elles soient pretes ; partage entre les copies).
     pub(crate) preparations: Arc<AtomicU32>,
@@ -630,6 +700,7 @@ pub class View3d {
             legende: None,
             banniere: None,
             rt_compteur: Arc::new(AtomicU32::new(0)),
+            rt_chrono: Arc::new(std::sync::Mutex::new(ChronoRt::default())),
             preparations: Arc::new(AtomicU32::new(0)),
             survol: true,
             pointeur: false,
@@ -961,6 +1032,31 @@ pub class View3d {
             u32::MAX => 0,
             n => n,
         }
+    }
+
+    /// Path tracing a l'ecran (`RayTraced` ou `RayTracedRt`) : echantillons
+    /// accumules et vises, depuis combien de temps, combien par seconde (le
+    /// temps pour atteindre le nombre vise, une fois fini).
+    pub fn raytrace_stats(&self) -> RaytraceStats {
+        let samples = self.raytrace_progress().min(self.rt_max);
+        let chrono = self.rt_chrono.lock().map(|c| (c.debut, c.duree, c.coeurs)).unwrap_or((None, None, false));
+        let elapsed = chrono.1.or(chrono.0.map(|d| d.elapsed())).unwrap_or_default();
+        let s = elapsed.as_secs_f64();
+        RaytraceStats {
+            samples,
+            target: self.rt_max,
+            elapsed,
+            samples_per_second: if s > 0.0 { samples as f64 / s } else { 0.0 },
+            finished: samples >= self.rt_max,
+            rt_cores: chrono.2,
+        }
+    }
+
+    /// La machine a-t-elle un device Vulkan avec ray query (`RayTracedRt`
+    /// trace alors avec les coeurs RT, sinon il se rabat sur `RayTraced`) ?
+    /// Le premier appel ouvre ce device (une fois pour tout le programme).
+    pub fn rt_cores_available() -> bool {
+        super::PontRt::materiel().is_ok()
     }
 
     /// Comme `render`, avec `samples` echantillons par pixel en `RayTraced`
@@ -3916,5 +4012,133 @@ mod tests {
         i.style = Style::Solid;
         v.set_instance(t, i);
         v.render_sheet(512).unwrap().save_png(dossier.join("ombre_planche.png")).unwrap();
+    }
+
+    /// `RayTracedRt` (coeurs RT) donne l'image de `RayTraced` (le shader) :
+    /// memes tirages, seul le parcours de la scene change. Scene simple, puis
+    /// avec coupe (les candidats tries un a un), verre (ombres qui le
+    /// traversent) et miroir. Ecart moyen par canal sous 1,5 sur 255, et
+    /// pas plus de 2 % des pixels a plus de 24. Sans coeurs RT : saute.
+    #[test]
+    fn pathtracing_rt_comme_le_shader() {
+        if !View3d::rt_cores_available() {
+            eprintln!("pas de coeurs RT (Vulkan, ray query) : test saute");
+            return;
+        }
+        let camera = Camera { target: [0.0, 0.0, 1.0], distance: 9.0, yaw: 25.0, pitch: 20.0, fov: 40.0, ortho: false };
+        for (nom, coupe, verre) in [("simple", false, false), ("coupe, verre, miroir", true, true)] {
+            let rendre = |style: RenderStyle| {
+                let mut v = View3d::new();
+                poser_cube(&mut v, [-1.5, 0.0, 1.0], [0.8; 3], ROUGE, MAT);
+                poser_cube(&mut v, [1.2, 0.5, 0.9], [0.6, 0.6, 0.9], [0.3, 0.6, 0.9, 1.0], Material::default());
+                if verre {
+                    poser_cube(&mut v, [0.0, -1.2, 1.0], [0.9, 0.05, 1.0], [1.0; 4], VITRE);
+                    poser_cube(&mut v, [0.0, 2.2, 1.0], [1.5, 0.05, 1.0], [0.9, 0.9, 0.9, 1.0], MIROIR);
+                }
+                if coupe {
+                    v.set_section(Some(Plane { point: [0.0, 0.0, 1.2], normal: [0.0, 0.0, 1.0], cap_color: None }));
+                }
+                v.set_background_preset(BackgroundPreset::LightGrey);
+                v.set_ground_shadows(true);
+                v.set_render_style(style);
+                v.set_raytrace_denoise(false);
+                v.set_camera(camera);
+                v.render_with_samples(320, 240, None, 32).unwrap()
+            };
+            let (a, b) = (rendre(RenderStyle::RayTraced), rendre(RenderStyle::RayTracedRt));
+            if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+                let d = std::path::PathBuf::from(d);
+                a.save_png(d.join(format!("rt_shader_{}.png", nom.len()))).unwrap();
+                b.save_png(d.join(format!("rt_coeurs_{}.png", nom.len()))).unwrap();
+            }
+            let (mut somme, mut loin) = (0u64, 0usize);
+            for (p, q) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)) {
+                let e = (0..3).map(|k| (p[k] as i32 - q[k] as i32).unsigned_abs()).max().unwrap_or(0);
+                somme += (0..3).map(|k| (p[k] as i32 - q[k] as i32).unsigned_abs() as u64).sum::<u64>();
+                loin += usize::from(e > 24);
+            }
+            let pixels = (a.width * a.height) as f64;
+            let moyen = somme as f64 / (pixels * 3.0);
+            let part = loin as f64 / pixels;
+            eprintln!("{nom} : ecart moyen {moyen:.3} / 255, {:.2} % de pixels a plus de 24", part * 100.0);
+            assert!(moyen < 1.5 && part < 0.02, "{nom} : ecart moyen {moyen:.3}, {:.2} % loin", part * 100.0);
+        }
+    }
+
+    /// Banc (ignore ; `cargo test --release --features view3d -- --ignored
+    /// --nocapture comparer_shader_et_coeurs_rt`) : `RayTraced` (parcours par
+    /// le shader) contre `RayTracedRt` (coeurs RT), hors fenetre, en 1280 x 720.
+    /// Pour chaque scene : la preparation (arbre sur le CPU ou BLAS sur la
+    /// carte, jusqu'au premier echantillon), puis le temps d'un echantillon
+    /// par pixel et le debit, et l'ecart entre les deux images.
+    #[test]
+    #[ignore]
+    fn comparer_shader_et_coeurs_rt() {
+        if !View3d::rt_cores_available() {
+            eprintln!("pas de coeurs RT : banc saute");
+            return;
+        }
+        let (l, h) = (1280u32, 720u32);
+        let scene = |lourde: bool, style: RenderStyle| {
+            let mut v = View3d::new();
+            let n = if lourde { 8 } else { 1 };
+            for k in 0..n {
+                let id = v.add_mesh(sphere_250k());
+                let (x, y) = ((k % 4) as f32 * 4.5 - 6.75, (k / 4) as f32 * 4.5 - 2.25 * (n / 4).min(1) as f32);
+                let couleur = [0.3 + 0.08 * k as f32, 0.55, 0.85 - 0.08 * k as f32, 1.0];
+                v.set_instance(id, Instance { color: couleur, transform: Mat4::from_translation(Vec3::new(x, y, 0.0)).to_cols_array_2d(), ..Default::default() });
+                v.set_instance_material(id, Material { roughness: 0.35, ..Material::default() });
+            }
+            if lourde {
+                poser_cube(&mut v, [0.0, -5.0, 1.5], [6.0, 0.05, 1.5], [1.0; 4], VITRE);
+                poser_cube(&mut v, [0.0, 5.5, 2.0], [8.0, 0.05, 2.0], [0.9, 0.9, 0.9, 1.0], MIROIR);
+                v.set_section(Some(Plane { point: [0.0, 0.0, 3.2], normal: [0.0, 0.0, 1.0], cap_color: None }));
+            }
+            v.set_background_preset(BackgroundPreset::LightGrey);
+            v.set_ground_shadows(true);
+            v.set_raytrace_denoise(false);
+            v.set_render_style(style);
+            v.set_view(StdView::Iso);
+            v
+        };
+        // Le plus court de trois rendus (le cout fixe d'un rendu varie).
+        let chrono = |v: &View3d, n: u32| {
+            let mut meilleur = (f64::MAX, None);
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let image = v.render_with_samples(l, h, None, n).unwrap();
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if ms < meilleur.0 {
+                    meilleur = (ms, Some(image));
+                }
+            }
+            (meilleur.0, meilleur.1.expect("un rendu"))
+        };
+        let premier = |v: &View3d| {
+            let t = std::time::Instant::now();
+            v.render_with_samples(l, h, None, 1).unwrap();
+            t.elapsed().as_secs_f64() * 1000.0
+        };
+        eprintln!("coeurs RT : {}", crate::view3d::PontRt::materiel().map(|m| m.nom.clone()).unwrap_or_default());
+        for (nom, lourde) in [("1 sphere de 250 000 triangles", false), ("8 spheres (2 M de triangles), verre, miroir, coupe", true)] {
+            let mut images = vec![];
+            for style in [RenderStyle::RayTraced, RenderStyle::RayTracedRt] {
+                let v = scene(lourde, style);
+                let premiere = premier(&v);
+                let (une, _) = chrono(&v, 1);
+                let (beaucoup, image) = chrono(&v, 257);
+                let par = (beaucoup - une) / 256.0;
+                eprintln!("{nom} | {:<18} | preparation {:7.0} ms | {:6.2} ms par echantillon | {:6.1} echantillons/s", style.label(), premiere - une, par, 1000.0 / par);
+                images.push(image);
+            }
+            let (a, b) = (&images[0], &images[1]);
+            let ecart = a.rgba.iter().zip(&b.rgba).map(|(p, q)| (*p as i32 - *q as i32).unsigned_abs() as u64).sum::<u64>() as f64 / a.rgba.len() as f64;
+            eprintln!("{nom} | ecart moyen entre les deux images : {ecart:.3} / 255");
+            if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+                let d = std::path::PathBuf::from(d);
+                a.save_png(d.join(format!("banc_shader_{}.png", lourde as u8))).unwrap();
+                b.save_png(d.join(format!("banc_rt_{}.png", lourde as u8))).unwrap();
+            }
+        }
     }
 }
