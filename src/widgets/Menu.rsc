@@ -493,6 +493,7 @@ mod tests {
     /// `MenuIcon::Record` : un disque plein de la taille de Play ; gris s'il
     /// est grise, rouge s'il est actif, rouge vif pendant l'enregistrement
     /// (`active`). Lu au centre de chaque bouton de la barre rendue.
+    #[cfg(feature = "testing")]
     #[test]
     fn le_bouton_d_enregistrement_est_un_disque_rouge() {
         let menus = vec![Menu::new("Fichier", vec![])];

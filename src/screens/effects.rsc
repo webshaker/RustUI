@@ -27,6 +27,8 @@ pub(crate) enum Effet {
     },
     Ecran(String),
     Copier(String),
+    /// Le focus au champ nomme (`Input::id`).
+    Focus(String),
     Quitter,
 }
 
@@ -97,6 +99,12 @@ pub fn show_screen(name: &str) {
 /// Copie `text` dans le presse-papiers.
 pub fn copy_to_clipboard(text: impl Into<String>) {
     demander(Effet::Copier(text.into()));
+}
+
+/// Donne le focus au champ de saisie nomme `id` (`Input::id`), le curseur a
+/// la fin du texte : `Ctrl+F` qui ouvre une barre de recherche.
+pub fn focus_input(id: &str) {
+    demander(Effet::Focus(id.into()));
 }
 
 /// Ferme l'application.

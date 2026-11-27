@@ -430,9 +430,28 @@ pub struct Input {
     pub(crate) action: usize,
     pub(crate) width: Option<f32>,
     pub(crate) size: u16,
+    /// `on_submit` : un `Box<dyn Fn(&mut D)>`, le type des donnees n'etant
+    /// connu que du panneau, qui l'enregistre a l'affichage (`sur_entree`).
+    pub(crate) soumettre: Option<Box<dyn std::any::Any>>,
+    pub(crate) sur_entree: Option<usize>,
+    /// `id` : le nom donne au champ, pour `focus_input`.
+    pub(crate) nom: Option<String>,
 }
 
 impl Input {
+    /// Appelee a l'appui sur Entree dans le champ.
+    pub fn on_submit<D: 'static>(&mut self, action: impl Fn(&mut D) + 'static) -> &mut Self {
+        let f: Box<dyn Fn(&mut D)> = Box::new(action);
+        self.soumettre = Some(Box::new(f));
+        self
+    }
+
+    /// Nomme le champ : `rust_ui::focus_input(name)` lui donne le focus.
+    pub fn id(&mut self, name: impl Into<String>) -> &mut Self {
+        self.nom = Some(name.into());
+        self
+    }
+
     /// Largeur fixe, en pixels.
     pub fn width(&mut self, pixels: f32) -> &mut Self {
         self.width = Some(pixels);
@@ -450,6 +469,12 @@ impl Input {
         let mut t = text_input(&self.placeholder, &self.value).size(self.size).padding(4).on_input(move |t| Msg::Text(i, t));
         if let Some(w) = self.width {
             t = t.width(w);
+        }
+        if let Some(k) = self.sur_entree {
+            t = t.on_submit(Msg::Action(k));
+        }
+        if let Some(nom) = self.nom {
+            t = t.id(text_input::Id::new(nom));
         }
         t.into()
     }

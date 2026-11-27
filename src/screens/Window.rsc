@@ -418,8 +418,13 @@ impl<D: 'static> Moteur<D> {
                 }
             }
             Msg::Action(i) => {
-                if let Some(Action::Simple(f)) = self.actions.borrow().get(i) {
-                    executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d));
+                match self.actions.borrow().get(i) {
+                    Some(Action::Simple(f)) => executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d)),
+                    Some(Action::Brute(f)) => match f.downcast_ref::<Box<dyn Fn(&mut D)>>() {
+                        Some(f) => executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d)),
+                        None => debug_assert!(false, "Input::on_submit : l'action ne prend pas le document de cette fenetre"),
+                    },
+                    _ => {}
                 }
                 self.menu_ouvert = None;
                 self.sous_menu = None;
@@ -547,6 +552,10 @@ impl<D: 'static> Moteur<D> {
             match e {
                 Effet::Ecran(nom) => self.fenetre.affiche = self.fenetre.indice(&nom),
                 Effet::Copier(t) => taches.push(iced::clipboard::write(t)),
+                Effet::Focus(nom) => {
+                    // `focus` met aussi le curseur a la fin du texte.
+                    taches.push(iced::widget::text_input::focus(iced::widget::text_input::Id::new(nom)));
+                }
                 Effet::Quitter => taches.push(iced::exit()),
                 Effet::Fichier { titre, filtres, choix, dossier, suite } => {
                     let id = self.prochaine_suite;
@@ -767,6 +776,34 @@ mod tests {
         let _ = m.vue();
         let _ = m.mise_a_jour(Msg::Text(0, "Bonjour".into()));
         assert_eq!(m.doc.titre, "Bonjour");
+    }
+
+    /// `Input::on_submit` : Entree appelle l'action (`Msg::Action` de son
+    /// rang) ; `focus_input` demande le focus du champ nomme par `Input::id`.
+    #[test]
+    fn entree_dans_un_champ_et_focus_demande() {
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let a = w.add_screen("a");
+        a.add_panel(|_, p: &mut Panel<Doc>, d| {
+            p.add_input("Chercher", &d.titre, |d: &mut Doc, t| d.titre = t)
+                .id("recherche")
+                .on_submit(|d: &mut Doc| d.compteur += 1);
+            p.add_button("Ctrl+F", |_: &mut Doc| crate::focus_input("recherche"));
+        });
+        w.show("a");
+        let mut m = Moteur::new(w, Doc::default());
+        let _ = m.vue();
+        // Rangs : 0 la saisie, 1 le bouton, 2 Entree (enregistree a l'affichage du panneau).
+        let _ = m.mise_a_jour(Msg::Action(2));
+        let _ = m.mise_a_jour(Msg::Action(2));
+        assert_eq!(m.doc.compteur, 2);
+        let _ = m.mise_a_jour(Msg::Text(0, "abc".into()));
+        assert_eq!(m.doc.titre, "abc");
+        // Le bouton demande le focus : l'effet est pris par le moteur.
+        let _ = m.mise_a_jour(Msg::Action(1));
+        assert!(super::super::effects::prendre().is_empty(), "l'effet Focus est execute par le moteur");
+        crate::focus_input("recherche");
+        assert!(matches!(&super::super::effects::prendre()[..], [Effet::Focus(n)] if n == "recherche"));
     }
 
     /// RUSTUI_CAPTURE=dossier : enregistre l'accueil en PNG pour le regarder.

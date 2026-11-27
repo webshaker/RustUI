@@ -78,6 +78,9 @@ pub(crate) type SurEvenement<D> = Box<dyn Fn(&mut D, &Payload)>;
 
 pub(crate) enum Action<D> {
     Simple(Box<dyn Fn(&mut D)>),
+    /// Un `Box<dyn Fn(&mut D)>` donne a un element qui ne connait pas `D`
+    /// (`Input::on_submit`) : le moteur le reconnait a l'appel.
+    Brute(Box<dyn std::any::Any>),
     Text(SurTexte<D>),
     Toggle(SurCase<D>),
     Event(SurEvenement<D>),
@@ -272,7 +275,7 @@ pub class Panel<'a, D> {
     /// Un champ de saisie ; `on_change` recoit le texte a chaque frappe.
     pub fn add_input(&mut self, placeholder: &str, value: &str, on_change: impl Fn(&mut D, String) + 'static) -> &mut Input {
         let i = enregistrer(self.actions, Action::Text(Box::new(on_change)));
-        self.items.push(Item::Input(Input { placeholder: placeholder.into(), value: value.into(), action: i, width: None, size: 13 }));
+        self.items.push(Item::Input(Input { placeholder: placeholder.into(), value: value.into(), action: i, width: None, size: 13, soumettre: None, sur_entree: None, nom: None }));
         match self.items.last_mut() {
             Some(Item::Input(t)) => t,
             _ => unreachable!(),
@@ -678,7 +681,20 @@ pub class Panel<'a, D> {
         let horizontal = self.horizontal;
         let espacement = self.espacement.unwrap_or(8);
         let centre = self.centre;
-        let items: Vec<Element<'a, Msg>> = self.items.into_iter().map(Item::view).collect();
+        let actions = self.actions;
+        let items: Vec<Element<'a, Msg>> = self
+            .items
+            .into_iter()
+            .map(|item: Item<'a, D>| match item {
+                Item::Input(mut t) => {
+                    if let Some(f) = t.soumettre.take() {
+                        t.sur_entree = Some(enregistrer(actions, Action::Brute(f)));
+                    }
+                    t.view()
+                }
+                item => item.view(),
+            })
+            .collect();
         if horizontal {
             row(items).spacing(espacement).align_y(iced::Alignment::Center).into()
         } else if centre {

@@ -1047,9 +1047,13 @@ where
 
         let translation = text_bounds.position() - Point::ORIGIN - Vector::new(dx, 0.0);
 
-        if let Some(focus) = state.focus.as_ref() {
+        // La selection se voit aussi sans le focus (une recherche dont le
+        // champ a le focus selectionne le texte trouve), dans une teinte
+        // attenuee ; le curseur clignotant, lui, seulement avec le focus.
+        let focus = state.focus.as_ref();
+        {
             match internal.editor.cursor() {
-                Cursor::Caret(position) if focus.is_cursor_visible() => {
+                Cursor::Caret(position) if focus.is_some_and(|f| f.is_cursor_visible()) => {
                     let cursor =
                         Rectangle::new(
                             position + translation,
@@ -1084,7 +1088,7 @@ where
                                 bounds: range,
                                 ..renderer::Quad::default()
                             },
-                            style.selection,
+                            selection_sans_focus(style.selection, focus.is_some()),
                         );
                     }
                 }
@@ -1562,6 +1566,12 @@ fn defilement_h<H: text::Highlighter>(
     d
 }
 
+/// La teinte de la selection : celle du style avec le focus, a moitie
+/// transparente sans.
+fn selection_sans_focus(couleur: Color, focus: bool) -> Color {
+    if focus { couleur } else { Color { a: couleur.a * 0.5, ..couleur } }
+}
+
 /// Epaisseur des barres de defilement.
 const EPAISSEUR: f32 = 6.0;
 
@@ -1770,6 +1780,40 @@ mod curseur_souris {
         let (arbre, racine) = crate::testing::capture::disposer(&editeur, &renderer, 200, 100);
         let i = editeur.as_widget().mouse_interaction(&arbre, Layout::new(&racine), mouse::Cursor::Available(Point::new(100.0, 92.0)), &Rectangle::with_size(Size::new(200.0, 100.0)), &renderer);
         assert_eq!(i, mouse::Interaction::Text);
+    }
+
+    /// Sans le focus (le champ d'une recherche l'a) : `perform` selectionne
+    /// loin en bas, le texte defile jusqu'a la selection et elle se dessine,
+    /// attenuee.
+    #[test]
+    fn la_selection_se_voit_sans_le_focus() {
+        let texte = (1..=40).map(|i| format!("ligne numero {i}")).collect::<Vec<_>>().join("\n");
+        let mut content = Content::with_text(&texte);
+        let rendre = |content: &Content| {
+            let editeur: Element<'_, ()> = TextEditor::new(content).on_action(|_| ()).height(100).into();
+            crate::testing::capture::rendre(&editeur, 200, 100)
+        };
+        let _ = rendre(&content);
+        assert_eq!(content.0.borrow().editor.buffer().scroll().line, 0);
+
+        // Ligne 35 : le curseur seul (rien de dessine sans le focus), puis la ligne selectionnee.
+        content.perform(Action::Move(Motion::DocumentStart));
+        for _ in 0..34 {
+            content.perform(Action::Move(Motion::Down));
+        }
+        let sans = rendre(&content);
+        let haut = content.0.borrow().editor.buffer().scroll().line;
+        assert!(haut > 25, "le texte defile jusqu'au curseur : {haut}");
+        content.perform(Action::Select(Motion::End));
+        assert_eq!(content.selection().as_deref(), Some("ligne numero 35"));
+        let avec = rendre(&content);
+        let changes = sans.pixels().iter().zip(avec.pixels()).filter(|(a, b)| a != b).count();
+        assert!(changes > 300, "la selection est dessinee : {changes} pixels");
+
+        // Attenuee : la moitie de l'opacite du style.
+        let c = Color::from_rgba(0.2, 0.4, 0.8, 0.9);
+        assert_eq!(selection_sans_focus(c, true), c);
+        assert!((selection_sans_focus(c, false).a - 0.45).abs() < 1e-6);
     }
 
     /// Met en page `content` (200 x 100, marge 5), lui passe `e` en `p` et
