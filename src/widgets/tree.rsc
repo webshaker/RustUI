@@ -153,27 +153,33 @@ pub fn tree<'a, Message: Clone + 'a>(
     bascule: impl Fn(&str) -> Message,
 ) -> Element<'a, Message> {
     let mut lignes = Vec::new();
+    let mut choisie = None;
     for n in noeuds {
-        empiler(&mut lignes, n, ouverts, 0, &bascule);
+        empiler(&mut lignes, &mut choisie, n, ouverts, 0, &bascule);
     }
-    column(lignes).spacing(1).into()
+    // Le defilement suit la ligne choisie quand elle change.
+    crate::widgets::SuiviSelection::new(column(lignes).spacing(1), choisie).into()
 }
 
 /// Aplatit le sous-arbre en lignes, en n'y faisant descendre que ce qui est
 /// ouvert : un arbre profond ne coute rien tant qu'il est replie.
 fn empiler<'a, Message: Clone + 'a>(
     lignes: &mut Vec<Element<'a, Message>>,
+    choisie: &mut Option<(String, usize)>,
     n: Node<Message>,
     ouverts: &Expanded,
     niveau: u16,
     bascule: &impl Fn(&str) -> Message,
 ) {
+    if n.selected && choisie.is_none() {
+        *choisie = Some((n.key.clone(), lignes.len()));
+    }
     let ouvert = ouverts.contains(&n.key);
     let a_des_enfants = !n.children.is_empty();
     lignes.push(ligne(&n, ouvert, a_des_enfants, niveau, bascule));
     if ouvert {
         for enfant in n.children {
-            empiler(lignes, enfant, ouverts, niveau + 1, bascule);
+            empiler(lignes, choisie, enfant, ouverts, niveau + 1, bascule);
         }
     }
 }
@@ -496,13 +502,13 @@ mod tests {
     fn un_sous_arbre_replie_ne_produit_aucune_ligne() {
         let racine = feuille("a").children(vec![feuille("b").children(vec![feuille("c")])]);
         let mut lignes = Vec::new();
-        empiler(&mut lignes, racine, &Expanded::new(), 0, &deplier);
+        empiler(&mut lignes, &mut None, racine, &Expanded::new(), 0, &deplier);
         assert_eq!(lignes.len(), 1, "seule la racine est rendue");
 
         let racine = feuille("a").children(vec![feuille("b").children(vec![feuille("c")])]);
         let ouverts: Expanded = ["a".to_string()].into_iter().collect();
         let mut lignes = Vec::new();
-        empiler(&mut lignes, racine, &ouverts, 0, &deplier);
+        empiler(&mut lignes, &mut None, racine, &ouverts, 0, &deplier);
         assert_eq!(lignes.len(), 2, "« a » ouvert montre « b », pas « c »");
     }
 }

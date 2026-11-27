@@ -411,7 +411,14 @@ impl<D: 'static> Moteur<D> {
         // Un menu contextuel qui vient de s'ouvrir retient la souris.
         self.contextes();
         // Ce que les actions ont demande en plus (fichier, ecran, quitter...).
-        Task::batch([tache, self.effets()])
+        // Avec un arbre a l'ecran : le defilement suit sa ligne choisie, si
+        // elle a change (apres la nouvelle mise en page).
+        let suivre = if crate::widgets::suivi_selection::arbre_vu() {
+            iced::advanced::widget::operate(crate::widgets::suivi_selection::Reveler::default())
+        } else {
+            Task::none()
+        };
+        Task::batch([tache, self.effets(), suivre])
     }
 
     fn traiter(&mut self, m: Msg) -> Task<Msg> {
