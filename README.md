@@ -137,7 +137,7 @@ pour le même besoin.
 
 ## `layer` — la pièce la moins évidente et la plus précieuse
 
-En iced 0.13, **un canvas ne rogne pas ce qu'il dessine** : `Frame::with_clip`
+En iced 0.13 (non reverifie en 0.14, le calque reste), **un canvas ne rogne pas ce qu'il dessine** : `Frame::with_clip`
 ne s'applique qu'aux maillages et `container.clip(true)` ne pose pas de calque
 GPU. Une image zoomée déborde donc sur le menu et jusque dans la barre de
 titre.
@@ -158,7 +158,7 @@ qu'on affiche, ne décident de rien. Ce n'est qu'un paquet de fonctions qui rend
 L'état d'ouverture d'un arbre, le menu déroulé, la sélection : tout cela vit
 chez l'appelant.
 
-Ses dépendances : `iced` (et ses sous-crates, pour l'éditeur de code) et `rfd`
+Ses dépendances : `iced` 0.14 (et ses sous-crates, pour l'éditeur de code ; wgpu 27 pour la vue 3D) et `rfd`
 (dialogues de fichier de `Window`). Rien de métier : le jour où quelqu'un en
 ajoute une autre, elle se voit dans `Cargo.toml`.
 

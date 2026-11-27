@@ -17,7 +17,7 @@ use std::sync::atomic::Ordering;
 #[cfg(feature = "view3d")]
 use glam::{Mat4, Vec3};
 #[cfg(feature = "view3d")]
-use iced::widget::shader::wgpu;
+use iced::wgpu;
 #[cfg(feature = "view3d")]
 use wgpu::util::DeviceExt;
 
@@ -240,21 +240,22 @@ pub(crate) class Traceur {
         let disposition_affichage = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("view3d rendu affichage"), entries: &[uniforme(f), stockage(1, true, f), stockage(2, true, f), stockage(3, true, f)] });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu"), source: wgpu::ShaderSource::Wgsl(SOURCE.into()) });
         let agencement = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d rendu"), bind_group_layouts: &[&disposition_calcul], push_constant_ranges: &[] });
-        let calcul = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d rendu"), layout: Some(&agencement), module: &module, entry_point: "cs_rendu" });
+        let calcul = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d rendu"), layout: Some(&agencement), module: &module, entry_point: Some("cs_rendu"), compilation_options: Default::default(), cache: None });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d rendu affichage"), source: wgpu::ShaderSource::Wgsl(SOURCE_AFFICHAGE.into()) });
         let agencement = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d rendu affichage"), bind_group_layouts: &[&disposition_affichage], push_constant_ranges: &[] });
         let affichage = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d rendu affichage"),
             layout: Some(&agencement),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_plein", buffers: &[] },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_plein"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: "fs_afficher", targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_afficher"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
             multiview: None,
+            cache: None,
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("view3d debruiteur"), source: wgpu::ShaderSource::Wgsl(SOURCE_DEBRUITEUR.into()) });
-        let passe = |point: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d debruiteur"), layout: None, module: &module, entry_point: point });
+        let passe = |point: &str| device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("view3d debruiteur"), layout: None, module: &module, entry_point: Some(point), compilation_options: Default::default(), cache: None });
         let (preparation, atrous) = (passe("cs_preparer"), passe("cs_atrous"));
         let pas = [1u32, 2, 4, 8, 16].iter().map(|&p| tampon(device, "view3d debruiteur pas", bytemuck::cast_slice(&[p, 0, 0, 0]), wgpu::BufferUsages::UNIFORM)).collect();
         Some(Traceur {
@@ -561,7 +562,7 @@ pub(crate) class Traceur {
             // n'affiche que la moyenne (apres eux dans la file du GPU).
             // Le GPU a-t-il fini ce qu'on lui a envoye ? Sinon, il est en
             // retard : cette image mesure (et attend), le travail ne s'empile pas.
-            let en_retard = !device.poll(wgpu::Maintain::Poll).is_queue_empty();
+            let en_retard = !device.poll(wgpu::PollType::Poll).is_ok_and(|s| s.is_queue_empty());
             let k = if vrt.cout > 0.0 {
                 let possible = BUDGET_IMAGE_MS / vrt.cout + vrt.report;
                 // Au plus le double de l'image precedente (une duree perimee
@@ -595,13 +596,13 @@ pub(crate) class Traceur {
                 self.lancer(&mut e, cle);
                 if mesurer {
                     // Ce qui precede dans la file d'abord (hors mesure).
-                    device.poll(wgpu::Maintain::Wait);
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 }
                 let debut = std::time::Instant::now();
                 queue.submit([e.finish()]);
                 let vrt = self.vues.get_mut(&cle).expect("vue prete");
                 if mesurer {
-                    device.poll(wgpu::Maintain::Wait);
+                    let _ = device.poll(wgpu::PollType::wait_indefinitely());
                     let ms = debut.elapsed().as_secs_f64() * 1000.0 / k as f64;
                     // Les premieres mesures apres un changement telles quelles (le
                     // GPU sort souvent du repos : la toute premiere est lente) ;

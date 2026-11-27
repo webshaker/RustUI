@@ -71,7 +71,7 @@ impl Text {
     }
 
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
-        let mut t = text(self.content).size(self.size).color(self.color);
+        let mut t = text(self.content).size(u32::from(self.size)).color(self.color);
         if self.mono {
             t = t.font(Font::MONOSPACE);
         }
@@ -250,7 +250,7 @@ impl Button {
             Kind::Flat => [1, 4],
             Kind::Link | Kind::Swatch(_) => [0, 0],
         });
-        let mut libelle = text(self.label).size(taille);
+        let mut libelle = text(self.label).size(u32::from(taille));
         if self.mono {
             libelle = libelle.font(Font::MONOSPACE);
         }
@@ -264,10 +264,10 @@ impl Button {
             #[cfg(feature = "image")]
             _ if image.is_some() => {
                 let cote = self.size.unwrap_or(32);
-                iced::widget::image(image.unwrap_or_default()).width(cote).height(cote).into()
+                icone(image.unwrap_or_default(), u32::from(cote))
             }
-            (Kind::Swatch(_), _) => Space::new(18, 18).into(),
-            (_, Some((d, c))) => column![libelle, text(d).size(taille.saturating_sub(2)).color(c)].spacing(1).into(),
+            (Kind::Swatch(_), _) => Space::new().width(18).height(18).into(),
+            (_, Some((d, c))) => column![libelle, text(d).size(u32::from(taille.saturating_sub(2))).color(c)].spacing(1).into(),
             (_, None) => libelle.into(),
         };
         let choisi = self.selected;
@@ -296,6 +296,18 @@ impl Button {
     }
 }
 
+/// L'image `chemin` en carre de `cote` pixels ; une place vide si le fichier
+/// n'existe pas. Le moteur logiciel d'iced 0.14 (tiny-skia : tests, machine
+/// sans GPU) panique au second dessin d'une image qu'il n'a pas pu lire.
+#[cfg(feature = "image")]
+fn icone<'a>(chemin: std::path::PathBuf, cote: u32) -> Element<'a, Msg> {
+    if chemin.is_file() {
+        iced::widget::image(chemin).width(cote).height(cote).into()
+    } else {
+        Space::new().width(cote).height(cote).into()
+    }
+}
+
 /// Largeur d'une entree du panneau d'un `add_image_menu`.
 #[cfg(feature = "image")]
 const LARGEUR_ENTREE: f32 = 150.0;
@@ -311,7 +323,7 @@ const HAUTEUR_SECTION: f32 = 24.0;
 /// icone a gauche et libelle a droite, surlignees au survol.
 #[cfg(feature = "image")]
 fn panneau_d_images<'a>(colonnes: usize, elements: Vec<ElementImage>) -> Element<'a, Msg> {
-    use iced::widget::{Row, image, row};
+    use iced::widget::{Row, row};
     use iced::Alignment;
     // Les lignes de la grille (`Ok`) et les titres (`Err`) : une section
     // coupe la ligne en cours.
@@ -331,7 +343,7 @@ fn panneau_d_images<'a>(colonnes: usize, elements: Vec<ElementImage>) -> Element
             Err(titre) => {
                 // Un trait fin apres ce qui precede, puis le titre.
                 if i > 0 {
-                    lignes = lignes.push(container(Space::new(largeur, 1)).style(|_| container::Style { background: Some(BORDER.into()), ..Default::default() }));
+                    lignes = lignes.push(container(Space::new().width(largeur).height(1)).style(|_| container::Style { background: Some(BORDER.into()), ..Default::default() }));
                 }
                 lignes = lignes.push(
                     container(text(titre).size(13).color(TEXT_SECONDARY))
@@ -345,7 +357,7 @@ fn panneau_d_images<'a>(colonnes: usize, elements: Vec<ElementImage>) -> Element
         };
         let mut ligne = Row::new().spacing(2);
         for e in entrees {
-            let contenu = row![image(e.icone).width(24).height(24), text(e.libelle).size(13).color(TEXT)].spacing(10).align_y(Alignment::Center);
+            let contenu = row![icone(e.icone, 24), text(e.libelle).size(13).color(TEXT)].spacing(10).align_y(Alignment::Center);
             let b = button(contenu)
                 .padding([0, 10])
                 .width(LARGEUR_ENTREE)
@@ -466,7 +478,7 @@ impl Input {
 
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
         let i = self.action;
-        let mut t = text_input(&self.placeholder, &self.value).size(self.size).padding(4).on_input(move |t| Msg::Text(i, t));
+        let mut t = text_input(&self.placeholder, &self.value).size(u32::from(self.size)).padding(4).on_input(move |t| Msg::Text(i, t));
         if let Some(w) = self.width {
             t = t.width(w);
         }
@@ -474,7 +486,7 @@ impl Input {
             t = t.on_submit(Msg::Action(k));
         }
         if let Some(nom) = self.nom {
-            t = t.id(text_input::Id::new(nom));
+            t = t.id(iced::widget::Id::from(nom));
         }
         t.into()
     }
@@ -497,6 +509,6 @@ impl CheckBox {
 
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
         let i = self.action;
-        checkbox(self.label, self.checked).size(14).text_size(self.text_size).on_toggle(move |v| Msg::Toggle(i, v)).into()
+        checkbox(self.checked).label(self.label).size(14).text_size(u32::from(self.text_size)).on_toggle(move |v| Msg::Toggle(i, v)).into()
     }
 }

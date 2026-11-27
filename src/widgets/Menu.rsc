@@ -292,7 +292,7 @@ pub fn menu_bar_with_buttons<'a, Message: Clone + 'a>(
     .spacing(2)
     .padding(4);
     if !buttons.is_empty() {
-        barre = barre.push(Space::with_width(8));
+        barre = barre.push(Space::new().width(8));
         for b in buttons {
             barre = barre.push(icon_button(b));
         }
@@ -372,7 +372,7 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
     ouvrir_sous: impl Fn(usize) -> Message,
 ) -> Element<'a, Message> {
     let Some(i) = ouvert.filter(|i| *i < menus.len()) else {
-        return Space::new(0, 0).into();
+        return Space::new().width(0).height(0).into();
     };
 
     let boutons: Vec<Element<'a, Message>> = menus[i]
@@ -397,7 +397,7 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
         let largeur = largeur_sous_menu(enfants);
         let boutons = enfants.iter().map(|c| item_button(c, [8, 20])).collect();
         // Colle au deroulant : le passage de la souris ne rencontre aucune zone de fermeture.
-        groupes = groupes.push(column![Space::with_height(k as f32 * HAUTEUR_ITEM), boite_menu(boutons, largeur)]);
+        groupes = groupes.push(column![Space::new().height(k as f32 * HAUTEUR_ITEM), boite_menu(boutons, largeur)]);
     }
     let boite: Element<'a, Message> = groupes.into();
 
@@ -415,7 +415,7 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
     let zone =
         mouse_area(container(positionne).width(Length::Fill).height(Length::Fill)).on_press(fermer);
 
-    column![Space::with_height(HAUTEUR_BARRE), zone].into()
+    column![Space::new().height(HAUTEUR_BARRE), zone].into()
 }
 
 #[cfg(test)]
@@ -503,15 +503,15 @@ mod tests {
             BarButton::new(MenuIcon::Record, Essai(2)),
             BarButton::new(MenuIcon::Record, Essai(3)).active(true),
         ];
-        let barre = menu_bar_with_buttons(&menus, &boutons, None, Essai);
-        let racine = crate::testing::capture::layout_of(&barre, 400, 60);
+        let mut barre = menu_bar_with_buttons(&menus, &boutons, None, Essai);
+        let racine = crate::testing::capture::layout_of(&mut barre, 400, 60);
         let cases: Vec<iced::Rectangle> = racine.children()[0].children()[0].children().iter().map(|n| n.bounds()).collect();
         // Fichier, l'espace, quatre boutons, tous de la meme taille.
         assert_eq!(cases.len(), 6, "{cases:?}");
         for c in &cases[3..] {
             assert!((c.width - cases[2].width).abs() < 0.01 && (c.height - cases[2].height).abs() < 0.01, "{c:?} contre Play {:?}", cases[2]);
         }
-        let image = crate::testing::capture::rendre(&barre, 400, 60);
+        let image = crate::testing::capture::rendre(&mut barre, 400, 60);
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
             image.save_png(std::path::Path::new(&d).join("barre_enregistrement.png")).unwrap();
         }

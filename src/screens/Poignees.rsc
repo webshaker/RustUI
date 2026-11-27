@@ -7,7 +7,7 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
-use iced::{Element, Event, Length, Rectangle, Size, Vector, event, mouse};
+use iced::{Element, Event, Length, Rectangle, Size, Vector, mouse};
 
 use crate::colors::*;
 import { Msg } from "./Panel.rsc";
@@ -145,48 +145,48 @@ pub(crate) class Poignees<'a, Theme, Renderer> {
 
         // La mise en page est celle du contenu, telle quelle : `layout` designe
         // donc directement la ligne des places.
-        fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-            self.contenu.as_widget().layout(&mut tree.children[0], renderer, limits)
+        fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+            self.contenu.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
         }
 
-        fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
-            self.contenu.as_widget().operate(&mut tree.children[0], layout, renderer, operation);
+        fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+            self.contenu.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
         }
 
-        fn on_event(
+        fn update(
             &mut self,
             tree: &mut Tree,
-            event: Event,
+            event: &Event,
             layout: Layout<'_>,
             cursor: mouse::Cursor,
             renderer: &Renderer,
             clipboard: &mut dyn Clipboard,
             shell: &mut Shell<'_, Msg>,
             viewport: &Rectangle,
-        ) -> event::Status {
+        ) {
             let tiree = tree.state.downcast_ref::<Etat>().tiree;
             match (&event, tiree) {
                 (Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), None) => {
                     if let (Some(k), Some(p)) = (self.sous(layout, cursor), cursor.position()) {
                         let bordure = layout.children().nth(2 * k + 1).map(|l| self.segment(l.bounds()).0).unwrap_or(0.0);
                         tree.state.downcast_mut::<Etat>().tiree = Some((k, self.axe(p) - bordure));
-                        return event::Status::Captured;
+                        return shell.capture_event();
                     }
                 }
                 (Event::Mouse(mouse::Event::CursorMoved { position }), Some((k, ecart))) => {
                     if let Some(parts) = self.parts(layout, k, self.axe(*position) - ecart) {
                         shell.publish(Msg::Resize(self.split, parts));
                     }
-                    return event::Status::Captured;
+                    return shell.capture_event();
                 }
                 (Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), Some(_)) => {
                     tree.state.downcast_mut::<Etat>().tiree = None;
                     shell.publish(Msg::ResizeEnd(self.split));
-                    return event::Status::Captured;
+                    return shell.capture_event();
                 }
                 _ => {}
             }
-            self.contenu.as_widget_mut().on_event(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
+            self.contenu.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
         }
 
         fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
@@ -214,8 +214,8 @@ pub(crate) class Poignees<'a, Theme, Renderer> {
             self.contenu.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
         }
 
-        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
-            self.contenu.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, translation)
+        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
+            self.contenu.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
         }
     }
 }

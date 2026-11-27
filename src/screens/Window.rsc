@@ -312,12 +312,16 @@ pub class Window<D> {
             ..Default::default()
         };
         let moteur = Moteur::new(self, data);
-        iced::application(Moteur::<D>::titre, Moteur::<D>::mise_a_jour, Moteur::<D>::vue)
+        // iced 0.14 veut une fonction de demarrage `Fn` : elle n'est appelee qu'une fois.
+        let depart = std::cell::RefCell::new(Some((moteur, premiere)));
+        let demarrer = move || depart.borrow_mut().take().expect("demarrage appele une seule fois");
+        iced::application(demarrer, Moteur::<D>::mise_a_jour, Moteur::<D>::vue)
+            .title(Moteur::<D>::titre)
             .subscription(Moteur::<D>::abonnements)
-            .theme(|_| Theme::Dark)
+            .theme(|_: &Moteur<D>| Theme::Dark)
             .antialiasing(true)
             .window(reglages)
-            .run_with(move || (moteur, premiere))
+            .run()
     }
 }
 
@@ -554,7 +558,7 @@ impl<D: 'static> Moteur<D> {
                 Effet::Copier(t) => taches.push(iced::clipboard::write(t)),
                 Effet::Focus(nom) => {
                     // `focus` met aussi le curseur a la fin du texte.
-                    taches.push(iced::widget::text_input::focus(iced::widget::text_input::Id::new(nom)));
+                    taches.push(iced::widget::operation::focus(iced::widget::Id::from(nom)));
                 }
                 Effet::Quitter => taches.push(iced::exit()),
                 Effet::Fichier { titre, filtres, choix, dossier, suite } => {
@@ -697,7 +701,11 @@ impl<D: 'static> Moteur<D> {
     }
 
     fn abonnements(&self) -> Subscription<Msg> {
-        let mut a = vec![keyboard::on_key_press(|touche, mods| Some(Msg::Key(touche, mods)))];
+        // Les touches qu'aucun widget n'a prises (comme `on_key_press` en 0.13).
+        let mut a = vec![keyboard::listen().filter_map(|e| match e {
+            keyboard::Event::KeyPressed { key, modifiers, .. } => Some(Msg::Key(key, modifiers)),
+            _ => None,
+        })];
         if self.fenetre.sur_fermeture.is_some() {
             a.push(iced::window::close_requests().map(|_| Msg::Fermeture));
         }
@@ -812,7 +820,7 @@ mod tests {
     fn capture_de_l_accueil() {
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
             let m = moteur();
-            crate::testing::capture_png(&m.vue(), 900, 400, &std::path::PathBuf::from(d).join("accueil.png"));
+            crate::testing::capture_png(&mut m.vue(), 900, 400, &std::path::PathBuf::from(d).join("accueil.png"));
         }
     }
 
@@ -939,7 +947,7 @@ mod tests {
         let mut vue = m.vue();
         let mut arbre = Tree::new(&vue);
         let taille = Size::new(800.0, 600.0);
-        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let racine = vue.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
         let zone = Rectangle::with_size(taille);
         let mut messages = vec![];
         let evenements = [
@@ -949,9 +957,9 @@ mod tests {
         ];
         for (p, e) in evenements {
             let mut shell = Shell::new(&mut messages);
-            let _ = vue.as_widget_mut().on_event(
+            vue.as_widget_mut().update(
                 &mut arbre,
-                Event::Mouse(e),
+                &Event::Mouse(e),
                 layout::Layout::new(&racine),
                 mouse::Cursor::Available(p),
                 &renderer,
@@ -972,14 +980,14 @@ mod tests {
         let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(16.0)));
         let mut vue = m.vue();
         let mut arbre = Tree::new(&vue);
-        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(iced::Size::ZERO, taille));
+        let racine = vue.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(iced::Size::ZERO, taille));
         let mut messages = vec![];
         for _ in 0..2 {
             let mut shell = Shell::new(&mut messages);
             let p = Point::new(10.0, 10.0);
-            let _ = vue.as_widget_mut().on_event(
+            vue.as_widget_mut().update(
                 &mut arbre,
-                Event::Mouse(mouse::Event::CursorMoved { position: p }),
+                &Event::Mouse(mouse::Event::CursorMoved { position: p }),
                 layout::Layout::new(&racine),
                 mouse::Cursor::Available(p),
                 &renderer,
@@ -1141,11 +1149,11 @@ mod tests {
         let mut vue = m.vue();
         let mut arbre = Tree::new(&vue);
         let taille = Size::new(800.0, 600.0);
-        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let racine = vue.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
         let mut messages = vec![];
         for (p, e) in evenements {
             let mut shell = Shell::new(&mut messages);
-            let _ = vue.as_widget_mut().on_event(&mut arbre, Event::Mouse(*e), layout::Layout::new(&racine), mouse::Cursor::Available(*p), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+            vue.as_widget_mut().update(&mut arbre, &Event::Mouse(*e), layout::Layout::new(&racine), mouse::Cursor::Available(*p), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
         }
         messages
     }
@@ -1196,7 +1204,7 @@ mod tests {
         ouvrir(&mut m, Point::new(790.0, 590.0));
         // RUSTUI_CAPTURE=dossier : le menu en PNG, pour le regarder.
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
-            crate::testing::capture::rendre(&m.vue(), 800, 600).save_png(std::path::Path::new(&d).join("menu_contextuel.png")).unwrap();
+            crate::testing::capture::rendre(&mut m.vue(), 800, 600).save_png(std::path::Path::new(&d).join("menu_contextuel.png")).unwrap();
         }
         assert_eq!(m.ouverts.borrow()[0], Some(Point::new(790.0, 590.0)));
         let (x, y) = (800.0 - 250.0 - 4.0, 600.0 - 110.0 - 4.0);
@@ -1342,8 +1350,8 @@ mod tests {
         // La meme barre seule : la place de chaque bouton.
         let menus = vec![Menu::new("Fichier", vec![]), Menu::new("Aide", vec![])];
         let boutons: Vec<BarButton<Msg>> = [MenuIcon::Stop, MenuIcon::Play, MenuIcon::Pause].into_iter().map(|i| BarButton::new(i, Msg::Rien)).collect();
-        let barre = crate::menu_bar_with_buttons(&menus, &boutons, None, Msg::OpenMenu);
-        let racine = crate::testing::capture::layout_of(&barre, 800, 100);
+        let mut barre = crate::menu_bar_with_buttons(&menus, &boutons, None, Msg::OpenMenu);
+        let racine = crate::testing::capture::layout_of(&mut barre, 800, 100);
         let ligne = &racine.children()[0].children()[0];
         let cases: Vec<iced::Rectangle> = ligne.children().iter().map(|n| n.bounds()).collect();
         // Fichier, Aide, l'espace, trois boutons.
@@ -1372,7 +1380,7 @@ mod tests {
         assert_eq!((m.doc.lecture, m.doc.actions), (true, 1));
         // RUSTUI_CAPTURE=dossier : la barre en PNG (lecture en cours), pour la regarder.
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
-            crate::testing::capture::rendre(&m.vue(), 400, 120).save_png(std::path::Path::new(&d).join("barre_lecteur.png")).unwrap();
+            crate::testing::capture::rendre(&mut m.vue(), 400, 120).save_png(std::path::Path::new(&d).join("barre_lecteur.png")).unwrap();
         }
         // Pendant la lecture, Lecture est grise.
         cliquer(&mut m, 4);
@@ -1439,7 +1447,7 @@ mod tests {
         let taille = Size::new(800.0, 600.0);
         let mut vue = m.vue();
         let mut arbre = Tree::new(&vue);
-        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let racine = vue.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
         // Les deux boutons a image de la barre d'outils (image de 32, marges de 4).
         let mut boutons = vec![];
         chercher(Layout::new(&racine), 40.0, 40.0, &mut boutons);
@@ -1450,19 +1458,21 @@ mod tests {
         let mut messages = vec![];
         let base = |vue: &mut Element<'_, Msg>, arbre: &mut Tree, p: Point, e: Event, messages: &mut Vec<Msg>| {
             let mut shell = Shell::new(messages);
-            vue.as_widget_mut().on_event(arbre, e, Layout::new(&racine), Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille))
+            vue.as_widget_mut().update(arbre, &e, Layout::new(&racine), Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+            shell.event_status()
         };
         // Le panneau ouvert : passer un evenement a son calque (`None` : ferme).
         let calque = |vue: &mut Element<'_, Msg>, arbre: &mut Tree, p: Point, e: Event, messages: &mut Vec<Msg>| -> Option<event::Status> {
-            let mut ov = vue.as_widget_mut().overlay(arbre, Layout::new(&racine), &renderer, Vector::ZERO)?;
-            let noeud = ov.layout(&renderer, taille);
+            let mut ov = vue.as_widget_mut().overlay(arbre, Layout::new(&racine), &renderer, &Rectangle::with_size(taille), Vector::ZERO)?;
+            let noeud = ov.as_overlay_mut().layout(&renderer, taille);
             let mut shell = Shell::new(messages);
-            Some(ov.on_event(e, Layout::new(&noeud), Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell))
+            ov.as_overlay_mut().update(&e, Layout::new(&noeud), Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell);
+            Some(shell.event_status())
         };
         // Ouvert : le calque contient le panneau (310 x 132) ; ferme, il n'y a au plus que la bulle du bouton.
         let ouvert = |vue: &mut Element<'_, Msg>, arbre: &mut Tree| {
-            let Some(mut ov) = vue.as_widget_mut().overlay(arbre, Layout::new(&racine), &renderer, Vector::ZERO) else { return false };
-            let noeud = ov.layout(&renderer, taille);
+            let Some(mut ov) = vue.as_widget_mut().overlay(arbre, Layout::new(&racine), &renderer, &Rectangle::with_size(taille), Vector::ZERO) else { return false };
+            let noeud = ov.as_overlay_mut().layout(&renderer, taille);
             let mut trouves = vec![];
             chercher(Layout::new(&noeud), 310.0, 132.0, &mut trouves);
             !trouves.is_empty()
@@ -1479,9 +1489,9 @@ mod tests {
 
         // Sous le bouton : 2 colonnes de 150, 3 lignes de 40, espacement 2, marges 4.
         let panneau = {
-            let mut ov = vue.as_widget_mut().overlay(&mut arbre, Layout::new(&racine), &renderer, Vector::ZERO).expect("panneau ouvert");
+            let mut ov = vue.as_widget_mut().overlay(&mut arbre, Layout::new(&racine), &renderer, &Rectangle::with_size(taille), Vector::ZERO).expect("panneau ouvert");
             // Les calques sont groupes (racine en 0, 0) : le panneau est le noeud de sa taille.
-            let noeud = ov.layout(&renderer, taille);
+            let noeud = ov.as_overlay_mut().layout(&renderer, taille);
             let mut trouves = vec![];
             chercher(Layout::new(&noeud), 310.0, 132.0, &mut trouves);
             trouves.first().copied().expect("panneau de 310 x 132")
@@ -1517,7 +1527,7 @@ mod tests {
             key: Key::Named(Named::Escape),
             modified_key: Key::Named(Named::Escape),
             physical_key: Physical::Code(Code::Escape),
-            location: Location::Standard,
+            location: Location::Standard, repeat: false,
             modifiers: keyboard::Modifiers::empty(),
             text: None,
         });
@@ -1563,7 +1573,7 @@ mod tests {
         let taille = Size::new(800.0, 600.0);
         let mut vue = m.vue();
         let mut arbre = Tree::new(&vue);
-        let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let racine = vue.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
         let mut boutons = vec![];
         chercher(Layout::new(&racine), 40.0, 40.0, &mut boutons);
         boutons.dedup();
@@ -1571,7 +1581,7 @@ mod tests {
         let mut messages = vec![];
         {
             let mut shell = Shell::new(&mut messages);
-            let _ = vue.as_widget_mut().on_event(&mut arbre, Event::Mouse(Souris::ButtonPressed(Button::Left)), Layout::new(&racine), Cursor::Available(boutons[0].center()), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+            vue.as_widget_mut().update(&mut arbre, &Event::Mouse(Souris::ButtonPressed(Button::Left)), Layout::new(&racine), Cursor::Available(boutons[0].center()), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
         }
         // RUSTUI_CAPTURE=dossier : le panneau ouvert, avec ses deux sections.
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
@@ -1579,8 +1589,8 @@ mod tests {
                 .save_png(std::path::Path::new(&d).join("menu_images_sections.png"))
                 .unwrap();
         }
-        let mut ov = vue.as_widget_mut().overlay(&mut arbre, Layout::new(&racine), &renderer, Vector::ZERO).expect("panneau ouvert");
-        let noeud = ov.layout(&renderer, taille);
+        let mut ov = vue.as_widget_mut().overlay(&mut arbre, Layout::new(&racine), &renderer, &Rectangle::with_size(taille), Vector::ZERO).expect("panneau ouvert");
+        let noeud = ov.as_overlay_mut().layout(&renderer, taille);
         // Titre 24, deux lignes de 40, trait 1, titre 24, une ligne de 40 ;
         // 5 espacements de 2 et les marges de 4.
         let mut panneau = vec![];
@@ -1603,7 +1613,7 @@ mod tests {
         assert_eq!((clip.x, clip.y), (p.x + 4.0, titres[1].y + 26.0));
         for e in [Souris::ButtonPressed(Button::Left), Souris::ButtonReleased(Button::Left)] {
             let mut shell = Shell::new(&mut messages);
-            let _ = ov.on_event(Event::Mouse(e), Layout::new(&noeud), Cursor::Available(clip.center()), &renderer, &mut clipboard::Null, &mut shell);
+            ov.as_overlay_mut().update(&Event::Mouse(e), Layout::new(&noeud), Cursor::Available(clip.center()), &renderer, &mut clipboard::Null, &mut shell);
         }
         drop(ov);
         drop(vue);

@@ -56,7 +56,9 @@ fn confier(travail: Travail) {
 /// version.
 #[cfg(feature = "view3d")]
 pub(crate) class Atelier<K, T> {
-    taches: HashMap<K, (u64, mpsc::Receiver<T>)>,
+    /// La reception sous verrou : iced 0.14 veut un pipeline `Sync`, ce qu'un
+    /// `Receiver` seul n'est pas.
+    taches: HashMap<K, (u64, std::sync::Mutex<mpsc::Receiver<T>>)>,
 
     pub(crate) fn new() -> Self {
         Atelier { taches: HashMap::new() }
@@ -77,7 +79,8 @@ impl<K: Hash + Eq + Clone, T: Send + 'static> Atelier<K, T> {
         if let Some((v, reception)) = self.taches.get(&cle)
             && *v == version
         {
-            return match reception.try_recv() {
+            let recu = reception.lock().unwrap_or_else(|e| e.into_inner()).try_recv();
+            return match recu {
                 Ok(t) => {
                     self.taches.remove(&cle);
                     Some(t)
@@ -94,7 +97,7 @@ impl<K: Hash + Eq + Clone, T: Send + 'static> Atelier<K, T> {
         confier(Box::new(move || {
             let _ = envoi.send(travail());
         }));
-        self.taches.insert(cle, (version, reception));
+        self.taches.insert(cle, (version, std::sync::Mutex::new(reception)));
         None
     }
 

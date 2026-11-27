@@ -48,7 +48,7 @@ pub(crate) class Icone {
             Size::new(Length::Fixed(LARGEUR_ICONE), Length::Fixed(HAUTEUR_ICONE))
         }
 
-        fn layout(&self, _tree: &mut Tree, _renderer: &Renderer, _limits: &layout::Limits) -> layout::Node {
+        fn layout(&mut self, _tree: &mut Tree, _renderer: &Renderer, _limits: &layout::Limits) -> layout::Node {
             layout::Node::new(Size::new(LARGEUR_ICONE, HAUTEUR_ICONE))
         }
 

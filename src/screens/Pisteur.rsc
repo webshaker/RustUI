@@ -8,7 +8,7 @@ use std::rc::Rc;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, event, mouse};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
 
 import { Msg } from "./Panel.rsc";
 
@@ -41,31 +41,31 @@ pub(crate) class Pisteur<'a, Theme, Renderer> {
             tree.diff_children(std::slice::from_ref(&self.contenu));
         }
 
-        fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-            let noeud = self.contenu.as_widget().layout(&mut tree.children[0], renderer, limits);
+        fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+            let noeud = self.contenu.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
             self.taille.set(noeud.size());
             noeud
         }
 
-        fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
-            self.contenu.as_widget().operate(&mut tree.children[0], layout, renderer, operation);
+        fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+            self.contenu.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
         }
 
-        fn on_event(
+        fn update(
             &mut self,
             tree: &mut Tree,
-            event: Event,
+            event: &Event,
             layout: Layout<'_>,
             cursor: mouse::Cursor,
             renderer: &Renderer,
             clipboard: &mut dyn Clipboard,
             shell: &mut Shell<'_, Msg>,
             viewport: &Rectangle,
-        ) -> event::Status {
+        ) {
             if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
-                self.souris.set(position);
+                self.souris.set(*position);
             }
-            self.contenu.as_widget_mut().on_event(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
+            self.contenu.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
         }
 
         fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
@@ -76,8 +76,8 @@ pub(crate) class Pisteur<'a, Theme, Renderer> {
             self.contenu.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
         }
 
-        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
-            self.contenu.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, translation)
+        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
+            self.contenu.as_widget_mut().overlay(&mut tree.children[0], layout, renderer, viewport, translation)
         }
     }
 }

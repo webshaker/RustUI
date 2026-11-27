@@ -16,7 +16,7 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
-use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, event, mouse};
+use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
 import { PanneauDeroulant } from "./PanneauDeroulant.rsc";
 
@@ -58,51 +58,51 @@ pub(crate) class Deroulant<'a, Message> {
             self.bouton.as_widget().size_hint()
         }
 
-        fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-            self.bouton.as_widget().layout(&mut tree.children[0], renderer, limits)
+        fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+            self.bouton.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
         }
 
         fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
             self.bouton.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
         }
 
-        fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
-            self.bouton.as_widget().operate(&mut tree.children[0], layout, renderer, operation);
+        fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+            self.bouton.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
         }
 
-        fn on_event(
+        fn update(
             &mut self,
             tree: &mut Tree,
-            event: Event,
+            event: &Event,
             layout: Layout<'_>,
             cursor: mouse::Cursor,
             renderer: &Renderer,
             clipboard: &mut dyn Clipboard,
             shell: &mut Shell<'_, Message>,
             viewport: &Rectangle,
-        ) -> event::Status {
+        ) {
             // Le clic sur le bouton ouvre (ou ferme) : le bouton ne le recoit
             // pas, il n'a pas d'action a lui.
             if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))) && cursor.is_over(layout.bounds()) {
                 let ouvert = tree.state.downcast_mut::<Ouvert>();
                 ouvert.0 = !ouvert.0;
                 shell.invalidate_layout();
-                return event::Status::Captured;
+                return shell.capture_event();
             }
-            self.bouton.as_widget_mut().on_event(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
+            self.bouton.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
         }
 
         fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
             self.bouton.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
         }
 
-        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'_>, renderer: &Renderer, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, renderer: &Renderer, viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
             let Tree { state, children, .. } = tree;
             let ouvert = state.downcast_mut::<Ouvert>();
             let [arbre_bouton, arbre_panneau] = children.as_mut_slice() else { return None };
             if !ouvert.0 {
                 // Ferme : la bulle du bouton, s'il en a une.
-                return self.bouton.as_widget_mut().overlay(arbre_bouton, layout, renderer, translation);
+                return self.bouton.as_widget_mut().overlay(arbre_bouton, layout, renderer, viewport, translation);
             }
             let ancre = layout.bounds() + translation;
             Some(overlay::Element::new(Box::new(PanneauDeroulant::new(&mut self.panneau, arbre_panneau, ouvert, ancre))))

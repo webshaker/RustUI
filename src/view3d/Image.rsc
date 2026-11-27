@@ -267,7 +267,7 @@ fn tampon_legende(texte: &str, echelle: f32, fs: &mut iced_graphics::text::cosmi
     use iced_graphics::text::cosmic_text as ct;
     let mut b = ct::Buffer::new(fs, ct::Metrics::new(LEGENDE_TAILLE * echelle, LEGENDE_LIGNE * echelle));
     b.set_size(fs, None, None);
-    b.set_text(fs, texte, ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced);
+    b.set_text(fs, texte, &ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced, None);
     b.shape_until_scroll(fs, false);
     let (mut l, mut n) = (0.0f32, 0);
     for run in b.layout_runs() {
@@ -307,7 +307,7 @@ fn tampon_etiquette(texte: &str, taille: f32, echelle: f32, fs: &mut iced_graphi
     let ligne = taille * ETIQUETTE_LIGNE * echelle;
     let mut b = ct::Buffer::new(fs, ct::Metrics::new(taille * echelle, ligne));
     b.set_size(fs, None, None);
-    b.set_text(fs, texte, ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced);
+    b.set_text(fs, texte, &ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced, None);
     b.shape_until_scroll(fs, false);
     let (mut l, mut n) = (0.0f32, 0);
     for run in b.layout_runs() {
@@ -357,7 +357,7 @@ fn tampon_banniere(texte: &str, p: &PlaceBanniere, echelle: f32, fs: &mut iced_g
     let mut b = ct::Buffer::new(fs, ct::Metrics::new(p.taille * echelle, p.ligne * echelle));
     b.set_wrap(fs, ct::Wrap::WordOrGlyph);
     b.set_size(fs, Some(p.largeur_max * echelle), None);
-    b.set_text(fs, texte, ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced);
+    b.set_text(fs, texte, &ct::Attrs::new().family(ct::Family::SansSerif), ct::Shaping::Advanced, None);
     for ligne in b.lines.iter_mut() {
         ligne.set_align(Some(ct::Align::Center));
     }

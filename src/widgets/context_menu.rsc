@@ -95,7 +95,7 @@ pub(crate) fn poser<'a, Message: Clone + 'a>(
 
     // Cliquer n'importe ou ailleurs ferme le menu — au clic gauche comme au
     // droit : rouvrir ailleurs est le geste le plus frequent.
-    let fond = mouse_area(container(Space::new(0, 0)).width(Length::Fill).height(Length::Fill))
+    let fond = mouse_area(container(Space::new().width(0).height(0)).width(Length::Fill).height(Length::Fill))
         .on_press(fermer.clone())
         .on_right_press(fermer);
 

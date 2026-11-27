@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 #[cfg(feature = "view3d")]
 use glam::{Mat3, Mat4, Vec3};
 #[cfg(feature = "view3d")]
-use iced::widget::shader::wgpu;
+use iced::wgpu;
 #[cfg(feature = "view3d")]
 use wgpu::util::DeviceExt;
 
@@ -326,7 +326,7 @@ pub(crate) class Gpu {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(nom),
                 layout: Some(&agencement),
-                vertex: wgpu::VertexState { module: &module, entry_point: vs, buffers: tampons },
+                vertex: wgpu::VertexState { module: &module, entry_point: Some(vs), compilation_options: Default::default(), buffers: tampons },
                 primitive: wgpu::PrimitiveState { topology: topologie, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: DEPTH_FORMAT,
@@ -338,10 +338,11 @@ pub(crate) class Gpu {
                 multisample: wgpu::MultisampleState::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &module,
-                    entry_point: fs,
+                    entry_point: Some(fs), compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
                 }),
                 multiview: None,
+                cache: None,
             })
         };
         let sans_biais = wgpu::DepthBiasState::default();
@@ -372,7 +373,7 @@ pub(crate) class Gpu {
         let faces_croquis = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d faces croquis"),
             layout: Some(&agencement),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_face", buffers: &faces_tampons },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_face"), compilation_options: Default::default(), buffers: &faces_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
@@ -384,19 +385,20 @@ pub(crate) class Gpu {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_face_croquis",
+                entry_point: Some("fs_face_croquis"), compilation_options: Default::default(),
                 targets: &[
                     Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL }),
                     Some(wgpu::ColorTargetState { format: FORMAT_NORMALES, blend: None, write_mask: wgpu::ColorWrites::ALL }),
                 ],
             }),
             multiview: None,
+            cache: None,
         });
         // Le rendu : la profondeur des faces opaques, sans couleur (l'image vient du traceur).
         let profondeur_seule = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d profondeur seule"),
             layout: Some(&agencement),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_face", buffers: &faces_tampons },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_face"), compilation_options: Default::default(), buffers: &faces_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
@@ -408,10 +410,11 @@ pub(crate) class Gpu {
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_face",
+                entry_point: Some("fs_face"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::empty() })],
             }),
             multiview: None,
+            cache: None,
         });
         let disposition_croquis = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("view3d croquis"),
@@ -434,16 +437,17 @@ pub(crate) class Gpu {
         let contours = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d contours"),
             layout: Some(&agencement_contours),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_plein", buffers: &[] },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_plein"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_contours",
+                entry_point: Some("fs_contours"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview: None,
+            cache: None,
         });
         // Les fantomes du croquis : leurs faces dans une couche a part (couleur,
         // normales, profondeur propre ; la profondeur principale est lue, en
@@ -451,19 +455,20 @@ pub(crate) class Gpu {
         let faces_fantomes = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d faces fantomes"),
             layout: Some(&agencement_contours),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_face_translucide", buffers: &faces_tampons },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_face_translucide"), compilation_options: Default::default(), buffers: &faces_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_face_fantome",
+                entry_point: Some("fs_face_fantome"), compilation_options: Default::default(),
                 targets: &[
                     Some(wgpu::ColorTargetState { format: FORMAT_FANTOMES, blend: None, write_mask: wgpu::ColorWrites::ALL }),
                     Some(wgpu::ColorTargetState { format: FORMAT_NORMALES, blend: None, write_mask: wgpu::ColorWrites::ALL }),
                 ],
             }),
             multiview: None,
+            cache: None,
         });
         let texture_lue = |binding: u32, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
@@ -483,30 +488,32 @@ pub(crate) class Gpu {
         let pose_fantomes = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d pose des fantomes"),
             layout: Some(&agencement_fantomes),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_plein", buffers: &[] },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_plein"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState::default(),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_fantomes",
+                entry_point: Some("fs_fantomes"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview: None,
+            cache: None,
         });
         let traits_devant = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d traits devant les fantomes"),
             layout: Some(&agencement_fantomes),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_trait", buffers: &traits_tampons },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_trait"), compilation_options: Default::default(), buffers: &traits_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::LineList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_trait_devant",
+                entry_point: Some("fs_trait_devant"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview: None,
+            cache: None,
         });
         // Ombree : la carte des ombres (profondeur vue du soleil, Z droit :
         // 0 pres, effacee a 1, `Less`), lue par une comparaison filtree.
@@ -553,7 +560,7 @@ pub(crate) class Gpu {
         let ombre = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d carte des ombres"),
             layout: Some(&agencement),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_ombre", buffers: &faces_tampons },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_ombre"), compilation_options: Default::default(), buffers: &faces_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
@@ -563,38 +570,41 @@ pub(crate) class Gpu {
                 bias: wgpu::DepthBiasState { constant: 0, slope_scale: 1.5, clamp: 0.0 },
             }),
             multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState { module: &module, entry_point: "fs_ombre", targets: &[] }),
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_ombre"), compilation_options: Default::default(), targets: &[] }),
             multiview: None,
+            cache: None,
         });
         let agencement_ombres = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("view3d ombree"), bind_group_layouts: &[&disposition, &disposition_ombre], push_constant_ranges: &[] });
         let faces_ombrees = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d faces ombrees"),
             layout: Some(&agencement_ombres),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_face", buffers: &faces_tampons },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_face"), compilation_options: Default::default(), buffers: &faces_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_face_ombre",
+                entry_point: Some("fs_face_ombre"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview: None,
+            cache: None,
         });
         // Le sol : derriere les pieces (profondeur lue, pas ecrite : la grille passe ensuite).
         let sol = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("view3d sol"),
             layout: Some(&agencement_ombres),
-            vertex: wgpu::VertexState { module: &module, entry_point: "vs_sol", buffers: &[] },
+            vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_sol"), compilation_options: Default::default(), buffers: &[] },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
             depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: false, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
-                entry_point: "fs_sol",
+                entry_point: Some("fs_sol"), compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
             }),
             multiview: None,
+            cache: None,
         });
         Gpu {
             ombre,
@@ -1114,7 +1124,7 @@ pub(crate) class Gpu {
         if rognage[2] == 0 || rognage[3] == 0 || c.viewport[2] < 1.0 || c.viewport[3] < 1.0 {
             return;
         }
-        let couleur = |load| Some(wgpu::RenderPassColorAttachment { view: cible, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } });
+        let couleur = |load| Some(wgpu::RenderPassColorAttachment { view: cible, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } });
         let charge_ou_efface = fond.map(wgpu::LoadOp::Clear).unwrap_or(wgpu::LoadOp::Load);
         let [x, y, l, h] = c.viewport;
         let placer = |passe: &mut wgpu::RenderPass| {
@@ -1161,7 +1171,7 @@ pub(crate) class Gpu {
                     label: Some("view3d croquis faces"),
                     color_attachments: &[
                         couleur(charge_ou_efface),
-                        Some(wgpu::RenderPassColorAttachment { view: &t.vue, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                        Some(wgpu::RenderPassColorAttachment { view: &t.vue, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
                     ],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: profondeur,
@@ -1198,7 +1208,7 @@ pub(crate) class Gpu {
             // faces opaques (profondeur principale lue, groupe 1 ; les traits
             // n'y sont pas encore : ils n'y font pas de trous).
             {
-                let efface = |vue| Some(wgpu::RenderPassColorAttachment { view: vue, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } });
+                let efface = |vue| Some(wgpu::RenderPassColorAttachment { view: vue, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } });
                 let mut passe = encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("view3d croquis fantomes"),
                     color_attachments: &[efface(&f.couleur), efface(&f.normales)],
@@ -1385,16 +1395,15 @@ pub(crate) class Gpu {
         type Materiel = Mutex<(wgpu::Device, wgpu::Queue, Gpu)>;
         static MATERIEL: OnceLock<Result<Materiel, String>> = OnceLock::new();
         let materiel = MATERIEL.get_or_init(|| {
-            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
             let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 force_fallback_adapter: false,
                 compatible_surface: None,
             }))
-            .ok_or("view3d : aucun adaptateur graphique pour le rendu hors fenetre")?;
+            .map_err(|_| "view3d : aucun adaptateur graphique pour le rendu hors fenetre")?;
             let (device, queue) = pollster::block_on(adaptateur.request_device(
-                &wgpu::DeviceDescriptor { label: Some("rust_ui view3d"), required_features: wgpu::Features::empty(), required_limits: adaptateur.limits() },
-                None,
+                &wgpu::DeviceDescriptor { label: Some("rust_ui view3d"), required_features: wgpu::Features::empty(), required_limits: adaptateur.limits(), ..Default::default() },
             ))
             .map_err(|e| format!("view3d : {e}"))?;
             let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
@@ -1432,7 +1441,7 @@ pub(crate) class Gpu {
                 let mut e = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("view3d rendu") });
                 t.lancer(&mut e, cle);
                 queue.submit([e.finish()]);
-                device.poll(wgpu::Maintain::Wait);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 precedent = Some((k, debut.elapsed().as_secs_f64() * 1000.0));
             }
             t.lot(queue, cle, 0);
@@ -1458,6 +1467,7 @@ pub(crate) class Gpu {
                 label: Some("view3d fond"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &cible,
+                    depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations { load: wgpu::LoadOp::Clear(fond), store: wgpu::StoreOp::Store },
                 })],
@@ -1467,8 +1477,8 @@ pub(crate) class Gpu {
             });
         }
         encodeur.copy_texture_to_buffer(
-            wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::ImageCopyBuffer { buffer: &lecture, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(ligne_alignee), rows_per_image: Some(hauteur) } },
+            wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &lecture, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ligne_alignee), rows_per_image: Some(hauteur) } },
             wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
         );
         queue.submit([encodeur.finish()]);
@@ -1477,7 +1487,7 @@ pub(crate) class Gpu {
         tranche.map_async(wgpu::MapMode::Read, move |r| {
             let _ = envoi.send(r);
         });
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         reception.recv().map_err(|e| e.to_string())?.map_err(|e| format!("view3d : lecture de l'image : {e}"))?;
         let mut rgba = Vec::with_capacity((ligne * hauteur) as usize);
         {
@@ -1962,6 +1972,14 @@ fn axes_infinis(camera: &Camera, vue_proj: Mat4, plans: (f32, f32), taille: [f32
 /// Tests : des images (`preparer`) jusqu'a ce que les pieces de `vue` soient
 /// pretes (preparees hors de ce fil). Rend le temps total (ms) et le plus
 /// long `preparer` (le gel du fil de l'interface).
+/// iced 0.14 cree le pipeline d'une primitive lui-meme, au premier dessin.
+#[cfg(feature = "view3d")]
+impl iced::widget::shader::Pipeline for Gpu {
+    fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        Gpu::new(device, format)
+    }
+}
+
 #[cfg(all(test, feature = "view3d"))]
 pub(crate) fn attendre_les_preparations(gpu: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, place: [f32; 4]) -> (f64, f64) {
     let debut = std::time::Instant::now();
@@ -1975,7 +1993,7 @@ pub(crate) fn attendre_les_preparations(gpu: &mut Gpu, device: &wgpu::Device, qu
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    device.poll(wgpu::Maintain::Wait);
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
     (debut.elapsed().as_secs_f64() * 1000.0, pire)
 }
 
@@ -1985,11 +2003,11 @@ pub(crate) fn attendre_les_preparations(gpu: &mut Gpu, device: &wgpu::Device, qu
 /// (ms, attente du GPU comprise), jusqu'a `rt_max` (ou 4000 images).
 #[cfg(all(test, feature = "view3d"))]
 pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Result<Vec<(u32, f64)>, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
     let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
-        .ok_or("view3d : aucun adaptateur graphique")?;
+        .map_err(|_| "view3d : aucun adaptateur graphique")?;
     // Comme iced : sans option (pas de mesure du temps par le GPU).
-    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default() }, None))
+    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), ..Default::default() }))
         .map_err(|e| e.to_string())?;
     let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -2013,7 +2031,7 @@ pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Res
         let mut e = device.create_command_encoder(&Default::default());
         gpu.passe(&mut e, &cible, 1, [0, 0, largeur, hauteur], Some(wgpu::Color::BLACK));
         queue.submit([e.finish()]);
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let n = vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed);
         images.push((n, t.elapsed().as_secs_f64() * 1000.0));
         if n == u32::MAX || n >= vue.rt_max {
@@ -2036,11 +2054,11 @@ pub(crate) type Passes = (Vec<f64>, Vec<(f64, f64)>, Vec<(u32, f64)>, f64, f64);
 /// l'affichage (meilleure de plusieurs).
 #[cfg(all(test, feature = "view3d"))]
 pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lots: &[u32]) -> Result<Passes, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
     let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
-        .ok_or("view3d : aucun adaptateur graphique")?;
+        .map_err(|_| "view3d : aucun adaptateur graphique")?;
     eprintln!("adaptateur : {:?}", adaptateur.get_info());
-    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adaptateur.limits() }, None))
+    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adaptateur.limits(), ..Default::default() }))
         .map_err(|e| e.to_string())?;
     let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
     gpu.hors_ecran = true;
@@ -2072,7 +2090,7 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
     for v in vues {
         let t = std::time::Instant::now();
         gpu.preparer(&device, &queue, v, cle, place, 1.0);
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         preparations.push(ms(t));
     }
     let mut echantillons = vec![];
@@ -2085,7 +2103,7 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
             let mut e = device.create_command_encoder(&Default::default());
             t.lancer(&mut e, cle);
             queue.submit([e.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             ms(debut)
         };
         lot(t, 1);
@@ -2100,7 +2118,7 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
                 let mut e = device.create_command_encoder(&Default::default());
                 t.debruiter(&mut e, cle);
                 queue.submit([e.finish()]);
-                device.poll(wgpu::Maintain::Wait);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
                 ms(debut)
             })
             .fold(f64::MAX, f64::min);
@@ -2111,7 +2129,7 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
             let mut e = device.create_command_encoder(&Default::default());
             gpu.passe(&mut e, &cible, cle, [0, 0, largeur, hauteur], Some(wgpu::Color::BLACK));
             queue.submit([e.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             ms(debut)
         })
         .fold(f64::MAX, f64::min);
@@ -2125,10 +2143,10 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
 /// la mesure).
 #[cfg(all(test, feature = "view3d"))]
 pub(crate) fn mesurer_un_geste(vue: &View3d, largeur: u32, hauteur: u32, cameras: &[super::Camera], lire: &dyn Fn(usize) -> bool) -> Result<Vec<(u32, f64, Option<Image>)>, String> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
     let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
-        .ok_or("view3d : aucun adaptateur graphique")?;
-    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default() }, None))
+        .map_err(|_| "view3d : aucun adaptateur graphique")?;
+    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), ..Default::default() }))
         .map_err(|e| e.to_string())?;
     let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -2158,20 +2176,20 @@ pub(crate) fn mesurer_un_geste(vue: &View3d, largeur: u32, hauteur: u32, cameras
         let mut e = device.create_command_encoder(&Default::default());
         gpu.passe(&mut e, &cible, 1, [0, 0, largeur, hauteur], Some(wgpu::Color::BLACK));
         queue.submit([e.finish()]);
-        device.poll(wgpu::Maintain::Wait);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
         let ms = t.elapsed().as_secs_f64() * 1000.0;
         let n = v.rt_compteur.load(std::sync::atomic::Ordering::Relaxed);
         let image = if lire(i) {
             let mut e = device.create_command_encoder(&Default::default());
             e.copy_texture_to_buffer(
-                wgpu::ImageCopyTexture { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                wgpu::ImageCopyBuffer { buffer: &lecture, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(ligne_alignee), rows_per_image: Some(hauteur) } },
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &lecture, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ligne_alignee), rows_per_image: Some(hauteur) } },
                 wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
             );
             queue.submit([e.finish()]);
             let tranche = lecture.slice(..);
             tranche.map_async(wgpu::MapMode::Read, |_| {});
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
             let mut rgba = Vec::with_capacity((ligne * hauteur) as usize);
             {
                 let donnees = tranche.get_mapped_range();
@@ -2195,7 +2213,7 @@ pub(crate) fn mesurer_un_geste(vue: &View3d, largeur: u32, hauteur: u32, cameras
 fn passe_chargee<'e>(encodeur: &'e mut wgpu::CommandEncoder, nom: &str, cible: &'e wgpu::TextureView, profondeur: &'e wgpu::TextureView, garder: bool) -> wgpu::RenderPass<'e> {
     encodeur.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(nom),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: cible, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: cible, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
         depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
             view: profondeur,
             depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: if garder { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard } }),
@@ -2230,12 +2248,12 @@ mod preparation_differee {
     /// du rendu `RayTraced`. Chaque image se dessine en attendant.
     #[test]
     fn une_piece_se_prepare_hors_du_fil() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
-        let Some(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+        let Ok(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
             eprintln!("pas de GPU, test saute");
             return;
         };
-        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default() }, None)).unwrap();
+        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), ..Default::default() })).unwrap();
         let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
         let (l, h) = (160u32, 120u32);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -2256,7 +2274,7 @@ mod preparation_differee {
             let mut e = device.create_command_encoder(&Default::default());
             gpu.passe(&mut e, &cible, 1, [0, 0, l, h], Some(wgpu::Color::BLACK));
             queue.submit([e.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         };
         let attendre = |gpu: &mut Gpu, v: &View3d, image: &mut dyn FnMut(&mut Gpu, &View3d)| {
             for _ in 0..20_000 {
@@ -2310,12 +2328,12 @@ mod preparation_differee {
     #[test]
     fn une_piece_cachee_se_prepare_d_avance() {
         use crate::view3d::Style;
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
-        let Some(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+        let Ok(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
             eprintln!("pas de GPU, test saute");
             return;
         };
-        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default() }, None)).unwrap();
+        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), ..Default::default() })).unwrap();
         let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
         let (l, h) = (160u32, 120u32);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -2336,7 +2354,7 @@ mod preparation_differee {
             let mut e = device.create_command_encoder(&Default::default());
             gpu.passe(&mut e, &cible, 1, [0, 0, l, h], Some(wgpu::Color::BLACK));
             queue.submit([e.finish()]);
-            device.poll(wgpu::Maintain::Wait);
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
         };
         let en_cours = |v: &View3d| v.preparations.load(std::sync::atomic::Ordering::Relaxed);
         for style in [RenderStyle::Shaded, RenderStyle::RayTraced] {

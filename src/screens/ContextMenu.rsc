@@ -89,7 +89,7 @@ pub class ContextMenu<'a, D> {
             .map(|e| match e {
                 Entree::Separateur => {
                     hauteur += HAUTEUR_SEPARATEUR;
-                    container(container(Space::new(0, 0)).width(Length::Fill).height(1).style(|_| container::Style { background: Some(BORDER.into()), ..Default::default() }))
+                    container(container(Space::new().width(0).height(0)).width(Length::Fill).height(1).style(|_| container::Style { background: Some(BORDER.into()), ..Default::default() }))
                         .padding([4, 8])
                         .into()
                 }
@@ -148,14 +148,14 @@ fn ligne<'a>(label: Cow<'static, str>, message: Option<Msg>, coche: Option<bool>
 /// La case : vide, pleine (cochee), ou rien qu'une place reservee.
 fn case<'a>(coche: Option<bool>) -> Element<'a, Msg> {
     let Some(coche) = coche else {
-        return Space::new(COTE, COTE).into();
+        return Space::new().width(COTE).height(COTE).into();
     };
     let marque: Element<'a, Msg> = if coche {
-        container(Space::new(COTE - 6.0, COTE - 6.0))
+        container(Space::new().width(COTE - 6.0).height(COTE - 6.0))
             .style(|_| container::Style { background: Some(GREEN.into()), border: Border { radius: 1.5.into(), ..Default::default() }, ..Default::default() })
             .into()
     } else {
-        Space::new(0, 0).into()
+        Space::new().width(0).height(0).into()
     };
     container(marque)
         .width(COTE)

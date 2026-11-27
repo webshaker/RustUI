@@ -35,7 +35,7 @@
 //! ```
 //!
 //! **`calque` est la piece la plus precieuse et la moins evidente.** En iced
-//! 0.13, un canvas **ne rogne pas** ce qu'il dessine : `Frame::with_clip` ne
+//! 0.13 (non reverifie en 0.14, le calque reste), un canvas **ne rogne pas** ce qu'il dessine : `Frame::with_clip` ne
 //! s'applique qu'aux maillages et `container.clip(true)` ne pose pas de calque
 //! GPU. Une image zoomee deborde donc sur le menu et jusque dans la barre de
 //! titre. Ce bug a ete trouve **deux fois** dans le meme depot — la seconde

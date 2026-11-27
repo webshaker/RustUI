@@ -240,7 +240,7 @@ fn ligne<'a, Message: Clone + 'a>(
     );
     if let Some(d) = &n.detail {
         contenu = contenu
-            .push(iced::widget::Space::with_width(Length::Fill))
+            .push(iced::widget::Space::new().width(Length::Fill))
             .push(text(d.clone()).size(11).color(TEXT_SECONDARY));
     }
 
@@ -308,7 +308,7 @@ fn ligne<'a, Message: Clone + 'a>(
             // panne. La piste doit se voir **avant** que le calcul n'avance,
             // c'est tout l'interet de l'afficher des le depot.
             iced::widget::progress_bar(0.0..=1.0, p.clamp(0.0, 1.0))
-                .height(4)
+                .girth(4)
                 .style(|_theme| iced::widget::progress_bar::Style {
                     background: Color::from_rgb(0.30, 0.30, 0.30).into(),
                     bar: GREEN.into(),
@@ -336,11 +336,11 @@ fn ligne<'a, Message: Clone + 'a>(
 fn case<'a, Message: Clone + 'a>(etat: Check, message: Option<Message>) -> Element<'a, Message> {
     const COTE: f32 = 12.0;
     let marque: Element<'a, Message> = match etat {
-        Check::Unchecked => iced::widget::Space::new(0, 0).into(),
-        Check::Checked => container(iced::widget::Space::new(COTE - 6.0, COTE - 6.0))
+        Check::Unchecked => iced::widget::Space::new().width(0).height(0).into(),
+        Check::Checked => container(iced::widget::Space::new().width(COTE - 6.0).height(COTE - 6.0))
             .style(|_| container::Style { background: Some(GREEN.into()), border: Border { radius: 1.5.into(), ..Default::default() }, ..Default::default() })
             .into(),
-        Check::Mixed => container(iced::widget::Space::new(COTE - 6.0, 2.0)).style(|_| container::Style { background: Some(TEXT.into()), ..Default::default() }).into(),
+        Check::Mixed => container(iced::widget::Space::new().width(COTE - 6.0).height(2.0)).style(|_| container::Style { background: Some(TEXT.into()), ..Default::default() }).into(),
     };
     let boite = container(marque)
         .width(COTE)

@@ -1,4 +1,4 @@
-// Adapted from iced_widget 0.13.4 text_editor.rs (MIT, iced contributors).
+// Adapted from iced_widget 0.13.4 text_editor.rs (MIT, iced contributors), ported to iced 0.14.
 // Local extension: persistent debugger line background. Keep upstream editing behavior.
 #![allow(dead_code)]
 //! Text editors display a multi-line text input for text editing.
@@ -42,7 +42,13 @@ use iced_core::keyboard::key;
 use iced_core::layout::{self, Layout};
 use iced_core::mouse;
 use iced_core::renderer;
-use iced_core::text::editor::{Cursor, Editor as _};
+use iced_core::text::editor::{Editor as _, Selection as Cursor};
+
+/// Le curseur (ligne, octet dans la ligne), comme `cursor_position` d'iced 0.13.
+fn curseur(editeur: &iced_graphics::text::Editor) -> (usize, usize) {
+    let c = editeur.cursor();
+    (c.position.line, c.position.column)
+}
 use iced_core::text::highlighter::{self, Highlighter};
 use iced_core::text::{self, LineHeight, Text, Wrapping};
 use iced_core::time::{Duration, Instant};
@@ -356,41 +362,15 @@ where
         &self,
         index: usize,
     ) -> Option<impl std::ops::Deref<Target = str> + '_> {
-        std::cell::Ref::filter_map(self.0.borrow(), |internal| {
-            internal.editor.line(index)
-        })
-        .ok()
+        // iced 0.14 : la ligne vient en `Line` (texte et fin de ligne).
+        self.0.borrow().editor.line(index).map(|l| l.text.into_owned())
     }
 
     /// Returns an iterator of the text of the lines in the [`Content`].
     pub fn lines(
         &self,
     ) -> impl Iterator<Item = impl std::ops::Deref<Target = str> + '_> {
-        struct Lines<'a, Renderer: text::Renderer<Font = iced::Font, Editor = iced_graphics::text::Editor>> {
-            internal: std::cell::Ref<'a, Internal<Renderer>>,
-            current: usize,
-        }
-
-        impl<'a, Renderer: text::Renderer<Font = iced::Font, Editor = iced_graphics::text::Editor>> Iterator for Lines<'a, Renderer> {
-            type Item = std::cell::Ref<'a, str>;
-
-            fn next(&mut self) -> Option<Self::Item> {
-                let line = std::cell::Ref::filter_map(
-                    std::cell::Ref::clone(&self.internal),
-                    |internal| internal.editor.line(self.current),
-                )
-                .ok()?;
-
-                self.current += 1;
-
-                Some(line)
-            }
-        }
-
-        Lines {
-            internal: self.0.borrow(),
-            current: 0,
-        }
+        (0..).map(|i| self.line(i)).take_while(Option::is_some).flatten()
     }
 
     /// Returns the text of the [`Content`].
@@ -419,12 +399,12 @@ where
 
     /// Returns the selected text of the [`Content`].
     pub fn selection(&self) -> Option<String> {
-        self.0.borrow().editor.selection()
+        self.0.borrow().editor.copy()
     }
 
     /// Returns the current cursor position of the [`Content`].
     pub fn cursor_position(&self) -> (usize, usize) {
-        self.0.borrow().editor.cursor_position()
+        curseur(&self.0.borrow().editor)
     }
 }
 
@@ -525,97 +505,16 @@ impl<Highlighter: text::Highlighter> operation::Focusable
     }
 }
 
-impl<'a, Highlighter, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
-    for TextEditor<'a, Highlighter, Message, Theme, Renderer>
+impl<'a, Highlighter, Message, Theme, Renderer> TextEditor<'a, Highlighter, Message, Theme, Renderer>
 where
     Highlighter: text::Highlighter,
     Theme: Catalog,
     Renderer: text::Renderer<Font = iced::Font, Editor = iced_graphics::text::Editor>,
 {
-    fn tag(&self) -> widget::tree::Tag {
-        widget::tree::Tag::of::<State<Highlighter>>()
-    }
-
-    fn state(&self) -> widget::tree::State {
-        widget::tree::State::new(State {
-            focus: None,
-            last_click: None,
-            drag_click: None,
-            partial_scroll: 0.0,
-            defile_h: Cell::new(0.0),
-            curseur_vu: Cell::new(None),
-            modifiers: keyboard::Modifiers::default(),
-            barre: None,
-            barre_v: None,
-            highlighter: RefCell::new(Highlighter::new(
-                &self.highlighter_settings,
-            )),
-            highlighter_settings: self.highlighter_settings.clone(),
-            highlighter_format_address: self.highlighter_format as usize,
-        })
-    }
-
-    fn size(&self) -> Size<Length> {
-        Size {
-            width: self.width,
-            height: self.height,
-        }
-    }
-
-    fn layout(
-        &self,
-        tree: &mut widget::Tree,
-        renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        let mut internal = self.content.0.borrow_mut();
-        let state = tree.state.downcast_mut::<State<Highlighter>>();
-
-        if state.highlighter_format_address != self.highlighter_format as usize
-        {
-            state.highlighter.borrow_mut().change_line(0);
-
-            state.highlighter_format_address = self.highlighter_format as usize;
-        }
-
-        if state.highlighter_settings != self.highlighter_settings {
-            state
-                .highlighter
-                .borrow_mut()
-                .update(&self.highlighter_settings);
-
-            state.highlighter_settings = self.highlighter_settings.clone();
-        }
-
-        let limits = limits.width(self.width).height(self.height);
-
-        internal.editor.update(
-            limits.shrink(self.padding).max(),
-            self.font.unwrap_or_else(|| renderer.default_font()),
-            self.text_size.unwrap_or_else(|| renderer.default_size()),
-            self.line_height,
-            self.wrapping,
-            state.highlighter.borrow_mut().deref_mut(),
-        );
-
-        match self.height {
-            Length::Fill | Length::FillPortion(_) | Length::Fixed(_) => {
-                layout::Node::new(limits.max())
-            }
-            Length::Shrink => {
-                let min_bounds = internal.editor.min_bounds();
-
-                layout::Node::new(
-                    limits
-                        .height(min_bounds.height)
-                        .max()
-                        .expand(Size::new(0.0, self.padding.vertical())),
-                )
-            }
-        }
-    }
-
-    fn on_event(
+    /// La reaction a un evenement, dans la forme d'iced 0.13 (evenement par
+    /// valeur, statut rendu) : `update` la traduit.
+    #[allow(clippy::too_many_arguments)]
+    fn reagir(
         &mut self,
         tree: &mut widget::Tree,
         event: Event,
@@ -643,7 +542,7 @@ where
                     focus.is_window_focused = true;
                     focus.updated_at = Instant::now();
 
-                    shell.request_redraw(window::RedrawRequest::NextFrame);
+                    shell.request_redraw();
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
@@ -656,11 +555,11 @@ where
                                 - (now - focus.updated_at).as_millis()
                                     % Focus::CURSOR_BLINK_INTERVAL_MILLIS;
 
-                        shell.request_redraw(window::RedrawRequest::At(
+                        shell.request_redraw_at(
                             now + Duration::from_millis(
                                 millis_until_redraw as u64,
                             ),
-                        ));
+                        );
                     }
                 }
             }
@@ -677,7 +576,7 @@ where
         let (dx, contenu, hauteur, dy, ligne) = {
             let internal = self.content.0.borrow();
             let buffer = internal.editor.buffer();
-            let dx = if horizontal { defilement_h(state, buffer, internal.editor.cursor_position(), text_bounds.width) } else { 0.0 };
+            let dx = if horizontal { defilement_h(state, buffer, curseur(&internal.editor), text_bounds.width) } else { 0.0 };
             let (hauteur, dy) = hauteur_contenu(buffer);
             (dx, largeur_contenu(buffer), hauteur, dy, buffer.metrics().line_height)
         };
@@ -732,7 +631,7 @@ where
         if horizontal {
             let mut fixer = |state: &mut State<Highlighter>, d: f32| {
                 state.defile_h.set(d.clamp(0.0, (contenu - text_bounds.width).max(0.0)));
-                shell.request_redraw(window::RedrawRequest::NextFrame);
+                shell.request_redraw();
             };
             match event {
                 Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(layout.bounds()) => {
@@ -932,6 +831,113 @@ where
 
         event::Status::Captured
     }
+}
+
+impl<'a, Highlighter, Message, Theme, Renderer> Widget<Message, Theme, Renderer>
+    for TextEditor<'a, Highlighter, Message, Theme, Renderer>
+where
+    Highlighter: text::Highlighter,
+    Theme: Catalog,
+    Renderer: text::Renderer<Font = iced::Font, Editor = iced_graphics::text::Editor>,
+{
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<State<Highlighter>>()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(State {
+            focus: None,
+            last_click: None,
+            drag_click: None,
+            partial_scroll: 0.0,
+            defile_h: Cell::new(0.0),
+            curseur_vu: Cell::new(None),
+            modifiers: keyboard::Modifiers::default(),
+            barre: None,
+            barre_v: None,
+            highlighter: RefCell::new(Highlighter::new(
+                &self.highlighter_settings,
+            )),
+            highlighter_settings: self.highlighter_settings.clone(),
+            highlighter_format_address: self.highlighter_format as usize,
+        })
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size {
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut widget::Tree,
+        renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let mut internal = self.content.0.borrow_mut();
+        let state = tree.state.downcast_mut::<State<Highlighter>>();
+
+        if state.highlighter_format_address != self.highlighter_format as usize
+        {
+            state.highlighter.borrow_mut().change_line(0);
+
+            state.highlighter_format_address = self.highlighter_format as usize;
+        }
+
+        if state.highlighter_settings != self.highlighter_settings {
+            state
+                .highlighter
+                .borrow_mut()
+                .update(&self.highlighter_settings);
+
+            state.highlighter_settings = self.highlighter_settings.clone();
+        }
+
+        let limits = limits.width(self.width).height(self.height);
+
+        internal.editor.update(
+            limits.shrink(self.padding).max(),
+            self.font.unwrap_or_else(|| renderer.default_font()),
+            self.text_size.unwrap_or_else(|| renderer.default_size()),
+            self.line_height,
+            self.wrapping,
+            state.highlighter.borrow_mut().deref_mut(),
+        );
+
+        match self.height {
+            Length::Fill | Length::FillPortion(_) | Length::Fixed(_) => {
+                layout::Node::new(limits.max())
+            }
+            Length::Shrink => {
+                let min_bounds = internal.editor.min_bounds();
+
+                layout::Node::new(
+                    limits
+                        .height(min_bounds.height)
+                        .max()
+                        .expand(Size::new(0.0, self.padding.y())),
+                )
+            }
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut widget::Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if self.reagir(tree, event.clone(), layout, cursor, renderer, clipboard, shell, viewport) == event::Status::Captured {
+            shell.capture_event();
+        }
+    }
 
     fn draw(
         &self,
@@ -983,7 +989,7 @@ where
         let text_bounds = bounds.shrink(self.padding);
         let horizontal = self.wrapping == Wrapping::None;
         let dx = if horizontal {
-            defilement_h(state, internal.editor.buffer(), internal.editor.cursor_position(), text_bounds.width)
+            defilement_h(state, internal.editor.buffer(), curseur(&internal.editor), text_bounds.width)
         } else {
             0.0
         };
@@ -999,8 +1005,8 @@ where
                 bounds: Size::new((self.padding.left - 12.0).max(0.0), run.line_height),
                 size: self.text_size.unwrap_or_else(|| renderer.default_size()),
                 line_height: self.line_height, font,
-                horizontal_alignment: alignment::Horizontal::Right,
-                vertical_alignment: alignment::Vertical::Top,
+                align_x: alignment::Horizontal::Right.into(),
+                align_y: alignment::Vertical::Top,
                 shaping: text::Shaping::Basic, wrapping: Wrapping::None,
             // Aligne a droite : iced place le BORD DROIT du texte au point donne.
             }, Point::new(bounds.x + self.padding.left - 10.0, text_bounds.y + run.line_top),
@@ -1026,8 +1032,8 @@ where
                             .unwrap_or_else(|| renderer.default_size()),
                         line_height: self.line_height,
                         font,
-                        horizontal_alignment: alignment::Horizontal::Left,
-                        vertical_alignment: alignment::Vertical::Top,
+                        align_x: alignment::Horizontal::Left.into(),
+                        align_y: alignment::Vertical::Top,
                         shaping: text::Shaping::Advanced,
                         wrapping: self.wrapping,
                     },
@@ -1052,7 +1058,7 @@ where
         // attenuee ; le curseur clignotant, lui, seulement avec le focus.
         let focus = state.focus.as_ref();
         {
-            match internal.editor.cursor() {
+            match internal.editor.selection() {
                 Cursor::Caret(position) if focus.is_some_and(|f| f.is_cursor_visible()) => {
                     let cursor =
                         Rectangle::new(
@@ -1079,7 +1085,7 @@ where
                         );
                     }
                 }
-                Cursor::Selection(ranges) => {
+                Cursor::Range(ranges) => {
                     for range in ranges.into_iter().filter_map(|range| {
                         text_bounds.intersection(&(range + translation))
                     }) {
@@ -1152,15 +1158,15 @@ where
     }
 
     fn operate(
-        &self,
+        &mut self,
         tree: &mut widget::Tree,
-        _layout: Layout<'_>,
+        layout: Layout<'_>,
         _renderer: &Renderer,
         operation: &mut dyn widget::Operation,
     ) {
         let state = tree.state.downcast_mut::<State<Highlighter>>();
 
-        operation.focusable(state, None);
+        operation.focusable(None, layout.bounds(), state);
     }
 }
 
@@ -1528,12 +1534,12 @@ const MARGE_H: f32 = 8.0;
 /// Largeur du texte sans retour a la ligne : la plus longue ligne deja mise en
 /// page (celles qu'on a vues), plus la marge.
 fn largeur_contenu(buffer: &iced_graphics::text::cosmic_text::Buffer) -> f32 {
-    buffer.lines.iter().filter_map(|l| l.layout_opt().as_ref()).flatten().map(|l| l.w).fold(0.0, f32::max) + MARGE_H
+    buffer.lines.iter().filter_map(|l| l.layout_opt()).flatten().map(|l| l.w).fold(0.0, f32::max) + MARGE_H
 }
 
 /// Abscisse du curseur (`ligne`, `index`) dans le texte, si sa ligne est mise en page.
 fn caret_x(buffer: &iced_graphics::text::cosmic_text::Buffer, (ligne, index): (usize, usize)) -> Option<f32> {
-    let lignes = buffer.lines.get(ligne)?.layout_opt().as_ref()?;
+    let lignes = buffer.lines.get(ligne)?.layout_opt()?;
     for l in lignes {
         if let Some(g) = l.glyphs.iter().find(|g| g.end > index) {
             return Some(if g.start >= index { g.x } else { g.x + g.w });
@@ -1695,11 +1701,11 @@ mod tests {
         };
         let decalage = |c: &Content| {
             let i = c.0.borrow();
-            defilement_h(&etat, i.editor.buffer(), i.editor.cursor_position(), 100.0)
+            defilement_h(&etat, i.editor.buffer(), curseur(&i.editor), 100.0)
         };
-        let caret = |c: &Content| match c.0.borrow().editor.cursor() {
+        let caret = |c: &Content| match c.0.borrow().editor.selection() {
             Cursor::Caret(p) => p.x,
-            Cursor::Selection(_) => panic!("pas de selection attendue"),
+            Cursor::Range(_) => panic!("pas de selection attendue"),
         };
 
         let mut content = Content::with_text("gpio_set_level(PIN_LED, 1); /* longue ligne de code */\nfin");
@@ -1760,9 +1766,9 @@ mod curseur_souris {
     #[test]
     fn la_fleche_sur_la_barre_horizontale() {
         let content = Content::with_text("gpio_set_level(PIN_LED, 1); /* une ligne bien plus longue que la zone visible */\nfin");
-        let editeur: Element<'_, ()> = TextEditor::new(&content).on_action(|_| ()).wrapping(Wrapping::None).height(100).into();
+        let mut editeur: Element<'_, ()> = TextEditor::new(&content).on_action(|_| ()).wrapping(Wrapping::None).height(100).into();
         let renderer = crate::testing::capture::moteur();
-        let (mut arbre, racine) = crate::testing::capture::disposer(&editeur, &renderer, 200, 100);
+        let (mut arbre, racine) = crate::testing::capture::disposer(&mut editeur, &renderer, 200, 100);
         let curseur = |arbre: &widget::Tree, x: f32, y: f32| {
             editeur.as_widget().mouse_interaction(arbre, Layout::new(&racine), mouse::Cursor::Available(Point::new(x, y)), &Rectangle::with_size(Size::new(200.0, 100.0)), &renderer)
         };
@@ -1776,8 +1782,8 @@ mod curseur_souris {
         arbre.state.downcast_mut::<State<highlighter::PlainText>>().barre = None;
         // Une ligne courte : pas de barre, le caret partout.
         let court = Content::with_text("court");
-        let editeur: Element<'_, ()> = TextEditor::new(&court).on_action(|_| ()).wrapping(Wrapping::None).height(100).into();
-        let (arbre, racine) = crate::testing::capture::disposer(&editeur, &renderer, 200, 100);
+        let mut editeur: Element<'_, ()> = TextEditor::new(&court).on_action(|_| ()).wrapping(Wrapping::None).height(100).into();
+        let (arbre, racine) = crate::testing::capture::disposer(&mut editeur, &renderer, 200, 100);
         let i = editeur.as_widget().mouse_interaction(&arbre, Layout::new(&racine), mouse::Cursor::Available(Point::new(100.0, 92.0)), &Rectangle::with_size(Size::new(200.0, 100.0)), &renderer);
         assert_eq!(i, mouse::Interaction::Text);
     }
@@ -1790,8 +1796,8 @@ mod curseur_souris {
         let texte = (1..=40).map(|i| format!("ligne numero {i}")).collect::<Vec<_>>().join("\n");
         let mut content = Content::with_text(&texte);
         let rendre = |content: &Content| {
-            let editeur: Element<'_, ()> = TextEditor::new(content).on_action(|_| ()).height(100).into();
-            crate::testing::capture::rendre(&editeur, 200, 100)
+            let mut editeur: Element<'_, ()> = TextEditor::new(content).on_action(|_| ()).height(100).into();
+            crate::testing::capture::rendre(&mut editeur, 200, 100)
         };
         let _ = rendre(&content);
         assert_eq!(content.0.borrow().editor.buffer().scroll().line, 0);
@@ -1825,11 +1831,11 @@ mod curseur_souris {
         let mut editeur: Element<'_, Action> = TextEditor::new(content).on_action(|a| a).height(100).into();
         let arbre = arbre.get_or_insert_with(|| widget::Tree::new(&editeur));
         arbre.diff(&editeur);
-        let racine = editeur.as_widget().layout(arbre, &renderer, &layout::Limits::new(Size::ZERO, vue.size()));
+        let racine = editeur.as_widget_mut().layout(arbre, &renderer, &layout::Limits::new(Size::ZERO, vue.size()));
         let mut actions = vec![];
         if let Some(e) = e {
             let mut shell = Shell::new(&mut actions);
-            let _ = editeur.as_widget_mut().on_event(arbre, e, Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell, &vue);
+            editeur.as_widget_mut().update(arbre, &e, Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell, &vue);
         }
         let fleche = editeur.as_widget().mouse_interaction(arbre, Layout::new(&racine), mouse::Cursor::Available(p), &vue, &renderer) == mouse::Interaction::default();
         let internal = content.0.borrow();

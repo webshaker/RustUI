@@ -1,7 +1,7 @@
 //! `Calque` : un widget qui dessine son contenu dans un calque rogne a ses
 //! bornes.
 //!
-//! Dans iced 0.13, `container(...).clip(true)` ne fait que restreindre le
+//! Dans iced (0.13 et 0.14), `container(...).clip(true)` ne fait que restreindre le
 //! viewport logique et `Frame::with_clip` ne rogne que les maillages, pas les
 //! images. Seul un calque (`Renderer::with_layer`) pose un ciseau GPU qui
 //! s'applique aussi au pipeline image — c'est ce que fait `scrollable`. Sans
@@ -11,7 +11,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{Clipboard, Renderer as _, Shell, overlay};
-use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, event, mouse};
+use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, Vector, mouse};
 
 pub struct Calque<'a, Message> {
     contenu: Element<'a, Message>,
@@ -33,8 +33,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Calque<'_, Message> {
         self.contenu.as_widget().size_hint()
     }
 
-    fn layout(&self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-        self.contenu.as_widget().layout(&mut tree.children[0], renderer, limits)
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.contenu.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
     }
 
     fn draw(
@@ -66,24 +66,24 @@ impl<Message> Widget<Message, Theme, Renderer> for Calque<'_, Message> {
         tree.diff_children(std::slice::from_ref(&self.contenu));
     }
 
-    fn operate(&self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
         self.contenu
-            .as_widget()
+            .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
-    fn on_event(
+    fn update(
         &mut self,
         tree: &mut Tree,
-        event: Event,
+        event: &Event,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         renderer: &Renderer,
         clipboard: &mut dyn Clipboard,
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
-    ) -> event::Status {
-        self.contenu.as_widget_mut().on_event(
+    ) {
+        self.contenu.as_widget_mut().update(
             &mut tree.children[0],
             event,
             layout,
@@ -111,12 +111,13 @@ impl<Message> Widget<Message, Theme, Renderer> for Calque<'_, Message> {
     fn overlay<'b>(
         &'b mut self,
         tree: &'b mut Tree,
-        layout: Layout<'_>,
+        layout: Layout<'b>,
         renderer: &Renderer,
+        viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         self.contenu
             .as_widget_mut()
-            .overlay(&mut tree.children[0], layout, renderer, translation)
+            .overlay(&mut tree.children[0], layout, renderer, viewport, translation)
     }
 }

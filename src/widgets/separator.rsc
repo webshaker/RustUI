@@ -5,7 +5,7 @@ use iced::widget::{Space, container};
 use iced::{Color, Element, Length};
 
 pub fn horizontal_separator<'a, Message: 'a>() -> Element<'a, Message> {
-    container(Space::new(0, 0))
+    container(Space::new().width(0).height(0))
         .width(Length::Fill)
         .height(1)
         .style(|_| Style {
@@ -16,7 +16,7 @@ pub fn horizontal_separator<'a, Message: 'a>() -> Element<'a, Message> {
 }
 
 pub fn vertical_separator<'a, Message: 'a>() -> Element<'a, Message> {
-    container(Space::new(0, 0))
+    container(Space::new().width(0).height(0))
         .width(1)
         .height(Length::Fill)
         .style(|_| Style {

@@ -134,170 +134,176 @@ pub(crate) class Programme2d {
         View2dEvent::Drag { phase, start_hit: g.debut, start: g.debut_monde, point: camera.to_world(x, y, bounds.width, bounds.height), x, y, modifiers: touches }
     }
 
-    impl canvas::Program<Sortie2d> {
-        type State = Etat2d;
-
-        fn update(&self, etat: &mut Etat2d, event: canvas::Event, bounds: Rectangle, cursor: mouse::Cursor) -> (event::Status, Option<Sortie2d>) {
-            if etat.reprise_cles != self.vue.reprise_cles {
-                etat.reprise_cles = self.vue.reprise_cles;
-                etat.ailleurs = false;
-            }
-            let (l, h) = (bounds.width, bounds.height);
-            let camera = self.vue.camera_pour(l, h);
-            let capture = |s: Option<Sortie2d>| (event::Status::Captured, s);
-            match event {
-                canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    etat.touches = m;
-                    // Pour l'application, curseur sur la vue (meme apres un
-                    // clic ailleurs : ce n'est pas de la frappe). Non capture :
-                    // la fenetre les voit aussi.
-                    if self.vue.cles_application && cursor.is_over(bounds) {
-                        return (event::Status::Ignored, self.sortie(camera, None, Some(View2dEvent::ModifiersChanged(m))));
-                    }
+    /// La reaction a un evenement, dans la forme d'iced 0.13 (voir `canvas_action`).
+    fn reagir(&self, etat: &mut Etat2d, event: canvas::Event, bounds: Rectangle, cursor: mouse::Cursor) -> (event::Status, Option<Sortie2d>) {
+        if etat.reprise_cles != self.vue.reprise_cles {
+            etat.reprise_cles = self.vue.reprise_cles;
+            etat.ailleurs = false;
+        }
+        let (l, h) = (bounds.width, bounds.height);
+        let camera = self.vue.camera_pour(l, h);
+        let capture = |s: Option<Sortie2d>| (event::Status::Captured, s);
+        match event {
+            canvas::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                etat.touches = m;
+                // Pour l'application, curseur sur la vue (meme apres un
+                // clic ailleurs : ce n'est pas de la frappe). Non capture :
+                // la fenetre les voit aussi.
+                if self.vue.cles_application && cursor.is_over(bounds) {
+                    return (event::Status::Ignored, self.sortie(camera, None, Some(View2dEvent::ModifiersChanged(m))));
                 }
-                canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                    // Echap pendant un glisser de l'application : abandon.
-                    if let Some(g) = &mut etat.glisse
-                        && !g.vue
-                        && g.bouge
-                        && !g.annule
-                        && key == keyboard::Key::Named(keyboard::key::Named::Escape)
-                    {
-                        g.annule = true;
-                        let g = *g;
-                        let position = cursor.position().unwrap_or(g.depart);
-                        return capture(self.sortie(camera, None, Some(self.glisser(DragPhase::Cancel, &g, position, bounds, camera, etat.touches))));
+            }
+            canvas::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                // Echap pendant un glisser de l'application : abandon.
+                if let Some(g) = &mut etat.glisse
+                    && !g.vue
+                    && g.bouge
+                    && !g.annule
+                    && key == keyboard::Key::Named(keyboard::key::Named::Escape)
+                {
+                    g.annule = true;
+                    let g = *g;
+                    let position = cursor.position().unwrap_or(g.depart);
+                    return capture(self.sortie(camera, None, Some(self.glisser(DragPhase::Cancel, &g, position, bounds, camera, etat.touches))));
+                }
+                let ici = cursor.is_over(bounds) && !etat.ailleurs;
+                if !ici || modifiers.control() || modifiers.alt() || modifiers.logo() {
+                    return (event::Status::Ignored, None);
+                }
+                let maj_z = matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("z")) && modifiers.shift();
+                if maj_z
+                    && self.vue.cles_navigation
+                    && etat.glisse.is_none()
+                {
+                    if let Some((a, b)) = self.vue.bounds() {
+                        let c = Camera2d::fitted(a, b, l, h);
+                        return capture(self.sortie(camera, Some(c), Some(View2dEvent::CameraChanged(c))));
                     }
-                    let ici = cursor.is_over(bounds) && !etat.ailleurs;
-                    if !ici || modifiers.control() || modifiers.alt() || modifiers.logo() {
-                        return (event::Status::Ignored, None);
+                    return capture(None);
+                }
+                if self.vue.cles_application {
+                    return capture(self.sortie(camera, None, Some(View2dEvent::Key { key, modifiers, pressed: true })));
+                }
+            }
+            canvas::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
+                let ici = cursor.is_over(bounds) && !etat.ailleurs;
+                if self.vue.cles_application && ici && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
+                    return capture(self.sortie(camera, None, Some(View2dEvent::Key { key, modifiers, pressed: false })));
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(bounds) => {
+                etat.ailleurs = true;
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
+                etat.ailleurs = false;
+                if etat.glisse.is_none()
+                    && let (Some(local), Some(depart)) = (cursor.position_in(bounds), cursor.position())
+                {
+                    let vue = matches!(bouton, mouse::Button::Right | mouse::Button::Middle);
+                    let point = camera.to_world(local.x, local.y, l, h);
+                    let debut = if vue { None } else { self.vue.pick(local.x, local.y, l, h) };
+                    etat.glisse = Some(Glisse2d { bouton, vue, depart, camera, bouge: false, debut, debut_monde: point, annule: false });
+                    let ev = (bouton == mouse::Button::Left).then_some(View2dEvent::Pressed { hit: debut, point, x: local.x, y: local.y, modifiers: etat.touches });
+                    return capture(self.sortie(camera, None, ev));
+                }
+            }
+            canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(g) = &mut etat.glisse {
+                    let demarre = !g.bouge && position.distance(g.depart) > SEUIL_CLIC;
+                    if demarre {
+                        g.bouge = true;
                     }
-                    let maj_z = matches!(key.as_ref(), keyboard::Key::Character(c) if c.eq_ignore_ascii_case("z")) && modifiers.shift();
-                    if maj_z
-                        && self.vue.cles_navigation
-                        && etat.glisse.is_none()
-                    {
-                        if let Some((a, b)) = self.vue.bounds() {
-                            let c = Camera2d::fitted(a, b, l, h);
-                            return capture(self.sortie(camera, Some(c), Some(View2dEvent::CameraChanged(c))));
-                        }
+                    let g = *g;
+                    if !g.bouge || g.annule {
                         return capture(None);
                     }
-                    if self.vue.cles_application {
-                        return capture(self.sortie(camera, None, Some(View2dEvent::Key { key, modifiers, pressed: true })));
+                    if g.vue {
+                        let c = g.camera.panned(position.x - g.depart.x, position.y - g.depart.y);
+                        return capture(self.sortie(camera, Some(c), None));
                     }
-                }
-                canvas::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
-                    let ici = cursor.is_over(bounds) && !etat.ailleurs;
-                    if self.vue.cles_application && ici && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
-                        return capture(self.sortie(camera, None, Some(View2dEvent::Key { key, modifiers, pressed: false })));
+                    if g.bouton != mouse::Button::Left {
+                        return capture(None);
                     }
+                    let phase = if demarre { DragPhase::Start } else { DragPhase::Move };
+                    return capture(self.sortie(camera, None, Some(self.glisser(phase, &g, position, bounds, camera, etat.touches))));
                 }
-                canvas::Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(bounds) => {
-                    etat.ailleurs = true;
-                }
-                canvas::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
-                    etat.ailleurs = false;
-                    if etat.glisse.is_none()
-                        && let (Some(local), Some(depart)) = (cursor.position_in(bounds), cursor.position())
-                    {
-                        let vue = matches!(bouton, mouse::Button::Right | mouse::Button::Middle);
-                        let point = camera.to_world(local.x, local.y, l, h);
-                        let debut = if vue { None } else { self.vue.pick(local.x, local.y, l, h) };
-                        etat.glisse = Some(Glisse2d { bouton, vue, depart, camera, bouge: false, debut, debut_monde: point, annule: false });
-                        let ev = (bouton == mouse::Button::Left).then_some(View2dEvent::Pressed { hit: debut, point, x: local.x, y: local.y, modifiers: etat.touches });
-                        return capture(self.sortie(camera, None, ev));
+                let Some(local) = cursor.position_in(bounds) else {
+                    if self.vue.survol && etat.survol.is_some() {
+                        etat.survol = None;
+                        return (event::Status::Ignored, self.sortie(camera, None, Some(View2dEvent::Hovered(None))));
                     }
+                    return (event::Status::Ignored, None);
+                };
+                if self.vue.survol || self.vue.pointeur {
+                    let hit = self.vue.pick(local.x, local.y, l, h);
+                    let survol = (self.vue.survol && hit != etat.survol).then(|| {
+                        etat.survol = hit;
+                        View2dEvent::Hovered(hit)
+                    });
+                    // Un seul message : avec `Pointer`, le survol est dans `hit`.
+                    let ev = if self.vue.pointeur {
+                        Some(View2dEvent::Pointer { point: camera.to_world(local.x, local.y, l, h), x: local.x, y: local.y, hit })
+                    } else {
+                        survol
+                    };
+                    return (event::Status::Ignored, self.sortie(camera, None, ev));
                 }
-                canvas::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    if let Some(g) = &mut etat.glisse {
-                        let demarre = !g.bouge && position.distance(g.depart) > SEUIL_CLIC;
-                        if demarre {
-                            g.bouge = true;
-                        }
-                        let g = *g;
-                        if !g.bouge || g.annule {
+            }
+            canvas::Event::Mouse(mouse::Event::ButtonReleased(bouton)) => {
+                if let Some(g) = etat.glisse.filter(|g| g.bouton == bouton) {
+                    etat.glisse = None;
+                    let position = cursor.position().unwrap_or(g.depart);
+                    if g.bouge {
+                        if g.annule {
                             return capture(None);
                         }
                         if g.vue {
                             let c = g.camera.panned(position.x - g.depart.x, position.y - g.depart.y);
-                            return capture(self.sortie(camera, Some(c), None));
+                            return capture(self.sortie(camera, Some(c), Some(View2dEvent::CameraChanged(c))));
                         }
-                        if g.bouton != mouse::Button::Left {
-                            return capture(None);
-                        }
-                        let phase = if demarre { DragPhase::Start } else { DragPhase::Move };
-                        return capture(self.sortie(camera, None, Some(self.glisser(phase, &g, position, bounds, camera, etat.touches))));
-                    }
-                    let Some(local) = cursor.position_in(bounds) else {
-                        if self.vue.survol && etat.survol.is_some() {
-                            etat.survol = None;
-                            return (event::Status::Ignored, self.sortie(camera, None, Some(View2dEvent::Hovered(None))));
-                        }
-                        return (event::Status::Ignored, None);
-                    };
-                    if self.vue.survol || self.vue.pointeur {
-                        let hit = self.vue.pick(local.x, local.y, l, h);
-                        let survol = (self.vue.survol && hit != etat.survol).then(|| {
-                            etat.survol = hit;
-                            View2dEvent::Hovered(hit)
-                        });
-                        // Un seul message : avec `Pointer`, le survol est dans `hit`.
-                        let ev = if self.vue.pointeur {
-                            Some(View2dEvent::Pointer { point: camera.to_world(local.x, local.y, l, h), x: local.x, y: local.y, hit })
-                        } else {
-                            survol
-                        };
-                        return (event::Status::Ignored, self.sortie(camera, None, ev));
-                    }
-                }
-                canvas::Event::Mouse(mouse::Event::ButtonReleased(bouton)) => {
-                    if let Some(g) = etat.glisse.filter(|g| g.bouton == bouton) {
-                        etat.glisse = None;
-                        let position = cursor.position().unwrap_or(g.depart);
-                        if g.bouge {
-                            if g.annule {
-                                return capture(None);
-                            }
-                            if g.vue {
-                                let c = g.camera.panned(position.x - g.depart.x, position.y - g.depart.y);
-                                return capture(self.sortie(camera, Some(c), Some(View2dEvent::CameraChanged(c))));
-                            }
-                            if bouton == mouse::Button::Left {
-                                return capture(self.sortie(camera, None, Some(self.glisser(DragPhase::End, &g, position, bounds, camera, etat.touches))));
-                            }
-                            return capture(None);
-                        }
-                        // Un clic : designe ce qui etait sous le curseur a l'appui.
-                        let local = Point::new(g.depart.x - bounds.x, g.depart.y - bounds.y);
-                        let hit = if g.vue { self.vue.pick(local.x, local.y, l, h) } else { g.debut };
-                        let point = g.debut_monde;
                         if bouton == mouse::Button::Left {
-                            let maintenant = Instant::now();
-                            let double = etat.dernier_clic.is_some_and(|(t, p)| maintenant.duration_since(t) <= DOUBLE_CLIC && p.distance(g.depart) <= SEUIL_DOUBLE);
-                            if double {
-                                etat.dernier_clic = None;
-                                return capture(self.sortie(camera, None, Some(View2dEvent::DoubleClicked { hit, point, modifiers: etat.touches })));
-                            }
-                            etat.dernier_clic = Some((maintenant, g.depart));
+                            return capture(self.sortie(camera, None, Some(self.glisser(DragPhase::End, &g, position, bounds, camera, etat.touches))));
                         }
-                        return capture(self.sortie(camera, None, Some(View2dEvent::Picked { hit, point, button: bouton, modifiers: etat.touches })));
+                        return capture(None);
                     }
-                }
-                canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                    if let Some(local) = cursor.position_in(bounds) {
-                        let crans = match delta {
-                            mouse::ScrollDelta::Lines { y, .. } => y,
-                            mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
-                        };
-                        let vers = camera.to_world(local.x, local.y, l, h);
-                        let c = camera.zoomed(vers, ZOOM_PAR_CRAN.powf(crans as f64));
-                        return capture(self.sortie(camera, Some(c), Some(View2dEvent::CameraChanged(c))));
+                    // Un clic : designe ce qui etait sous le curseur a l'appui.
+                    let local = Point::new(g.depart.x - bounds.x, g.depart.y - bounds.y);
+                    let hit = if g.vue { self.vue.pick(local.x, local.y, l, h) } else { g.debut };
+                    let point = g.debut_monde;
+                    if bouton == mouse::Button::Left {
+                        let maintenant = Instant::now();
+                        let double = etat.dernier_clic.is_some_and(|(t, p)| maintenant.duration_since(t) <= DOUBLE_CLIC && p.distance(g.depart) <= SEUIL_DOUBLE);
+                        if double {
+                            etat.dernier_clic = None;
+                            return capture(self.sortie(camera, None, Some(View2dEvent::DoubleClicked { hit, point, modifiers: etat.touches })));
+                        }
+                        etat.dernier_clic = Some((maintenant, g.depart));
                     }
+                    return capture(self.sortie(camera, None, Some(View2dEvent::Picked { hit, point, button: bouton, modifiers: etat.touches })));
                 }
-                _ => {}
             }
-            (event::Status::Ignored, None)
+            canvas::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if let Some(local) = cursor.position_in(bounds) {
+                    let crans = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => y,
+                        mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
+                    };
+                    let vers = camera.to_world(local.x, local.y, l, h);
+                    let c = camera.zoomed(vers, ZOOM_PAR_CRAN.powf(crans as f64));
+                    return capture(self.sortie(camera, Some(c), Some(View2dEvent::CameraChanged(c))));
+                }
+            }
+            _ => {}
+        }
+        (event::Status::Ignored, None)
+    }
+
+    impl canvas::Program<Sortie2d> {
+        type State = Etat2d;
+
+        fn update(&self, etat: &mut Etat2d, event: &canvas::Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Sortie2d>> {
+            let (statut, message) = self.reagir(etat, event.clone(), bounds, cursor);
+            crate::widgets::canvas_action::action(statut, message)
         }
 
         fn draw(&self, etat: &Etat2d, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<canvas::Geometry> {
@@ -514,8 +520,8 @@ pub(crate) class Programme2d {
             position: Point::new((x0 + x1) * 0.5 + dx, y - 7.0 + dy),
             color: couleur,
             size: iced::Pixels(11.0),
-            horizontal_alignment: iced::alignment::Horizontal::Center,
-            vertical_alignment: iced::alignment::Vertical::Bottom,
+            align_x: iced::alignment::Horizontal::Center.into(),
+            align_y: iced::alignment::Vertical::Bottom,
             ..Default::default()
         };
         for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
@@ -614,7 +620,7 @@ mod tests {
     }
 
     fn envoyer(vue: &View2d, etat: &mut Etat2d, ev: canvas::Event, curseur: Point) -> Option<Sortie2d> {
-        Programme2d { vue: vue.clone() }.update(etat, ev, B, mouse::Cursor::Available(curseur)).1
+        Programme2d { vue: vue.clone() }.reagir(etat, ev, B, mouse::Cursor::Available(curseur)).1
     }
 
     fn souris(vue: &View2d, etat: &mut Etat2d, ev: mouse::Event, curseur: Point) -> Option<Sortie2d> {
@@ -631,7 +637,7 @@ mod tests {
     }
 
     fn touche(vue: &View2d, etat: &mut Etat2d, key: keyboard::Key, mods: keyboard::Modifiers, ou: Point) -> Option<Sortie2d> {
-        let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: mods, text: None };
+        let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, repeat: false, modifiers: mods, text: None };
         envoyer(vue, etat, canvas::Event::Keyboard(ev), ou)
     }
 
@@ -849,7 +855,7 @@ mod rendu {
     use crate::view2d::{Marker, OverlayArc, OverlayLine, Shape};
 
     fn rendre(vue: &View2d) -> tiny_skia::Pixmap {
-        crate::testing::capture::rendre(&Programme2d::element(vue), 400, 300)
+        crate::testing::capture::rendre(&mut Programme2d::element(vue), 400, 300)
     }
 
     fn pixel(p: &tiny_skia::Pixmap, x: f32, y: f32) -> [u8; 4] {
@@ -962,8 +968,8 @@ mod rendu {
         vue.set_shapes(vec![Shape { id: 1, contours: vec![vec![[-40.0, -20.0], [90.0, -20.0], [90.0, 20.0], [-40.0, 20.0]]], fill: [1.0, 0.0, 0.0, 1.0], stroke: [1.0, 1.0, 0.0, 1.0], stroke_width: 2.5, ..Default::default() }]);
         vue.set_overlay_lines(vec![OverlayLine { points: vec![[-40.0, 30.0], [90.0, 30.0]], color: [0.0, 1.0, 0.0, 1.0], width: 3.0, style: OverlayStyle::Dashed, ..Default::default() }]);
         let (decalage, l, h) = (320.0f32, 800.0f32, 300.0f32);
-        let fenetre: Element<'_, Sortie2d> = iced::widget::row![iced::widget::Space::with_width(decalage), Programme2d::element(&vue)].into();
-        let p = crate::testing::capture::rendre(&fenetre, (decalage + l) as u32, h as u32);
+        let mut fenetre: Element<'_, Sortie2d> = iced::widget::row![iced::widget::Space::new().width(decalage), Programme2d::element(&vue)].into();
+        let p = crate::testing::capture::rendre(&mut fenetre, (decalage + l) as u32, h as u32);
         if let Ok(d) = std::env::var("RUSTUI_CAPTURE") {
             p.save_png(std::path::Path::new(&d).join("vue2d_decalee.png")).ok();
         }
@@ -997,7 +1003,7 @@ mod rendu {
         plan.set_shapes(vec![Shape { id: 1, contours: vec![vec![[-5.0, 0.0], [45.0, 0.0], [45.0, 30.0], [-5.0, 30.0]]], fill: [1.0, 0.0, 0.0, 1.0], stroke: [1.0, 1.0, 0.0, 1.0], stroke_width: 2.5, ..Default::default() }]);
         plan.set_overlay_lines(vec![OverlayLine { points: vec![[0.0, 35.0], [40.0, 35.0]], color: [0.0, 1.0, 0.0, 1.0], width: 3.0, ..Default::default() }]);
         let moteur = crate::screens::Moteur::new(w, Doc { plan });
-        let p = crate::testing::capture::rendre(&moteur.vue(), 1600, 950);
+        let p = crate::testing::capture::rendre(&mut moteur.vue(), 1600, 950);
         if let Ok(d) = std::env::var("RUSTUI_CAPTURE") {
             p.save_png(std::path::Path::new(&d).join("vue2d_fenetre.png")).ok();
         }

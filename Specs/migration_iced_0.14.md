@@ -1,6 +1,6 @@
 # Migration de RustUI vers iced 0.14
 
-État : **étude, aucun code modifié**. Doc écrite le 2026-11-27 avant la migration, et tenue à jour pendant.
+État : **RustUI migré** sur la branche locale `iced-0.14` (accord d'Etienne du 2026-11-27). Les applications ne sont pas encore adaptées. Doc écrite le 2026-11-27 avant la migration, et tenue à jour pendant.
 
 Cible : iced 0.14.0, avec iced_widget 0.14.2, iced_core / iced_graphics / iced_runtime 0.14.0, iced_winit 0.14.1, wgpu 27, cosmic-text 0.15. Il faut Rust 1.88 au moins ; la machine a rustc 1.92, et RustUI est déjà en édition 2024. Les signatures citées ici ont été lues dans les sources 0.14 téléchargées, pas seulement dans le changelog.
 
@@ -61,6 +61,12 @@ Il s'agit uniquement de ce qu'elles utilisent d'iced, directement ou par les ré
 | Abonnements clavier unifiés : `keyboard::on_key_press` est retiré, il reste `keyboard::listen()` | RustUI seulement (`Window.rsc`) | — |
 | Surligneur `advanced::text::highlighter::Highlighter` : trait inchangé entre 0.13 et 0.14 (vérifié par diff) | Bool3D (`Coloration.rsc`) | rien, sauf l'adaptation au type `Font` de cosmic-text 0.15 si elle se voit |
 | ThermoSim : ancienne interface à `Message`, `iced = "0.13"` déclaré à part | ThermoSim | Passer sa ligne à `iced = "0.14"` le même jour, et adapter ses 4 fichiers `ui/` + `app/mod.rs` (styles, `Task`) |
+| Tailles : `Pixels` et `Length` ne se font plus depuis `u16`, mais depuis `u32` ou `f32` (un littéral entier passe toujours) | quiconque passe une **variable** `u16` à un widget iced (`.size(n)`, `.spacing(n)`, `.width(n)`) | `u32::from(n)` ou `f32::from(n)`. Les méthodes RustUI qui prennent des `u16` (`Input::size`, `set_padding`…) restent en `u16` |
+| `checkbox(label, coché)` devient `checkbox(coché).label(label)` | quiconque fait une case iced brute | Remplacer |
+| `Space::new(w, h)` devient `Space::new().width(w).height(h)` | idem que `Space::with_width` | Remplacer |
+| `horizontal_rule(h)` devient `rule::horizontal(h)` | quiconque l'utilise en direct | Remplacer |
+| `rust_ui::testing::layout_of` et `capture_png` prennent `&mut Element` (la mise en page d'un widget est `&mut self` en 0.14) | aucune application ne les appelle aujourd'hui (`Harness` ne change pas) | `&mut vue` |
+| Moteur logiciel (tiny-skia : tests `rust_ui::testing`, machine sans GPU) : iced_tiny_skia 0.14.1 panique au second dessin d'une image qu'il n'a pas pu lire | les boutons à image de RustUI sont protégés (fichier absent : place vide) ; une `image` iced brute dans `add_widget` ne l'est pas | Ne pas passer de chemin d'image inexistant à un widget iced brut |
 
 Pour **Bool3D** concrètement : `progress_bar` et `Space` dans `panneaux.rsc`, et rien d'autre de connu à ce jour. Les `pick_list`, `mouse::Button`, `keyboard::Key` / `Named` / `Modifiers` et `Color` / `Font` / `Padding` qu'il utilise gardent leur forme. La liste sera complétée à la compilation de Bool3D sur la branche.
 
@@ -170,6 +176,24 @@ Ce qui n'est **pas** dans cette migration : le path tracing sur les cœurs RT (`
 - Sessions Robot-Rust, ThermoSim, Simulateur électronique : les prévenir avant toute fusion sur `main`.
 - Pas de push sans accord d'Etienne.
 
+## 6. Ce qui a été fait dans RustUI (branche `iced-0.14`)
+
+- Cargo : iced, iced_core, iced_graphics, iced_tiny_skia en 0.14. Aucune autre dépendance ajoutée : wgpu vient de `iced::wgpu` (réexport d'iced 0.14), glam et bytemuck restent en 0.25 / 1, comme dans iced_wgpu 0.14.
+- Widgets : `update(&Event)`, `layout` et `operate` en `&mut self`, `overlay` avec le viewport. Les programmes canvas et shader internes gardent leur logique : une méthode `reagir` dans la forme 0.13, traduite par `widgets::canvas_action`.
+- view3d :
+  - `shader::Pipeline` (le `Gpu` est créé par iced au premier dessin) ;
+  - wgpu 27 : `entry_point: Some`, `compilation_options`, `cache`, `depth_slice`, `PollType`, `TexelCopy*`, `request_adapter` en `Result` ;
+  - le pipeline devant être `Sync`, la réception des travaux de fond passe sous `Mutex`.
+- Le programme shader de view3d ne peut publier qu'un message par événement en 0.14. Deux sorties d'un même geste (caméra et `CameraChanged`, `Hovered` et `Pointer`) passent ensemble (`Sortie::Plusieurs`, interne) et arrivent à l'application dans le même ordre qu'avant.
+- **Rendu réactif :** iced 0.14 ne redessine que sur demande. La vue 3D redemande une image quand sa scène change (pièces, versions, préchargements, style), puis tant que des préparations sont en cours ou que le path tracing accumule. Sans cela, des pièces ajoutées ne s'affichaient qu'au premier mouvement de souris. Test `rendu_progressif_et_compteur` étendu.
+- Clavier : `keyboard::listen()` filtré sur `KeyPressed`, qui ne reçoit, comme `on_key_press` en 0.13, que les touches qu'aucun widget n'a prises.
+- Éditeur : API d'éditeur 0.14 (`selection()` pour le dessin, `copy()` pour le texte, `cursor()` pour la position), cosmic-text 0.15 ; l'API `Content` de RustUI ne change pas.
+- Vérifié :
+  - 116 tests de la bibliothèque (toutes options), 8 tests GPU (`--ignored`), 25 et 35 tests sans options et avec `testing` ;
+  - clippy : les 3 avertissements habituels ;
+  - l'exemple `vue3d` ouvert dans une vraie fenêtre : les pièces s'affichent sans geste.
+
 ## Journal
 
 - 2026-11-27 : doc écrite, inventaire fait, sources iced 0.14 lues. Aucun code modifié.
+- 2026-11-27 : accord d'Etienne pour la migration. RustUI migré sur la branche `iced-0.14` (commits locaux). Les applications restent à adapter : Bool3D d'abord, par son `[patch]` local.

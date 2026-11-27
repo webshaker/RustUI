@@ -181,7 +181,7 @@ pub(crate) fn indicateur(phase: Phase, secondes: u64) -> String {
 fn points<'a>(image: u64) -> Element<'a, ChatMsg> {
     let point = |k: u64| {
         let allume = image % 3 == k;
-        container(Space::new(6, 6)).style(move |_| container::Style {
+        container(Space::new().width(6).height(6)).style(move |_| container::Style {
             background: Some(Background::Color(if allume { LINK } else { TEXT_MUTED })),
             border: Border { radius: 3.0.into(), ..Default::default() },
             ..Default::default()
@@ -968,7 +968,7 @@ pub class Chat {
             }
             // Un message de l'application : en petit, en gris, a droite.
             Genre::Application => {
-                return row![Space::with_width(Length::FillPortion(1)), container(text(b.vu.clone()).size(11).color(TEXT_MUTED)).width(Length::FillPortion(4)).align_x(iced::alignment::Horizontal::Right)].into();
+                return row![Space::new().width(Length::FillPortion(1)), container(text(b.vu.clone()).size(11).color(TEXT_MUTED)).width(Length::FillPortion(4)).align_x(iced::alignment::Horizontal::Right)].into();
             }
             Genre::Utilisateur | Genre::Ia => {}
         }
@@ -1004,7 +1004,7 @@ pub class Chat {
             contenu = contenu.push(text(note.clone()).size(12).color(if *erreur { RED } else { ORANGE }));
         }
         let contenu = container(contenu).width(Length::FillPortion(4));
-        let marge = Space::with_width(Length::FillPortion(1));
+        let marge = Space::new().width(Length::FillPortion(1));
         if utilisateur { row![marge, contenu].into() } else { row![contenu, marge].into() }
     }
 
@@ -1047,7 +1047,7 @@ pub class Chat {
         };
         let mut entete: Vec<Element<'a, M>> = vec![
             Element::from(row![gris(format!("{} · {modele} ·", r.provider.label())), cout].spacing(3).align_y(Alignment::Center)).map(f.clone()),
-            Space::with_width(Length::Fill).into(),
+            Space::new().width(Length::Fill).into(),
             petit("Nouvelle discussion", (!self.fil.is_empty()).then_some(ChatMsg::Nouvelle)).map(f.clone()),
         ];
         entete.extend(boutons);
@@ -1067,7 +1067,7 @@ pub class Chat {
         page = page.push(container(fil).height(Length::Fill));
         if self.en_cours.is_some() {
             let ecoule = self.en_cours.as_ref().map(|c| duree(c.debut.elapsed().as_secs())).unwrap_or_default();
-            page = page.push(row![text(format!("L'IA répond… {ecoule}")).size(12).color(TEXT_SECONDARY), Space::with_width(Length::Fill), petit("Arrêter", Some(ChatMsg::Arreter))].align_y(Alignment::Center));
+            page = page.push(row![text(format!("L'IA répond… {ecoule}")).size(12).color(TEXT_SECONDARY), Space::new().width(Length::Fill), petit("Arrêter", Some(ChatMsg::Arreter))].align_y(Alignment::Center));
         }
         let saisie = TextEditor::new(&self.saisie)
             .placeholder("Votre message…")
@@ -1493,11 +1493,11 @@ data: [DONE]
         }
         let taille = Size::new(520.0, 300.0);
         let (sans, mut m) = (fenetre(false), fenetre(true));
-        let b_sans = entete(&crate::testing::layout_of(&sans.vue(), 520, 300)).expect("l'en-tete sans bouton");
-        let b = entete(&crate::testing::layout_of(&m.vue(), 520, 300)).expect("l'en-tete avec le bouton");
+        let b_sans = entete(&crate::testing::layout_of(&mut sans.vue(), 520, 300)).expect("l'en-tete sans bouton");
+        let b = entete(&crate::testing::layout_of(&mut m.vue(), 520, 300)).expect("l'en-tete avec le bouton");
         assert_eq!((b.y, b.height), (b_sans.y, b_sans.height), "meme hauteur avec ou sans bouton");
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
-            crate::testing::capture::rendre(&m.vue(), 520, 300).save_png(std::path::Path::new(&d).join("ia_entete.png")).unwrap();
+            crate::testing::capture::rendre(&mut m.vue(), 520, 300).save_png(std::path::Path::new(&d).join("ia_entete.png")).unwrap();
         }
         // Le clic, juste a gauche de l'engrenage (26 de large, puis 6 d'ecart).
         let clic = Point::new(b.x + b.width - 26.0 - 6.0 - 10.0, b.center_y());
@@ -1505,11 +1505,11 @@ data: [DONE]
             let renderer = crate::testing::capture::moteur();
             let mut vue = m.vue();
             let mut arbre = Tree::new(&vue);
-            let racine = vue.as_widget().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+            let racine = vue.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
             let mut messages = vec![];
             for e in [mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)] {
                 let mut shell = Shell::new(&mut messages);
-                let _ = vue.as_widget_mut().on_event(&mut arbre, Event::Mouse(e), layout::Layout::new(&racine), mouse::Cursor::Available(clic), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+                vue.as_widget_mut().update(&mut arbre, &Event::Mouse(e), layout::Layout::new(&racine), mouse::Cursor::Available(clic), &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
             }
             messages
         };
@@ -1548,7 +1548,7 @@ data: [DONE]
         for (nom, ouverts) in [("ia_discussion", false), ("ia_reglages", true)] {
             chat.ouverts = ouverts;
             chat.cle_presente = Some(Ok(ouverts));
-            let image = crate::testing::capture::rendre(&chat.view(), 520, 640);
+            let image = crate::testing::capture::rendre(&mut chat.view(), 520, 640);
             if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
                 image.save_png(std::path::Path::new(&d).join(format!("{nom}.png"))).unwrap();
             }
@@ -1874,7 +1874,7 @@ data: [DONE]
         chat.fil.push(bulle(Genre::Ia, ""));
         chat.en_cours = Some(EnCours { recu, arret: Arc::new(AtomicBool::new(false)), bulle: 1, tours: 0, usage: Usage::default(), modele: "m".into(), debut: std::time::Instant::now(), phase: Phase::Attente, image: 1 });
         let ecrire = |chat: &Chat, nom: &str| {
-            let image = crate::testing::capture::rendre(&chat.view(), 520, 360);
+            let image = crate::testing::capture::rendre(&mut chat.view(), 520, 360);
             if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
                 image.save_png(std::path::Path::new(&d).join(format!("{nom}.png"))).unwrap();
             }
@@ -2000,7 +2000,7 @@ data: [DONE]
             montrer(&chat.filtre, b);
         }
         assert_eq!(chat.fil[1].vu, "L'objet transparent a été supprimé.");
-        let image = crate::testing::capture::rendre(&chat.view(), 520, 420);
+        let image = crate::testing::capture::rendre(&mut chat.view(), 520, 420);
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
             image.save_png(std::path::Path::new(&d).join("ia_notes.png")).unwrap();
         }

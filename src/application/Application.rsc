@@ -65,16 +65,20 @@ pub type AppResult = iced::Result;
 /// Ouvre la fenetre et fait tourner l'application jusqu'a sa fermeture.
 /// Theme sombre et anticrenelage, communs a toutes les applications RustUI.
 pub fn new_app<A: Application>(win: AppWindow, boot: impl FnOnce() -> (A, Task<A::Message>) + 'static) -> AppResult {
-    iced::application(A::title, A::update, A::view)
+    // iced 0.14 veut une fonction de demarrage `Fn` : elle n'est appelee qu'une fois.
+    let boot = std::cell::RefCell::new(Some(boot));
+    let demarrer = move || (boot.borrow_mut().take().expect("demarrage appele une seule fois"))();
+    iced::application(demarrer, A::update, A::view)
+        .title(A::title)
         .subscription(A::subscription)
-        .theme(|_| Theme::Dark)
+        .theme(|_: &A| Theme::Dark)
         .antialiasing(true)
         .window(window::Settings {
             size: iced::Size::new(win.width, win.height),
             exit_on_close_request: !win.manual_close,
             ..Default::default()
         })
-        .run_with(boot)
+        .run()
 }
 
 /// Ferme l'application (apres un `manual_close`).

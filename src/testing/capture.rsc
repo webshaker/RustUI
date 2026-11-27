@@ -3,10 +3,10 @@
 //! logiciel. Pour verifier qu'une vue tient dans la fenetre, ou la regarder.
 //!
 //! ```ignore
-//! let vue = app.view();
-//! let racine = rust_ui::testing::layout_of(&vue, 1280, 800);
+//! let mut vue = app.view();
+//! let racine = rust_ui::testing::layout_of(&mut vue, 1280, 800);
 //! assert_eq!(racine.size(), rust_ui::Size::new(1280.0, 800.0));
-//! rust_ui::testing::capture_png(&vue, 1280, 800, "capture.png".as_ref());
+//! rust_ui::testing::capture_png(&mut vue, 1280, 800, "capture.png".as_ref());
 //! ```
 
 #[cfg(feature = "testing")]
@@ -24,22 +24,22 @@ pub(crate) fn moteur() -> Renderer {
 }
 
 #[cfg(feature = "testing")]
-pub(crate) fn disposer<M>(vue: &Element<'_, M>, renderer: &Renderer, largeur: u32, hauteur: u32) -> (Tree, layout::Node) {
-    let mut arbre = Tree::new(vue);
+pub(crate) fn disposer<M>(vue: &mut Element<'_, M>, renderer: &Renderer, largeur: u32, hauteur: u32) -> (Tree, layout::Node) {
+    let mut arbre = Tree::new(&*vue);
     let taille = Size::new(largeur as f32, hauteur as f32);
-    let racine = vue.as_widget().layout(&mut arbre, renderer, &layout::Limits::new(Size::ZERO, taille));
+    let racine = vue.as_widget_mut().layout(&mut arbre, renderer, &layout::Limits::new(Size::ZERO, taille));
     (arbre, racine)
 }
 
 /// La mise en page de `vue` dans une fenetre de `largeur` x `hauteur` pixels.
 #[cfg(feature = "testing")]
-pub fn layout_of<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32) -> layout::Node {
+pub fn layout_of<M>(vue: &mut Element<'_, M>, largeur: u32, hauteur: u32) -> layout::Node {
     disposer(vue, &moteur(), largeur, hauteur).1
 }
 
 /// Dessine `vue` (theme sombre, fond `VIEW_BG`) et l'enregistre en PNG.
 #[cfg(feature = "testing")]
-pub fn capture_png<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32, chemin: &std::path::Path) {
+pub fn capture_png<M>(vue: &mut Element<'_, M>, largeur: u32, hauteur: u32, chemin: &std::path::Path) {
     let pixels = rendre(vue, largeur, hauteur);
     if let Some(dossier) = chemin.parent() {
         std::fs::create_dir_all(dossier).ok();
@@ -49,7 +49,7 @@ pub fn capture_png<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32, chemin: 
 
 /// Dessine `vue` comme `capture_png`, en pixels RGBA.
 #[cfg(feature = "testing")]
-pub(crate) fn rendre<M>(vue: &Element<'_, M>, largeur: u32, hauteur: u32) -> tiny_skia::Pixmap {
+pub(crate) fn rendre<M>(vue: &mut Element<'_, M>, largeur: u32, hauteur: u32) -> tiny_skia::Pixmap {
     let renderer = moteur();
     let (arbre, racine) = disposer(vue, &renderer, largeur, hauteur);
     rendre_arbre(vue, &arbre, &racine, renderer, mouse::Cursor::Unavailable)
@@ -65,13 +65,12 @@ pub(crate) fn rendre_arbre<M>(vue: &Element<'_, M>, arbre: &Tree, racine: &layou
     let mut pixels = tiny_skia::Pixmap::new(largeur, hauteur).expect("taille de capture non nulle");
     let mut masque = tiny_skia::Mask::new(largeur, hauteur).expect("taille de capture non nulle");
     if let Renderer::Secondary(r) = &mut renderer {
-        r.draw::<&str>(
+        r.draw(
             &mut pixels.as_mut(),
             &mut masque,
             &iced_graphics::Viewport::with_physical_size(Size::new(largeur, hauteur), 1.0),
             &[zone],
             crate::VIEW_BG,
-            &[],
         );
     }
     // Le moteur logiciel produit du BGRA (pour softbuffer) ; le PNG attend du RGBA.
@@ -91,15 +90,15 @@ pub(crate) fn rendre_avec_calques<M>(vue: &mut Element<'_, M>, arbre: &mut Tree,
     let zone = Rectangle::with_size(taille);
     let style = Style { text_color: Color::WHITE };
     vue.as_widget().draw(arbre, &mut renderer, &Theme::Dark, &style, Layout::new(racine), curseur, &zone);
-    if let Some(mut calque) = vue.as_widget_mut().overlay(arbre, Layout::new(racine), &renderer, iced::Vector::ZERO) {
-        let noeud = calque.layout(&renderer, taille);
-        renderer.with_layer(zone, |r| calque.draw(r, &Theme::Dark, &style, Layout::new(&noeud), curseur));
+    if let Some(mut calque) = vue.as_widget_mut().overlay(arbre, Layout::new(racine), &renderer, &zone, iced::Vector::ZERO) {
+        let noeud = calque.as_overlay_mut().layout(&renderer, taille);
+        renderer.with_layer(zone, |r| calque.as_overlay().draw(r, &Theme::Dark, &style, Layout::new(&noeud), curseur));
     }
     let (largeur, hauteur) = (taille.width as u32, taille.height as u32);
     let mut pixels = tiny_skia::Pixmap::new(largeur, hauteur).expect("taille de capture non nulle");
     let mut masque = tiny_skia::Mask::new(largeur, hauteur).expect("taille de capture non nulle");
     if let Renderer::Secondary(r) = &mut renderer {
-        r.draw::<&str>(&mut pixels.as_mut(), &mut masque, &iced_graphics::Viewport::with_physical_size(Size::new(largeur, hauteur), 1.0), &[zone], crate::VIEW_BG, &[]);
+        r.draw(&mut pixels.as_mut(), &mut masque, &iced_graphics::Viewport::with_physical_size(Size::new(largeur, hauteur), 1.0), &[zone], crate::VIEW_BG);
     }
     for pixel in pixels.data_mut().chunks_exact_mut(4) {
         pixel.swap(0, 2);

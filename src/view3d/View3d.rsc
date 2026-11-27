@@ -984,6 +984,20 @@ pub class View3d {
         h.finish()
     }
 
+    /// Ce qui fait preparer quelque chose hors du fil de l'interface : les
+    /// pieces (geometrie, couleurs, avance), le style (l'arbre du rendu en
+    /// `RayTraced`). Le widget redemande une image quand elle change.
+    pub(crate) fn signature_preparation(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(&self.style_rendu).hash(&mut h);
+        self.maillages.len().hash(&mut h);
+        for (id, m) in &self.maillages {
+            (id.0, m.version, m.version_couleurs, m.precharger).hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Le fond tel qu'on le voit : le papier en `Sketch`.
     pub(crate) fn fond_effectif(&self) -> [f32; 4] {
         if self.style_rendu == RenderStyle::Sketch { PAPIER } else { self.fond }
@@ -1960,8 +1974,8 @@ mod tests {
         v.show_axes(true);
         v.set_axes_style(AxesStyle::SketchUp);
         v.set_view(StdView::Iso);
-        let calque: iced::Element<'_, ()> = iced::Element::new(super::super::Lettres { vue: v.clone() });
-        let image = crate::testing::capture::rendre(&calque, 480, 360);
+        let mut calque: iced::Element<'_, ()> = iced::Element::new(super::super::Lettres { vue: v.clone() });
+        let image = crate::testing::capture::rendre(&mut calque, 480, 360);
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
             image.save_png(std::path::Path::new(&d).join("lettres_widget.png")).unwrap();
         }
@@ -2826,8 +2840,8 @@ mod tests {
     fn banniere_dans_le_widget() {
         let mut v = View3d::new();
         let rendre = |v: &View3d| {
-            let calque: iced::Element<'_, ()> = iced::Element::new(super::super::Banniere { vue: v.clone() });
-            crate::testing::capture::rendre(&calque, 640, 400)
+            let mut calque: iced::Element<'_, ()> = iced::Element::new(super::super::Banniere { vue: v.clone() });
+            crate::testing::capture::rendre(&mut calque, 640, 400)
         };
         let sans = rendre(&v);
         v.set_banner(Some("Etape 3\nperçage des fixations du garde-boue arriere".to_string()));

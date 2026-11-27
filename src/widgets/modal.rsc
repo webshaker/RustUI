@@ -42,7 +42,7 @@
 
 use iced::widget::container::Style;
 use iced::widget::{
-    Space, button, center, column, container, horizontal_rule, mouse_area, row, text, text_input,
+    Space, button, center, column, container, mouse_area, rule, row, text, text_input,
 };
 use iced::{Alignment, Border, Color, Element, Length};
 use crate::colors::*;
@@ -100,7 +100,7 @@ pub fn modal<'a, Message: Clone + 'a>(
 /// Un titre de modale, souligne.
 pub fn title<'a, Message: 'a>(t: impl Into<String>) -> Element<'a, Message> {
     let t = t.into();
-    column![text(t).size(18).color(Color::WHITE), horizontal_rule(1)]
+    column![text(t).size(18).color(Color::WHITE), rule::horizontal(1)]
         .spacing(8)
         .into()
 }
@@ -149,7 +149,7 @@ pub fn cancel_confirm<'a, Message: Clone + 'a>(
     cancel: Message,
 ) -> Element<'a, Message> {
     row![
-        Space::with_width(Length::Fill),
+        Space::new().width(Length::Fill),
         action_button("Annuler", Some(cancel), false),
         action_button(confirm_label, confirm, true),
     ]
@@ -217,6 +217,6 @@ pub fn field_with_unit<'a, Message: Clone + 'a>(
 pub fn error<'a, Message: 'a>(e: &'a Option<String>) -> Element<'a, Message> {
     match e {
         Some(e) => text(e.as_str()).size(12).color(RED).into(),
-        None => Space::with_height(0).into(),
+        None => Space::new().height(0).into(),
     }
 }

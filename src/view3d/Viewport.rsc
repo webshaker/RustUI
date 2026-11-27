@@ -15,7 +15,9 @@ use glam::Vec3;
 #[cfg(feature = "view3d")]
 use iced::advanced::Shell;
 #[cfg(feature = "view3d")]
-use iced::widget::shader::{self, wgpu};
+use iced::widget::shader;
+#[cfg(feature = "view3d")]
+use iced::wgpu;
 #[cfg(feature = "view3d")]
 use iced::{Element, Length, Point, Rectangle, event, keyboard, mouse};
 
@@ -36,6 +38,8 @@ pub(crate) enum Sortie {
     Fond(super::BackgroundPreset),
     /// Un style de rendu choisi a l'icone du coin (`set_render_style_picker`).
     Style(super::RenderStyle),
+    /// Plusieurs a la fois, dans l'ordre (iced 0.14 : un message par evenement).
+    Plusieurs(Vec<Sortie>),
 }
 
 #[cfg(feature = "view3d")]
@@ -79,6 +83,8 @@ pub(crate) struct Etat3d {
     ailleurs: bool,
     /// Le dernier `View3d::claim_keys` vu.
     reprise_cles: u64,
+    /// La derniere `View3d::signature_preparation` vue a un dessin.
+    preparation_vue: Option<u64>,
 }
 
 /// Au-dela de ce deplacement (pixels), l'appui est un geste, plus un clic.
@@ -106,7 +112,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
         iced::Size::new(Length::Fill, Length::Fill)
     }
 
-    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+    fn layout(&mut self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
         iced::advanced::layout::Node::new(limits.max())
     }
 
@@ -135,8 +141,8 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Lettres {
                     size: iced::Pixels(super::LETTRE_AXES),
                     line_height: text::LineHeight::default(),
                     font: renderer.default_font(),
-                    horizontal_alignment: iced::alignment::Horizontal::Center,
-                    vertical_alignment: iced::alignment::Vertical::Center,
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Center,
                     shaping: text::Shaping::Basic,
                     wrapping: text::Wrapping::None,
                 };
@@ -159,7 +165,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Etiquettes {
         iced::Size::new(Length::Fill, Length::Fill)
     }
 
-    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+    fn layout(&mut self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
         iced::advanced::layout::Node::new(limits.max())
     }
 
@@ -197,8 +203,8 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Etiquettes {
                     size: iced::Pixels(e.size_px.max(1.0)),
                     line_height: text::LineHeight::Relative(super::ETIQUETTE_LIGNE),
                     font: renderer.default_font(),
-                    horizontal_alignment: iced::alignment::Horizontal::Center,
-                    vertical_alignment: iced::alignment::Vertical::Center,
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Center,
                     shaping: text::Shaping::Advanced,
                     wrapping: text::Wrapping::None,
                 };
@@ -221,7 +227,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Banniere {
         iced::Size::new(Length::Fill, Length::Fill)
     }
 
-    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+    fn layout(&mut self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
         iced::advanced::layout::Node::new(limits.max())
     }
 
@@ -261,8 +267,8 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Banniere {
                     size: iced::Pixels(p.taille),
                     line_height: text::LineHeight::Absolute(iced::Pixels(p.ligne)),
                     font: renderer.default_font(),
-                    horizontal_alignment: iced::alignment::Horizontal::Center,
-                    vertical_alignment: iced::alignment::Vertical::Top,
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Top,
                     shaping: text::Shaping::Advanced,
                     wrapping: text::Wrapping::None,
                 };
@@ -285,7 +291,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Legende {
         iced::Size::new(Length::Fill, Length::Fill)
     }
 
-    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+    fn layout(&mut self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
         iced::advanced::layout::Node::new(limits.max())
     }
 
@@ -319,8 +325,8 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Legende {
                 size: iced::Pixels(LEGENDE_TAILLE),
                 line_height: text::LineHeight::Absolute(iced::Pixels(LEGENDE_LIGNE)),
                 font: renderer.default_font(),
-                horizontal_alignment: iced::alignment::Horizontal::Left,
-                vertical_alignment: iced::alignment::Vertical::Top,
+                align_x: iced::alignment::Horizontal::Left.into(),
+                align_y: iced::alignment::Vertical::Top,
                 shaping: text::Shaping::Advanced,
                 wrapping: text::Wrapping::None,
             };
@@ -352,7 +358,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Compteur {
         iced::Size::new(Length::Fill, Length::Fill)
     }
 
-    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+    fn layout(&mut self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
         iced::advanced::layout::Node::new(limits.max())
     }
 
@@ -383,8 +389,8 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Compteur {
                 size: iced::Pixels(11.0),
                 line_height: text::LineHeight::default(),
                 font: renderer.default_font(),
-                horizontal_alignment: iced::alignment::Horizontal::Center,
-                vertical_alignment: iced::alignment::Vertical::Center,
+                align_x: iced::alignment::Horizontal::Center.into(),
+                align_y: iced::alignment::Vertical::Center,
                 shaping: text::Shaping::Advanced,
                 wrapping: text::Wrapping::None,
             };
@@ -529,52 +535,23 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for Coin {
         iced::Size::new(Length::Fill, Length::Fill)
     }
 
-    fn layout(&self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
+    fn layout(&mut self, _: &mut iced::advanced::widget::Tree, _: &iced::Renderer, limits: &iced::advanced::layout::Limits) -> iced::advanced::layout::Node {
         iced::advanced::layout::Node::new(limits.max())
     }
 
-    fn on_event(
+    fn update(
         &mut self,
         tree: &mut iced::advanced::widget::Tree,
-        event: iced::Event,
+        event: &iced::Event,
         layout: iced::advanced::Layout<'_>,
         cursor: mouse::Cursor,
         _: &iced::Renderer,
         _: &mut dyn iced::advanced::Clipboard,
         shell: &mut Shell<'_, Sortie>,
         _: &Rectangle,
-    ) -> event::Status {
-        let etat = tree.state.downcast_mut::<EtatCoin>();
-        let places = places_du_coin(layout.bounds(), self.fond.is_some(), self.style.is_some());
-        let cible = cursor.position().and_then(|p| cible_coin(&places, etat.ouvert, p));
-        match event {
-            iced::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
-                let gauche = bouton == mouse::Button::Left;
-                match cible {
-                    Some(CibleCoin::Icone(m)) if gauche => etat.ouvert = if etat.ouvert == Some(m) { None } else { Some(m) },
-                    Some(CibleCoin::Pastille(f)) if gauche => {
-                        etat.ouvert = None;
-                        shell.publish(Sortie::Fond(f));
-                    }
-                    Some(CibleCoin::Style(s)) if gauche => {
-                        etat.ouvert = None;
-                        shell.publish(Sortie::Style(s));
-                    }
-                    Some(_) => {}
-                    // Ferme : le clic est a la vue. Ouvert : il referme, seulement.
-                    None if etat.ouvert.is_none() => return event::Status::Ignored,
-                    None => etat.ouvert = None,
-                }
-                shell.invalidate_layout();
-                event::Status::Captured
-            }
-            // Le lacher qui suit un clic dans le coin ne va pas a la vue non plus.
-            iced::Event::Mouse(mouse::Event::ButtonReleased(_)) if cible.is_some() => event::Status::Captured,
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) if etat.ouvert.is_some() => {
-                etat.ouvert = None;
-                event::Status::Captured
-            }
-            _ => event::Status::Ignored,
+    ) {
+        if self.reagir(tree, event.clone(), layout, cursor, shell) == event::Status::Captured {
+            shell.capture_event();
         }
     }
 
@@ -677,8 +654,8 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for Coin {
                     size: iced::Pixels(TEXTE),
                     line_height: text::LineHeight::default(),
                     font: renderer.default_font(),
-                    horizontal_alignment: iced::alignment::Horizontal::Left,
-                    vertical_alignment: iced::alignment::Vertical::Center,
+                    align_x: iced::alignment::Horizontal::Left.into(),
+                    align_y: iced::alignment::Vertical::Center,
                     shaping: text::Shaping::Advanced,
                     wrapping: text::Wrapping::None,
                 };
@@ -686,6 +663,46 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for Coin {
             }
         });
     }
+}
+
+#[cfg(feature = "view3d")]
+impl Coin {
+    /// La reaction a un evenement, dans la forme d'iced 0.13 (statut rendu).
+    fn reagir(&mut self, tree: &mut iced::advanced::widget::Tree, event: iced::Event, layout: iced::advanced::Layout<'_>, cursor: mouse::Cursor, shell: &mut Shell<'_, Sortie>) -> event::Status {
+        let etat = tree.state.downcast_mut::<EtatCoin>();
+        let places = places_du_coin(layout.bounds(), self.fond.is_some(), self.style.is_some());
+        let cible = cursor.position().and_then(|p| cible_coin(&places, etat.ouvert, p));
+        match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
+                let gauche = bouton == mouse::Button::Left;
+                match cible {
+                    Some(CibleCoin::Icone(m)) if gauche => etat.ouvert = if etat.ouvert == Some(m) { None } else { Some(m) },
+                    Some(CibleCoin::Pastille(f)) if gauche => {
+                        etat.ouvert = None;
+                        shell.publish(Sortie::Fond(f));
+                    }
+                    Some(CibleCoin::Style(s)) if gauche => {
+                        etat.ouvert = None;
+                        shell.publish(Sortie::Style(s));
+                    }
+                    Some(_) => {}
+                    // Ferme : le clic est a la vue. Ouvert : il referme, seulement.
+                    None if etat.ouvert.is_none() => return event::Status::Ignored,
+                    None => etat.ouvert = None,
+                }
+                shell.invalidate_layout();
+                event::Status::Captured
+            }
+            // Le lacher qui suit un clic dans le coin ne va pas a la vue non plus.
+            iced::Event::Mouse(mouse::Event::ButtonReleased(_)) if cible.is_some() => event::Status::Captured,
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) if etat.ouvert.is_some() => {
+                etat.ouvert = None;
+                event::Status::Captured
+            }
+            _ => event::Status::Ignored,
+        }
+    }
+
 }
 
 #[cfg(feature = "view3d")]
@@ -807,188 +824,209 @@ pub(crate) class Programme {
         Some(Sortie::Event(View3dEvent::Key { key, modifiers, pressed }))
     }
 
+    /// La reaction a un evenement, dans la forme d'iced 0.13 : les messages en
+    /// plus du dernier vont dans `publies`, une image de plus dans `redessin`.
+    fn reagir(&self, etat: &mut Etat3d, event: iced::Event, bounds: Rectangle, cursor: mouse::Cursor, publies: &mut Vec<Sortie>, redessin: &mut bool) -> (event::Status, Option<Sortie>) {
+        let sketchup = self.vue.navigation == Navigation::SketchUp;
+        if etat.reprise_cles != self.vue.reprise_cles {
+            etat.reprise_cles = self.vue.reprise_cles;
+            etat.ailleurs = false;
+        }
+        match event {
+            // Rendu : une image de plus tant que l'accumulation n'est pas
+            // finie, ou que des pieces se preparent (hors de ce fil).
+            iced::Event::Window(iced::window::Event::RedrawRequested(_)) => {
+                let rendu = self.vue.style_rendu == super::RenderStyle::RayTraced && self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) < self.vue.rt_max;
+                // iced 0.14 ne redessine que sur demande. Une scene qui change
+                // fait lancer ses preparations par le dessin qui suit cet
+                // evenement (`preparations` est encore a zero ici) : une image
+                // de plus, ou elles se comptent ; le compteur prend la suite.
+                let signature = self.vue.signature_preparation();
+                let nouvelle = etat.preparation_vue != Some(signature);
+                etat.preparation_vue = Some(signature);
+                if rendu || nouvelle || self.vue.preparations.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    *redessin = true;
+                }
+            }
+            iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
+                etat.touches = m;
+                // Pour l'application, curseur sur la vue (meme apres un
+                // clic ailleurs : ce n'est pas de la frappe). Non capture :
+                // la fenetre les voit aussi.
+                if self.vue.cles_application && cursor.is_over(bounds) {
+                    return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::ModifiersChanged(m))));
+                }
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                // Echap pendant un glisser de l'application : abandon.
+                if let Some(g) = &mut etat.glisse
+                    && g.geste == Geste::Application
+                    && g.bouge
+                    && !g.annule
+                    && key == keyboard::Key::Named(keyboard::key::Named::Escape)
+                {
+                    g.annule = true;
+                    let g = *g;
+                    let position = cursor.position().unwrap_or(g.depart);
+                    return (event::Status::Captured, Some(self.glisser(DragPhase::Cancel, &g, position, bounds, etat.touches)));
+                }
+                let ici = cursor.is_over(bounds) && !etat.ailleurs;
+                if sketchup
+                    && etat.glisse.is_none()
+                    && ici
+                    && let Some(s) = self.touche(&key, modifiers, bounds)
+                {
+                    if let Sortie::Camera(c) = s {
+                        publies.push(Sortie::Camera(c));
+                        return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(c))));
+                    }
+                    return (event::Status::Captured, Some(s));
+                }
+                if let Some(s) = self.touche_application(ici, key, modifiers, true) {
+                    return (event::Status::Captured, Some(s));
+                }
+            }
+            iced::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
+                let ici = cursor.is_over(bounds) && !etat.ailleurs;
+                if let Some(s) = self.touche_application(ici, key, modifiers, false) {
+                    return (event::Status::Captured, Some(s));
+                }
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(bounds) => {
+                // Un clic ailleurs (l'editeur...) : les touches ne sont plus pour la vue.
+                etat.ailleurs = true;
+            }
+            iced::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
+                etat.ailleurs = false;
+                if etat.glisse.is_none()
+                    && let (Some(local), Some(depart)) = (cursor.position_in(bounds), cursor.position())
+                {
+                    let geste = self.geste(bouton, etat.touches);
+                    let pivot = self.vue.point_sous(local.x, local.y, bounds.width, bounds.height);
+                    let debut = if geste == Geste::Application { self.vue.pick(local.x, local.y, bounds.width, bounds.height) } else { None };
+                    etat.glisse = Some(Glisse { bouton, geste, depart, camera: self.vue.camera, pivot, bouge: false, debut, annule: false });
+                    return (event::Status::Captured, None);
+                }
+            }
+            iced::Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(g) = &mut etat.glisse {
+                    let demarre = !g.bouge && position.distance(g.depart) > SEUIL_CLIC;
+                    if demarre {
+                        g.bouge = true;
+                    }
+                    let g = *g;
+                    if g.geste == Geste::Application {
+                        if !g.bouge || g.annule {
+                            return (event::Status::Captured, None);
+                        }
+                        let phase = if demarre { DragPhase::Start } else { DragPhase::Move };
+                        return (event::Status::Captured, Some(self.glisser(phase, &g, position, bounds, etat.touches)));
+                    }
+                    if g.bouge && g.geste != Geste::Clic {
+                        return (event::Status::Captured, Some(Sortie::Camera(self.camera_du_geste(&g, position, bounds))));
+                    }
+                    return (event::Status::Captured, None);
+                }
+                let Some(local) = cursor.position_in(bounds) else {
+                    // Sorti de la vue : plus rien dessous.
+                    if self.vue.survol && etat.survol.is_some() {
+                        etat.survol = None;
+                        return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::Hovered(None))));
+                    }
+                    return (event::Status::Ignored, None);
+                };
+                if self.vue.survol || self.vue.pointeur {
+                    let hit = self.vue.pick(local.x, local.y, bounds.width, bounds.height);
+                    let mut sortie = None;
+                    let cle = hit.as_ref().map(|h| (h.mesh, h.triangle, h.marker));
+                    if self.vue.survol && cle != etat.survol {
+                        etat.survol = cle;
+                        sortie = Some(Sortie::Event(View3dEvent::Hovered(hit)));
+                    }
+                    if self.vue.pointeur {
+                        if let Some(s) = sortie.take() {
+                            publies.push(s);
+                        }
+                        let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
+                        sortie = Some(Sortie::Event(View3dEvent::Pointer { ray, x: local.x, y: local.y, hit }));
+                    }
+                    return (event::Status::Ignored, sortie);
+                }
+            }
+            iced::Event::Mouse(mouse::Event::ButtonReleased(bouton)) => {
+                if let Some(g) = etat.glisse.filter(|g| g.bouton == bouton) {
+                    etat.glisse = None;
+                    if g.geste == Geste::Application && g.bouge {
+                        if g.annule {
+                            return (event::Status::Captured, None);
+                        }
+                        let position = cursor.position().unwrap_or(g.depart);
+                        return (event::Status::Captured, Some(self.glisser(DragPhase::End, &g, position, bounds, etat.touches)));
+                    }
+                    if !g.bouge {
+                        // Double clic du milieu (SketchUp) : recentre sur le point vise.
+                        if sketchup && bouton == mouse::Button::Middle {
+                            let maintenant = Instant::now();
+                            let double = etat.clic_milieu.is_some_and(|(t, p)| maintenant.duration_since(t) <= DOUBLE_CLIC && p.distance(g.depart) <= SEUIL_DOUBLE);
+                            if double {
+                                etat.clic_milieu = None;
+                                let camera = g.camera.recentrer(g.pivot);
+                                publies.push(Sortie::Camera(camera));
+                                return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(camera))));
+                            }
+                            etat.clic_milieu = Some((maintenant, g.depart));
+                        }
+                        // Avec un outil de navigation, le clic gauche ne designe pas.
+                        if sketchup && bouton == mouse::Button::Left && !matches!(g.geste, Geste::Clic | Geste::Application) {
+                            return (event::Status::Captured, None);
+                        }
+                        let local = Point::new(g.depart.x - bounds.x, g.depart.y - bounds.y);
+                        let hit = self.vue.pick(local.x, local.y, bounds.width, bounds.height);
+                        return (event::Status::Captured, Some(Sortie::Event(View3dEvent::Picked { hit, button: bouton, modifiers: etat.touches })));
+                    }
+                    if g.geste != Geste::Clic {
+                        let camera = self.camera_du_geste(&g, cursor.position().unwrap_or(g.depart), bounds);
+                        publies.push(Sortie::Camera(camera));
+                        return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(camera))));
+                    }
+                    return (event::Status::Captured, None);
+                }
+            }
+            iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                if let Some(local) = cursor.position_in(bounds) {
+                    let crans = match delta {
+                        mouse::ScrollDelta::Lines { y, .. } => y,
+                        mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
+                    };
+                    if self.vue.molette && etat.touches.control() {
+                        let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
+                        return (event::Status::Captured, Some(Sortie::Event(View3dEvent::Wheel { delta: crans, modifiers: etat.touches, ray, x: local.x, y: local.y })));
+                    }
+                    let vers = self.vue.point_sous(local.x, local.y, bounds.width, bounds.height);
+                    let camera = self.vue.camera.zoomer(vers, 0.85f32.powf(crans));
+                    publies.push(Sortie::Camera(camera));
+                    return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(camera))));
+                }
+            }
+            _ => {}
+        }
+        (event::Status::Ignored, None)
+    }
+
     impl shader::Program<Sortie> {
         type State = Etat3d;
         type Primitive = Primitif;
 
-        fn update(&self, etat: &mut Etat3d, event: shader::Event, bounds: Rectangle, cursor: mouse::Cursor, shell: &mut Shell<'_, Sortie>) -> (event::Status, Option<Sortie>) {
-            let sketchup = self.vue.navigation == Navigation::SketchUp;
-            if etat.reprise_cles != self.vue.reprise_cles {
-                etat.reprise_cles = self.vue.reprise_cles;
-                etat.ailleurs = false;
+        fn update(&self, etat: &mut Etat3d, event: &iced::Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<shader::Action<Sortie>> {
+            let (mut publies, mut redessin) = (vec![], false);
+            let (statut, sortie) = self.reagir(etat, event.clone(), bounds, cursor, &mut publies, &mut redessin);
+            publies.extend(sortie);
+            // iced 0.14 : un seul message par evenement ; plusieurs vont ensemble.
+            let message = if publies.len() > 1 { Some(Sortie::Plusieurs(publies)) } else { publies.pop() };
+            if redessin && message.is_none() {
+                return Some(shader::Action::request_redraw());
             }
-            match event {
-                // Rendu : une image de plus tant que l'accumulation n'est pas
-                // finie, ou que des pieces se preparent (hors de ce fil).
-                shader::Event::RedrawRequested(_) => {
-                    let rendu = self.vue.style_rendu == super::RenderStyle::RayTraced && self.vue.rt_compteur.load(std::sync::atomic::Ordering::Relaxed) < self.vue.rt_max;
-                    if rendu || self.vue.preparations.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                        shell.request_redraw(iced::window::RedrawRequest::NextFrame);
-                    }
-                }
-                shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => {
-                    etat.touches = m;
-                    // Pour l'application, curseur sur la vue (meme apres un
-                    // clic ailleurs : ce n'est pas de la frappe). Non capture :
-                    // la fenetre les voit aussi.
-                    if self.vue.cles_application && cursor.is_over(bounds) {
-                        return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::ModifiersChanged(m))));
-                    }
-                }
-                shader::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                    // Echap pendant un glisser de l'application : abandon.
-                    if let Some(g) = &mut etat.glisse
-                        && g.geste == Geste::Application
-                        && g.bouge
-                        && !g.annule
-                        && key == keyboard::Key::Named(keyboard::key::Named::Escape)
-                    {
-                        g.annule = true;
-                        let g = *g;
-                        let position = cursor.position().unwrap_or(g.depart);
-                        return (event::Status::Captured, Some(self.glisser(DragPhase::Cancel, &g, position, bounds, etat.touches)));
-                    }
-                    let ici = cursor.is_over(bounds) && !etat.ailleurs;
-                    if sketchup
-                        && etat.glisse.is_none()
-                        && ici
-                        && let Some(s) = self.touche(&key, modifiers, bounds)
-                    {
-                        if let Sortie::Camera(c) = s {
-                            shell.publish(Sortie::Camera(c));
-                            return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(c))));
-                        }
-                        return (event::Status::Captured, Some(s));
-                    }
-                    if let Some(s) = self.touche_application(ici, key, modifiers, true) {
-                        return (event::Status::Captured, Some(s));
-                    }
-                }
-                shader::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
-                    let ici = cursor.is_over(bounds) && !etat.ailleurs;
-                    if let Some(s) = self.touche_application(ici, key, modifiers, false) {
-                        return (event::Status::Captured, Some(s));
-                    }
-                }
-                shader::Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(bounds) => {
-                    // Un clic ailleurs (l'editeur...) : les touches ne sont plus pour la vue.
-                    etat.ailleurs = true;
-                }
-                shader::Event::Mouse(mouse::Event::ButtonPressed(bouton)) => {
-                    etat.ailleurs = false;
-                    if etat.glisse.is_none()
-                        && let (Some(local), Some(depart)) = (cursor.position_in(bounds), cursor.position())
-                    {
-                        let geste = self.geste(bouton, etat.touches);
-                        let pivot = self.vue.point_sous(local.x, local.y, bounds.width, bounds.height);
-                        let debut = if geste == Geste::Application { self.vue.pick(local.x, local.y, bounds.width, bounds.height) } else { None };
-                        etat.glisse = Some(Glisse { bouton, geste, depart, camera: self.vue.camera, pivot, bouge: false, debut, annule: false });
-                        return (event::Status::Captured, None);
-                    }
-                }
-                shader::Event::Mouse(mouse::Event::CursorMoved { position }) => {
-                    if let Some(g) = &mut etat.glisse {
-                        let demarre = !g.bouge && position.distance(g.depart) > SEUIL_CLIC;
-                        if demarre {
-                            g.bouge = true;
-                        }
-                        let g = *g;
-                        if g.geste == Geste::Application {
-                            if !g.bouge || g.annule {
-                                return (event::Status::Captured, None);
-                            }
-                            let phase = if demarre { DragPhase::Start } else { DragPhase::Move };
-                            return (event::Status::Captured, Some(self.glisser(phase, &g, position, bounds, etat.touches)));
-                        }
-                        if g.bouge && g.geste != Geste::Clic {
-                            return (event::Status::Captured, Some(Sortie::Camera(self.camera_du_geste(&g, position, bounds))));
-                        }
-                        return (event::Status::Captured, None);
-                    }
-                    let Some(local) = cursor.position_in(bounds) else {
-                        // Sorti de la vue : plus rien dessous.
-                        if self.vue.survol && etat.survol.is_some() {
-                            etat.survol = None;
-                            return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::Hovered(None))));
-                        }
-                        return (event::Status::Ignored, None);
-                    };
-                    if self.vue.survol || self.vue.pointeur {
-                        let hit = self.vue.pick(local.x, local.y, bounds.width, bounds.height);
-                        let mut sortie = None;
-                        let cle = hit.as_ref().map(|h| (h.mesh, h.triangle, h.marker));
-                        if self.vue.survol && cle != etat.survol {
-                            etat.survol = cle;
-                            sortie = Some(Sortie::Event(View3dEvent::Hovered(hit)));
-                        }
-                        if self.vue.pointeur {
-                            if let Some(s) = sortie.take() {
-                                shell.publish(s);
-                            }
-                            let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
-                            sortie = Some(Sortie::Event(View3dEvent::Pointer { ray, x: local.x, y: local.y, hit }));
-                        }
-                        return (event::Status::Ignored, sortie);
-                    }
-                }
-                shader::Event::Mouse(mouse::Event::ButtonReleased(bouton)) => {
-                    if let Some(g) = etat.glisse.filter(|g| g.bouton == bouton) {
-                        etat.glisse = None;
-                        if g.geste == Geste::Application && g.bouge {
-                            if g.annule {
-                                return (event::Status::Captured, None);
-                            }
-                            let position = cursor.position().unwrap_or(g.depart);
-                            return (event::Status::Captured, Some(self.glisser(DragPhase::End, &g, position, bounds, etat.touches)));
-                        }
-                        if !g.bouge {
-                            // Double clic du milieu (SketchUp) : recentre sur le point vise.
-                            if sketchup && bouton == mouse::Button::Middle {
-                                let maintenant = Instant::now();
-                                let double = etat.clic_milieu.is_some_and(|(t, p)| maintenant.duration_since(t) <= DOUBLE_CLIC && p.distance(g.depart) <= SEUIL_DOUBLE);
-                                if double {
-                                    etat.clic_milieu = None;
-                                    let camera = g.camera.recentrer(g.pivot);
-                                    shell.publish(Sortie::Camera(camera));
-                                    return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(camera))));
-                                }
-                                etat.clic_milieu = Some((maintenant, g.depart));
-                            }
-                            // Avec un outil de navigation, le clic gauche ne designe pas.
-                            if sketchup && bouton == mouse::Button::Left && !matches!(g.geste, Geste::Clic | Geste::Application) {
-                                return (event::Status::Captured, None);
-                            }
-                            let local = Point::new(g.depart.x - bounds.x, g.depart.y - bounds.y);
-                            let hit = self.vue.pick(local.x, local.y, bounds.width, bounds.height);
-                            return (event::Status::Captured, Some(Sortie::Event(View3dEvent::Picked { hit, button: bouton, modifiers: etat.touches })));
-                        }
-                        if g.geste != Geste::Clic {
-                            let camera = self.camera_du_geste(&g, cursor.position().unwrap_or(g.depart), bounds);
-                            shell.publish(Sortie::Camera(camera));
-                            return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(camera))));
-                        }
-                        return (event::Status::Captured, None);
-                    }
-                }
-                shader::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                    if let Some(local) = cursor.position_in(bounds) {
-                        let crans = match delta {
-                            mouse::ScrollDelta::Lines { y, .. } => y,
-                            mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
-                        };
-                        if self.vue.molette && etat.touches.control() {
-                            let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
-                            return (event::Status::Captured, Some(Sortie::Event(View3dEvent::Wheel { delta: crans, modifiers: etat.touches, ray, x: local.x, y: local.y })));
-                        }
-                        let vers = self.vue.point_sous(local.x, local.y, bounds.width, bounds.height);
-                        let camera = self.vue.camera.zoomer(vers, 0.85f32.powf(crans));
-                        shell.publish(Sortie::Camera(camera));
-                        return (event::Status::Captured, Some(Sortie::Event(View3dEvent::CameraChanged(camera))));
-                    }
-                }
-                _ => {}
-            }
-            (event::Status::Ignored, None)
+            crate::widgets::canvas_action::action(statut, message)
         }
 
         fn draw(&self, _etat: &Etat3d, _cursor: mouse::Cursor, _bounds: Rectangle) -> Primitif {
@@ -1029,24 +1067,20 @@ pub(crate) class Primitif {
     vue: View3d,
 
     impl shader::Primitive {
-        fn prepare(&self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat, storage: &mut shader::Storage, bounds: &Rectangle, viewport: &shader::Viewport) {
+        type Pipeline = Gpu;
+
+        fn prepare(&self, gpu: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue, bounds: &Rectangle, viewport: &shader::Viewport) {
             if bounds.width < 1.0 || bounds.height < 1.0 {
                 return;
             }
-            if !storage.has::<Gpu>() {
-                storage.store(Gpu::new(device, format));
-            }
-            let Some(gpu) = storage.get_mut::<Gpu>() else { return };
             let taille = viewport.physical_size();
             gpu.profondeur(device, taille.width, taille.height);
-            let s = viewport.scale_factor() as f32;
+            let s = viewport.scale_factor();
             gpu.preparer(device, queue, &self.vue, self.vue.id, [bounds.x * s, bounds.y * s, bounds.width * s, bounds.height * s], s);
         }
 
-        fn render(&self, encoder: &mut wgpu::CommandEncoder, storage: &shader::Storage, target: &wgpu::TextureView, clip_bounds: &Rectangle<u32>) {
-            if let Some(gpu) = storage.get::<Gpu>() {
-                gpu.passe(encoder, target, self.vue.id, [clip_bounds.x, clip_bounds.y, clip_bounds.width, clip_bounds.height], None);
-            }
+        fn render(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, clip_bounds: &Rectangle<u32>) {
+            gpu.passe(encoder, target, self.vue.id, [clip_bounds.x, clip_bounds.y, clip_bounds.width, clip_bounds.height], None);
         }
     }
 }
@@ -1071,21 +1105,20 @@ mod tests {
     }
 
     /// Envoie un evenement ; rend ce qui sort (publie, puis rendu).
-    fn envoyer(vue: &View3d, etat: &mut Etat3d, ev: shader::Event, curseur: Point) -> Vec<Sortie> {
-        let mut publies = vec![];
-        let mut shell = Shell::new(&mut publies);
-        let (_, sortie) = Programme { vue: vue.clone() }.update(etat, ev, B, mouse::Cursor::Available(curseur), &mut shell);
+    fn envoyer(vue: &View3d, etat: &mut Etat3d, ev: iced::Event, curseur: Point) -> Vec<Sortie> {
+        let (mut publies, mut redessin) = (vec![], false);
+        let (_, sortie) = Programme { vue: vue.clone() }.reagir(etat, ev, B, mouse::Cursor::Available(curseur), &mut publies, &mut redessin);
         publies.extend(sortie);
         publies
     }
 
     /// Appui, deplacement eventuel, lacher : tout ce qui sort.
     fn geste(vue: &View3d, etat: &mut Etat3d, bouton: mouse::Button, de: Point, a: Point) -> Vec<Sortie> {
-        let mut s = envoyer(vue, etat, shader::Event::Mouse(mouse::Event::ButtonPressed(bouton)), de);
+        let mut s = envoyer(vue, etat, iced::Event::Mouse(mouse::Event::ButtonPressed(bouton)), de);
         if a != de {
-            s.extend(envoyer(vue, etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: a }), a));
+            s.extend(envoyer(vue, etat, iced::Event::Mouse(mouse::Event::CursorMoved { position: a }), a));
         }
-        s.extend(envoyer(vue, etat, shader::Event::Mouse(mouse::Event::ButtonReleased(bouton)), a));
+        s.extend(envoyer(vue, etat, iced::Event::Mouse(mouse::Event::ButtonReleased(bouton)), a));
         s
     }
 
@@ -1100,12 +1133,12 @@ mod tests {
 
     fn touche_nommee(n: keyboard::key::Named) -> keyboard::Event {
         let key = keyboard::Key::Named(n);
-        keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty(), text: None }
+        keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, repeat: false, modifiers: keyboard::Modifiers::empty(), text: None }
     }
     fn touche(vue: &View3d, etat: &mut Etat3d, c: &str, touches: keyboard::Modifiers) -> Vec<Sortie> {
         let key = keyboard::Key::Character(c.into());
-        let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: touches, text: None };
-        envoyer(vue, etat, shader::Event::Keyboard(ev), Point::new(200.0, 150.0))
+        let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, repeat: false, modifiers: touches, text: None };
+        envoyer(vue, etat, iced::Event::Keyboard(ev), Point::new(200.0, 150.0))
     }
 
     #[test]
@@ -1142,11 +1175,11 @@ mod tests {
         assert_eq!(*ray, attendu, "le rayon sous le curseur maintenant");
         assert!(designe(&geste(&vue, &mut etat, mouse::Button::Left, c, c)));
         // Echap pendant le glisser : Cancel, puis rien au lacher.
-        let mut s = envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
-        s.extend(envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin));
-        s.extend(envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: c }), c));
-        s.extend(envoyer(&vue, &mut etat, shader::Event::Keyboard(touche_nommee(keyboard::key::Named::Escape)), c));
-        s.extend(envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), c));
+        let mut s = envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
+        s.extend(envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin));
+        s.extend(envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::CursorMoved { position: c }), c));
+        s.extend(envoyer(&vue, &mut etat, iced::Event::Keyboard(touche_nommee(keyboard::key::Named::Escape)), c));
+        s.extend(envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), c));
         let phases: Vec<DragPhase> = s
             .iter()
             .filter_map(|s| match s {
@@ -1157,7 +1190,7 @@ mod tests {
         assert_eq!(phases, [DragPhase::Start, DragPhase::Move, DragPhase::Cancel]);
         // Le survol avec `set_pointer_events` : un rayon a chaque mouvement.
         vue.set_pointer_events(true);
-        let s = envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
+        let s = envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
         assert!(s.iter().any(|s| matches!(s, Sortie::Event(View3dEvent::Pointer { hit: Some(_), .. }))));
         vue.set_pointer_events(false);
         // Le milieu tourne autour du point vise, Maj + milieu deplace.
@@ -1192,11 +1225,11 @@ mod tests {
             key: keyboard::Key::Named(keyboard::key::Named::Escape),
             modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
             physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
-            location: keyboard::Location::Standard,
+            location: keyboard::Location::Standard, repeat: false,
             modifiers: keyboard::Modifiers::empty(),
             text: None,
         };
-        let s = envoyer(&vue, &mut etat, shader::Event::Keyboard(echap), c);
+        let s = envoyer(&vue, &mut etat, iced::Event::Keyboard(echap), c);
         assert!(matches!(s.as_slice(), [Sortie::Outil(NavTool::Select)]));
         vue.set_nav_tool(NavTool::Select);
 
@@ -1229,8 +1262,8 @@ mod tests {
         let c = Point::new(200.0, 150.0);
         let fleche = |vue: &View3d, etat: &mut Etat3d, mods: keyboard::Modifiers, ou: Point| {
             let key = keyboard::Key::Named(Named::ArrowRight);
-            let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: mods, text: None };
-            envoyer(vue, etat, shader::Event::Keyboard(ev), ou)
+            let ev = keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, repeat: false, modifiers: mods, text: None };
+            envoyer(vue, etat, iced::Event::Keyboard(ev), ou)
         };
         let cle = |s: &[Sortie]| {
             s.iter().find_map(|s| match s {
@@ -1244,23 +1277,23 @@ mod tests {
         assert!(fleche(&vue, &mut etat, keyboard::Modifiers::CTRL, c).is_empty(), "Ctrl : aux raccourcis");
         assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), Point::new(500.0, 500.0)).is_empty(), "curseur hors de la vue");
         let key = keyboard::Key::Named(Named::ArrowRight);
-        let lache = keyboard::Event::KeyReleased { key: key.clone(), location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty() };
-        assert_eq!(cle(&envoyer(&vue, &mut etat, shader::Event::Keyboard(lache), c)), Some((key, false)));
+        let lache = keyboard::Event::KeyReleased { key: key.clone(), modified_key: key.clone(), physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), location: keyboard::Location::Standard, modifiers: keyboard::Modifiers::empty() };
+        assert_eq!(cle(&envoyer(&vue, &mut etat, iced::Event::Keyboard(lache), c)), Some((key, false)));
         // Un clic ailleurs (l'editeur) rend les touches ; un clic dans la vue les reprend.
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Point::new(500.0, 500.0));
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Point::new(500.0, 500.0));
         assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c).is_empty());
         // La barre d'outils choisit un outil et rend les touches : sans clic dans la vue.
         vue.claim_keys();
         assert!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)).is_some(), "claim_keys");
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Point::new(500.0, 500.0));
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Point::new(500.0, 500.0));
         assert!(fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c).is_empty(), "jusqu'au prochain clic ailleurs");
         geste(&vue, &mut etat, mouse::Button::Left, c, c);
         assert!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)).is_some());
         // Pendant un glisser aussi (blocage d'axe).
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: Point::new(230.0, 150.0) }), Point::new(230.0, 150.0));
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::CursorMoved { position: Point::new(230.0, 150.0) }), Point::new(230.0, 150.0));
         assert!(cle(&fleche(&vue, &mut etat, keyboard::Modifiers::empty(), c)).is_some());
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), c);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), c);
         // O : un outil de navigation ; sans les touches de navigation, une touche pour l'application.
         assert!(matches!(touche(&vue, &mut etat, "o", keyboard::Modifiers::empty()).as_slice(), [Sortie::Outil(NavTool::Orbit)]));
         vue.set_nav_keys(false);
@@ -1273,7 +1306,7 @@ mod tests {
         let mut vue = scene(Navigation::Default);
         let mut etat = Etat3d::default();
         let c = Point::new(200.0, 150.0);
-        let molette = |vue: &View3d, etat: &mut Etat3d, delta: mouse::ScrollDelta| envoyer(vue, etat, shader::Event::Mouse(mouse::Event::WheelScrolled { delta }), c);
+        let molette = |vue: &View3d, etat: &mut Etat3d, delta: mouse::ScrollDelta| envoyer(vue, etat, iced::Event::Mouse(mouse::Event::WheelScrolled { delta }), c);
         let cran = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
         let ctrl = |etat: &mut Etat3d, m: keyboard::Modifiers| etat.touches = m;
         // Par defaut, Ctrl + molette zoome comme la molette seule.
@@ -1298,7 +1331,7 @@ mod tests {
         let mut vue = scene(Navigation::SketchUp);
         let mut etat = Etat3d::default();
         let (c, dehors) = (Point::new(200.0, 150.0), Point::new(900.0, 900.0));
-        let mods = |vue: &View3d, etat: &mut Etat3d, m: keyboard::Modifiers, ou: Point| envoyer(vue, etat, shader::Event::Keyboard(keyboard::Event::ModifiersChanged(m)), ou);
+        let mods = |vue: &View3d, etat: &mut Etat3d, m: keyboard::Modifiers, ou: Point| envoyer(vue, etat, iced::Event::Keyboard(keyboard::Event::ModifiersChanged(m)), ou);
         assert!(mods(&vue, &mut etat, keyboard::Modifiers::ALT, c).is_empty(), "non par defaut");
         assert!(etat.touches.alt());
         vue.set_key_events(true);
@@ -1319,14 +1352,14 @@ mod tests {
         assert_eq!(curseur(&vue, &etat, c), mouse::Interaction::Move);
         assert_eq!(curseur(&vue, &etat, Point::new(500.0, 500.0)), mouse::Interaction::default(), "hors de la vue");
         // Pendant le glisser de l'outil, le meme ; pendant une orbite, la main fermee.
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), c);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
         assert_eq!(curseur(&vue, &etat, loin), mouse::Interaction::Move);
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), loin);
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)), c);
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), loin);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)), c);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::CursorMoved { position: loin }), loin);
         assert_eq!(curseur(&vue, &etat, loin), mouse::Interaction::Grabbing);
-        envoyer(&vue, &mut etat, shader::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)), loin);
+        envoyer(&vue, &mut etat, iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)), loin);
         vue.set_cursor(Cursor::Scale);
         assert_eq!(curseur(&vue, &etat, c), mouse::Interaction::ResizingDiagonallyDown);
     }
@@ -1420,14 +1453,14 @@ mod tests {
         let mut vue = scene(Navigation::SketchUp);
         vue.set_background_picker(true);
         vue.set_render_style_picker(true);
-        let element = Programme::element(&vue);
+        let mut element = Programme::element(&vue);
         let renderer = crate::testing::capture::moteur();
-        let (mut arbre, racine) = crate::testing::capture::disposer(&element, &renderer, B.width as u32, B.height as u32);
+        let (mut arbre, racine) = crate::testing::capture::disposer(&mut element, &renderer, B.width as u32, B.height as u32);
         let mut element = element;
         let mut envoyer = |arbre: &mut Tree, ev: iced::Event, p: Point| {
             let mut sorties = vec![];
             let mut shell = Shell::new(&mut sorties);
-            element.as_widget_mut().on_event(arbre, ev, iced::advanced::Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut iced::advanced::clipboard::Null, &mut shell, &B);
+            element.as_widget_mut().update(arbre, &ev, iced::advanced::Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut iced::advanced::clipboard::Null, &mut shell, &B);
             sorties
         };
         let clic = |envoyer: &mut dyn FnMut(&mut Tree, iced::Event, Point) -> Vec<Sortie>, arbre: &mut Tree, p: Point| {
@@ -1471,8 +1504,8 @@ mod tests {
         // Sans les icones : rien au coin.
         vue.set_background_picker(false);
         vue.set_render_style_picker(false);
-        let sans = Programme::element(&vue);
-        let (arbre2, racine2) = crate::testing::capture::disposer(&sans, &renderer, B.width as u32, B.height as u32);
+        let mut sans = Programme::element(&vue);
+        let (arbre2, racine2) = crate::testing::capture::disposer(&mut sans, &renderer, B.width as u32, B.height as u32);
         assert_ne!(element_curseur(&sans, &arbre2, &racine2, &renderer, sur_fond), mouse::Interaction::Pointer);
     }
 
@@ -1488,9 +1521,9 @@ mod tests {
     #[test]
     fn dessin_du_coin() {
         use crate::view3d::{BackgroundPreset, RenderStyle};
-        let coin: Element<'_, Sortie> = Element::new(Coin { fond: Some(BackgroundPreset::Charcoal.color()), style: Some(RenderStyle::Shaded) });
+        let mut coin: Element<'_, Sortie> = Element::new(Coin { fond: Some(BackgroundPreset::Charcoal.color()), style: Some(RenderStyle::Shaded) });
         let renderer = crate::testing::capture::moteur();
-        let (mut arbre, racine) = crate::testing::capture::disposer(&coin, &renderer, B.width as u32, B.height as u32);
+        let (mut arbre, racine) = crate::testing::capture::disposer(&mut coin, &renderer, B.width as u32, B.height as u32);
         let pl = places_du_coin(B, true, true);
         let (f, s) = (icone(&pl, Menu::Fond), icone(&pl, Menu::Style));
         let rendre = |coin: &Element<'_, Sortie>, arbre: &iced::advanced::widget::Tree| crate::testing::capture::rendre_arbre(coin, arbre, &racine, crate::testing::capture::moteur(), mouse::Cursor::Unavailable);
@@ -1504,7 +1537,7 @@ mod tests {
         let ouvrir = |coin: &mut Element<'_, Sortie>, arbre: &mut iced::advanced::widget::Tree, p: Point| {
             let mut sorties = vec![];
             let mut shell = Shell::new(&mut sorties);
-            coin.as_widget_mut().on_event(arbre, iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), iced::advanced::Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut iced::advanced::clipboard::Null, &mut shell, &B);
+            coin.as_widget_mut().update(arbre, &iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), iced::advanced::Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut iced::advanced::clipboard::Null, &mut shell, &B);
         };
         // Le fond.
         ouvrir(&mut coin, &mut arbre, centre(f));
@@ -1542,13 +1575,26 @@ mod tests {
         use crate::view3d::RenderStyle;
         use std::sync::atomic::Ordering;
         let mut vue = scene(Navigation::SketchUp);
-        let redemande = |vue: &View3d| {
-            let mut sorties = vec![];
-            let mut shell = Shell::new(&mut sorties);
-            let _ = Programme { vue: vue.clone() }.update(&mut Etat3d::default(), shader::Event::RedrawRequested(Instant::now()), B, mouse::Cursor::Unavailable, &mut shell);
-            shell.redraw_request().is_some()
+        let mut etat = Etat3d::default();
+        let mut redemande = |vue: &View3d| {
+            let (mut sorties, mut redessin) = (vec![], false);
+            let _ = Programme { vue: vue.clone() }.reagir(&mut etat, iced::Event::Window(iced::window::Event::RedrawRequested(Instant::now())), B, mouse::Cursor::Unavailable, &mut sorties, &mut redessin);
+            redessin
         };
+        // iced 0.14 ne redessine que sur demande : une scene nouvelle (ou qui
+        // change) redemande une image, pour que ses preparations se lancent.
+        assert!(redemande(&vue), "scene nouvelle : une image de plus");
         assert!(!redemande(&vue), "Shaded : rien");
+        let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let piece = vue.add_mesh(MeshData { positions, indices: vec![0, 1, 2], ..Default::default() });
+        assert!(redemande(&vue), "piece ajoutee : une image de plus");
+        assert!(!redemande(&vue));
+        vue.set_preload(piece, true);
+        assert!(redemande(&vue), "preparation d'avance demandee : une image de plus");
+        vue.preparations.store(2, Ordering::Relaxed);
+        assert!(redemande(&vue), "preparations en cours : encore");
+        vue.preparations.store(0, Ordering::Relaxed);
+        assert!(!redemande(&vue));
         vue.set_render_style(RenderStyle::RayTraced);
         vue.set_raytrace_samples(64);
         assert!(redemande(&vue), "a zero : encore");

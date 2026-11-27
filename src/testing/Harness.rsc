@@ -51,11 +51,11 @@ impl<D: 'static> Harness<D> {
 
     /// La mise en page de la fenetre a cette taille.
     pub fn layout(&self, width: u32, height: u32) -> iced::advanced::layout::Node {
-        crate::testing::layout_of(&self.moteur.vue(), width, height)
+        crate::testing::layout_of(&mut self.moteur.vue(), width, height)
     }
 
     /// La fenetre dessinee a cette taille, en PNG.
     pub fn capture(&self, width: u32, height: u32, path: &std::path::Path) {
-        crate::testing::capture_png(&self.moteur.vue(), width, height, path);
+        crate::testing::capture_png(&mut self.moteur.vue(), width, height, path);
     }
 }

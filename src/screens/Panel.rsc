@@ -304,17 +304,17 @@ pub class Panel<'a, D> {
 
     /// Un espace qui pousse la suite au bout (a droite, ou en bas).
     pub fn add_space(&mut self) {
-        self.items.push(Item::Element(if self.horizontal { Space::with_width(Length::Fill).into() } else { Space::with_height(Length::Fill).into() }));
+        self.items.push(Item::Element(if self.horizontal { Space::new().width(Length::Fill).into() } else { Space::new().height(Length::Fill).into() }));
     }
 
     /// Un espace fixe, en pixels.
     pub fn add_gap(&mut self, pixels: f32) {
-        self.items.push(Item::Element(if self.horizontal { Space::with_width(pixels).into() } else { Space::with_height(pixels).into() }));
+        self.items.push(Item::Element(if self.horizontal { Space::new().width(pixels).into() } else { Space::new().height(pixels).into() }));
     }
 
     /// Un petit carre de couleur (legende).
     pub fn add_swatch(&mut self, color: Color) {
-        let carre = container(Space::new(10, 10)).style(move |_| container::Style { background: Some(color.into()), ..Default::default() });
+        let carre = container(Space::new().width(10).height(10)).style(move |_| container::Style { background: Some(color.into()), ..Default::default() });
         self.items.push(Item::Element(carre.into()));
     }
 
@@ -457,19 +457,29 @@ pub class Panel<'a, D> {
         let sur_evenement = on_event.clone();
         let direct = enregistrer(
             self.actions,
-            Action::Direct(Box::new(move |d, p: &Payload| match p.0.downcast_ref::<Sortie>() {
-                Some(Sortie::Camera(c)) => lens(d).camera = *c,
-                Some(Sortie::Event(e)) => on_event(d, e.clone()),
-                Some(Sortie::Outil(t)) => lens(d).set_nav_tool(*t),
-                Some(Sortie::Fond(f)) => {
-                    lens(d).set_background_preset(*f);
-                    on_event(d, View3dEvent::BackgroundChanged(*f));
+            Action::Direct(Box::new(move |d, p: &Payload| {
+                // Plusieurs sorties d'un meme evenement (iced 0.14 n'en publie qu'une) : dans l'ordre.
+                let sorties: Vec<&Sortie> = match p.0.downcast_ref::<Sortie>() {
+                    Some(Sortie::Plusieurs(v)) => v.iter().collect(),
+                    Some(s) => vec![s],
+                    None => vec![],
+                };
+                for s in sorties {
+                    match s {
+                        Sortie::Camera(c) => lens(d).camera = *c,
+                        Sortie::Event(e) => on_event(d, e.clone()),
+                        Sortie::Outil(t) => lens(d).set_nav_tool(*t),
+                        Sortie::Fond(f) => {
+                            lens(d).set_background_preset(*f);
+                            on_event(d, View3dEvent::BackgroundChanged(*f));
+                        }
+                        Sortie::Style(s) => {
+                            lens(d).set_render_style(*s);
+                            on_event(d, View3dEvent::RenderStyleChanged(*s));
+                        }
+                        Sortie::Plusieurs(_) => {}
+                    }
                 }
-                Some(Sortie::Style(s)) => {
-                    lens(d).set_render_style(*s);
-                    on_event(d, View3dEvent::RenderStyleChanged(*s));
-                }
-                None => {}
             })),
         );
         let action = enregistrer(
@@ -696,13 +706,13 @@ pub class Panel<'a, D> {
             })
             .collect();
         if horizontal {
-            row(items).spacing(espacement).align_y(iced::Alignment::Center).into()
+            row(items).spacing(u32::from(espacement)).align_y(iced::Alignment::Center).into()
         } else if centre {
-            column(items).spacing(espacement).align_x(iced::Alignment::Center).into()
+            column(items).spacing(u32::from(espacement)).align_x(iced::Alignment::Center).into()
         } else if large {
-            column(items).spacing(espacement).width(Length::Fill).into()
+            column(items).spacing(u32::from(espacement)).width(Length::Fill).into()
         } else {
-            column(items).spacing(espacement).into()
+            column(items).spacing(u32::from(espacement)).into()
         }
     }
 

@@ -5,7 +5,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Shell, overlay, renderer};
 use iced::keyboard::{self, key::Named};
-use iced::{Element, Event, Point, Rectangle, Renderer, Size, Theme, event, mouse};
+use iced::{Element, Event, Point, Rectangle, Renderer, Size, Theme, mouse};
 
 import { Ouvert } from "./Deroulant.rsc";
 
@@ -23,15 +23,15 @@ pub(crate) class PanneauDeroulant<'b, 'a, Message> {
         PanneauDeroulant { contenu, arbre, ouvert, ancre }
     }
 
-    fn fermer(&mut self, shell: &mut Shell<'_, Message>) -> event::Status {
+    fn fermer(&mut self, shell: &mut Shell<'_, Message>) {
         self.ouvert.0 = false;
         shell.invalidate_layout();
-        event::Status::Captured
+        shell.capture_event();
     }
 
     impl overlay::Overlay<Message, Theme, Renderer> {
         fn layout(&mut self, renderer: &Renderer, bounds: Size) -> layout::Node {
-            let noeud = self.contenu.as_widget().layout(self.arbre, renderer, &layout::Limits::new(Size::ZERO, bounds));
+            let noeud = self.contenu.as_widget_mut().layout(self.arbre, renderer, &layout::Limits::new(Size::ZERO, bounds));
             let taille = noeud.size();
             let a = self.ancre;
             let x = a.x.min(bounds.width - taille.width).max(0.0);
@@ -45,24 +45,23 @@ pub(crate) class PanneauDeroulant<'b, 'a, Message> {
             self.contenu.as_widget().draw(self.arbre, renderer, theme, style, layout, cursor, &zone);
         }
 
-        fn on_event(&mut self, event: Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>) -> event::Status {
+        fn update(&mut self, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Message>) {
             let zone = layout.bounds();
-            match &event {
+            match event {
                 Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => return self.fermer(shell),
                 Event::Mouse(mouse::Event::ButtonPressed(_)) if !cursor.is_over(zone) => return self.fermer(shell),
                 _ => {}
             }
             let relache = matches!(event, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)));
-            let statut = self.contenu.as_widget_mut().on_event(self.arbre, event, layout, cursor, renderer, clipboard, shell, &zone);
+            self.contenu.as_widget_mut().update(self.arbre, event, layout, cursor, renderer, clipboard, shell, &zone);
             // Une entree relachee a produit son message : le panneau se ferme.
-            if relache && statut == event::Status::Captured {
-                return self.fermer(shell);
+            if relache && shell.is_event_captured() {
+                self.fermer(shell);
             }
-            statut
         }
 
-        fn mouse_interaction(&self, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
-            self.contenu.as_widget().mouse_interaction(self.arbre, layout, cursor, viewport, renderer)
+        fn mouse_interaction(&self, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer) -> mouse::Interaction {
+            self.contenu.as_widget().mouse_interaction(self.arbre, layout, cursor, &layout.bounds(), renderer)
         }
     }
 }
