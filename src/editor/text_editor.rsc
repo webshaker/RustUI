@@ -125,6 +125,7 @@ pub struct TextEditor<
     class: Theme::Class<'a>,
     key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
     on_edit: Option<Box<dyn Fn(Action) -> Message + 'a>>,
+    on_right_click: Option<Box<dyn Fn() -> Message + 'a>>,
     highlighter_settings: Highlighter::Settings,
     highlighter_format: fn(
         &Highlighter::Highlight,
@@ -155,6 +156,7 @@ where
             class: Theme::default(),
             key_binding: None,
             on_edit: None,
+            on_right_click: None,
             highlighter_settings: (),
             highlighter_format: |_highlight, _theme| {
                 highlighter::Format::default()
@@ -212,6 +214,16 @@ where
         on_edit: impl Fn(Action) -> Message + 'a,
     ) -> Self {
         self.on_edit = Some(Box::new(on_edit));
+        self
+    }
+
+    /// Le message d'un clic droit dans le texte (un menu contextuel). Le
+    /// curseur va d'abord a l'endroit clique (une `Action::Click` par
+    /// `on_action`), sauf dans la selection, gardee comme dans VS Code ; le
+    /// focus vient a l'editeur. Le message suit l'action : l'application y lit
+    /// `Content::cursor_position` a jour. Sans `on_action`, rien.
+    pub fn on_right_click(mut self, f: impl Fn() -> Message + 'a) -> Self {
+        self.on_right_click = Some(Box::new(f));
         self
     }
 
@@ -280,6 +292,7 @@ where
             class: self.class,
             key_binding: self.key_binding,
             on_edit: self.on_edit,
+            on_right_click: self.on_right_click,
             highlighter_settings: settings,
             highlighter_format: to_format,
         }
@@ -675,6 +688,31 @@ where
                 }
                 _ => {}
             }
+        }
+
+        // Clic droit (avec `on_right_click`) : le curseur sous la souris, sauf
+        // dans la selection ; le focus ; puis le message de l'application.
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+            && let Some(on_right_click) = self.on_right_click.as_ref()
+            && let Some(p) = cursor.position()
+            && layout.bounds().contains(p)
+        {
+            if [bh, bv].into_iter().flatten().any(|(piste, _)| piste.contains(p)) {
+                return event::Status::Captured;
+            }
+            let p = p - (text_bounds.position() - Point::ORIGIN) + Vector::new(dx, 0.0);
+            let dans_la_selection = match self.content.0.borrow().editor.selection() {
+                Cursor::Range(zones) => zones.iter().any(|z| z.contains(p)),
+                Cursor::Caret(_) => false,
+            };
+            if !dans_la_selection {
+                shell.publish(on_edit(Action::Click(p)));
+            }
+            state.focus = Some(Focus::now());
+            state.last_click = None;
+            state.drag_click = None;
+            shell.publish(on_right_click());
+            return event::Status::Captured;
         }
 
         let Some(update) = Update::from_event(
@@ -1820,6 +1858,61 @@ mod curseur_souris {
         let c = Color::from_rgba(0.2, 0.4, 0.8, 0.9);
         assert_eq!(selection_sans_focus(c, true), c);
         assert!((selection_sans_focus(c, false).a - 0.45).abs() < 1e-6);
+    }
+
+    /// Le clic droit : le curseur sous la souris, puis le message de
+    /// l'application ; dans la selection, elle reste ; sans `on_right_click`, rien.
+    #[test]
+    fn le_clic_droit() {
+        use iced::advanced::{Shell, clipboard};
+        #[derive(Debug)]
+        enum Msg { Edit(Action), Droit }
+        let mut content: Content = Content::with_text("premiere ligne
+seconde ligne
+troisieme ligne");
+        let renderer = crate::testing::capture::moteur();
+        let vue = Rectangle::with_size(Size::new(300.0, 100.0));
+        let droit = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right));
+        let passer = |content: &Content, menu: bool, p: Point| {
+            let mut e = TextEditor::new(content).on_action(Msg::Edit).line_numbers(false).wrapping(Wrapping::None).height(100);
+            if menu {
+                e = e.on_right_click(|| Msg::Droit);
+            }
+            let mut editeur: Element<'_, Msg> = e.into();
+            let mut arbre = widget::Tree::new(&editeur);
+            let racine = editeur.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, vue.size()));
+            let mut messages = vec![];
+            let mut shell = Shell::new(&mut messages);
+            editeur.as_widget_mut().update(&mut arbre, &droit, Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut clipboard::Null, &mut shell, &vue);
+            let capture = shell.is_event_captured();
+            drop(shell);
+            let focus = arbre.state.downcast_ref::<State<highlighter::PlainText>>().focus.is_some();
+            (messages, capture, focus)
+        };
+        // Sans on_right_click : rien.
+        let (m, capture, focus) = passer(&content, false, Point::new(40.0, 30.0));
+        assert!(m.is_empty() && !capture && !focus, "{m:?}");
+        let hauteur = content.0.borrow().editor.buffer().metrics().line_height;
+        let ligne = |n: f32| 5.0 + hauteur * (n + 0.5);
+
+        // Hors de la selection : le curseur y va, puis le message ; le focus.
+        let (m, capture, focus) = passer(&content, true, Point::new(40.0, ligne(1.0)));
+        let [Msg::Edit(a @ Action::Click(_)), Msg::Droit] = &m[..] else { panic!("{m:?}") };
+        assert!(capture && focus);
+        content.perform(a.clone());
+        assert_eq!(content.cursor_position().0, 1);
+
+        // Dans la selection (la troisieme ligne) : elle reste.
+        content.perform(Action::Move(Motion::DocumentEnd));
+        content.perform(Action::Select(Motion::Home));
+        let _ = passer(&content, true, Point::new(40.0, ligne(0.0)));
+        let (m, _, _) = passer(&content, true, Point::new(40.0, ligne(2.0)));
+        assert!(matches!(&m[..], [Msg::Droit]), "{m:?}");
+        assert_eq!(content.selection().as_deref(), Some("troisieme ligne"));
+
+        // Hors de l'editeur : rien.
+        let (m, capture, _) = passer(&content, true, Point::new(40.0, 150.0));
+        assert!(m.is_empty() && !capture, "{m:?}");
     }
 
     /// Met en page `content` (200 x 100, marge 5), lui passe `e` en `p` et
