@@ -275,7 +275,7 @@ pub class Panel<'a, D> {
     /// Un champ de saisie ; `on_change` recoit le texte a chaque frappe.
     pub fn add_input(&mut self, placeholder: &str, value: &str, on_change: impl Fn(&mut D, String) + 'static) -> &mut Input {
         let i = enregistrer(self.actions, Action::Text(Box::new(on_change)));
-        self.items.push(Item::Input(Input { placeholder: placeholder.into(), value: value.into(), action: i, width: None, size: 13, soumettre: None, sur_entree: None, nom: None }));
+        self.items.push(Item::Input(Input { placeholder: placeholder.into(), value: value.into(), action: i, width: None, size: 13, soumettre: None, sur_entree: None, nom: None, actif: true }));
         match self.items.last_mut() {
             Some(Item::Input(t)) => t,
             _ => unreachable!(),

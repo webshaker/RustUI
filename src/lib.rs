@@ -77,6 +77,7 @@ pub use separator::{horizontal_separator, vertical_separator};
 #[cfg(feature = "canvas")]
 pub use widgets::Curve;
 pub use tree::{Check, Expanded, Node};
+pub use widgets::inactif::disabled;
 
 // Lancement d'une application : trait, fenetre, boucle.
 pub use application::{AppResult, AppWindow, Application, exit, new_app};

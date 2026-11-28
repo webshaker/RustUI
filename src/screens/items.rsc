@@ -264,7 +264,8 @@ impl Button {
             #[cfg(feature = "image")]
             _ if image.is_some() => {
                 let cote = self.size.unwrap_or(32);
-                icone(image.unwrap_or_default(), u32::from(cote))
+                // Inactif : l'image a 35 %, pour que l'outil se lise grise.
+                icone(image.unwrap_or_default(), u32::from(cote), if self.msg.is_some() { 1.0 } else { 0.35 })
             }
             (Kind::Swatch(_), _) => Space::new().width(18).height(18).into(),
             (_, Some((d, c))) => column![libelle, text(d).size(u32::from(taille.saturating_sub(2))).color(c)].spacing(1).into(),
@@ -300,9 +301,9 @@ impl Button {
 /// n'existe pas. Le moteur logiciel d'iced 0.14 (tiny-skia : tests, machine
 /// sans GPU) panique au second dessin d'une image qu'il n'a pas pu lire.
 #[cfg(feature = "image")]
-fn icone<'a>(chemin: std::path::PathBuf, cote: u32) -> Element<'a, Msg> {
+fn icone<'a>(chemin: std::path::PathBuf, cote: u32, opacite: f32) -> Element<'a, Msg> {
     if chemin.is_file() {
-        iced::widget::image(chemin).width(cote).height(cote).into()
+        iced::widget::image(chemin).width(cote).height(cote).opacity(opacite).into()
     } else {
         Space::new().width(cote).height(cote).into()
     }
@@ -357,7 +358,7 @@ fn panneau_d_images<'a>(colonnes: usize, elements: Vec<ElementImage>) -> Element
         };
         let mut ligne = Row::new().spacing(2);
         for e in entrees {
-            let contenu = row![icone(e.icone, 24), text(e.libelle).size(13).color(TEXT)].spacing(10).align_y(Alignment::Center);
+            let contenu = row![icone(e.icone, 24, 1.0), text(e.libelle).size(13).color(TEXT)].spacing(10).align_y(Alignment::Center);
             let b = button(contenu)
                 .padding([0, 10])
                 .width(LARGEUR_ENTREE)
@@ -421,8 +422,8 @@ fn style(kind: Kind, choisi: bool, actif: bool, theme: &iced::Theme, statut: but
             ..Default::default()
         },
         Kind::Flat => button::Style {
-            background: Some(if choisi { SELECTION } else if survol { Color::from_rgb(0.22, 0.22, 0.24) } else { Color::TRANSPARENT }.into()),
-            text_color: TEXT,
+            background: Some(if choisi { SELECTION } else if survol && actif { Color::from_rgb(0.22, 0.22, 0.24) } else { Color::TRANSPARENT }.into()),
+            text_color: if actif { TEXT } else { TEXT_MUTED },
             border: arrondi(3.0),
             ..Default::default()
         },
@@ -448,6 +449,8 @@ pub struct Input {
     pub(crate) sur_entree: Option<usize>,
     /// `id` : le nom donne au champ, pour `focus_input`.
     pub(crate) nom: Option<String>,
+    /// `enabled(false)` : grise, sans saisie.
+    pub(crate) actif: bool,
 }
 
 impl Input {
@@ -476,13 +479,19 @@ impl Input {
         self
     }
 
+    /// Faux : le champ est grise et ne se modifie pas (Entree non plus).
+    pub fn enabled(&mut self, enabled: bool) -> &mut Self {
+        self.actif = enabled;
+        self
+    }
+
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
         let i = self.action;
-        let mut t = text_input(&self.placeholder, &self.value).size(u32::from(self.size)).padding(4).on_input(move |t| Msg::Text(i, t));
+        let mut t = text_input(&self.placeholder, &self.value).size(u32::from(self.size)).padding(4).on_input_maybe(self.actif.then_some(move |t| Msg::Text(i, t)));
         if let Some(w) = self.width {
             t = t.width(w);
         }
-        if let Some(k) = self.sur_entree {
+        if let Some(k) = self.sur_entree.filter(|_| self.actif) {
             t = t.on_submit(Msg::Action(k));
         }
         if let Some(nom) = self.nom {
@@ -510,5 +519,54 @@ impl CheckBox {
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
         let i = self.action;
         checkbox(self.checked).label(self.label).size(14).text_size(u32::from(self.text_size)).on_toggle(move |v| Msg::Toggle(i, v)).into()
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod essais {
+    use super::*;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{Shell, clipboard, layout, Layout};
+    use iced::{Event, Rectangle, Size, keyboard, mouse};
+
+    /// Un bouton plat (celui d'`add_image_button`) inactif : pas de fond au
+    /// survol, texte attenue (son image est a 35 %, voir `icone`).
+    #[test]
+    fn un_bouton_plat_inactif_est_grise() {
+        let theme = iced::Theme::Dark;
+        let inactif = style(Kind::Flat, false, false, &theme, button::Status::Hovered);
+        assert_eq!(inactif.background, Some(Color::TRANSPARENT.into()));
+        assert_eq!(inactif.text_color, TEXT_MUTED);
+        let actif = style(Kind::Flat, false, true, &theme, button::Status::Hovered);
+        assert_ne!(actif.background, Some(Color::TRANSPARENT.into()));
+    }
+
+    /// `Input::enabled(false)` : un clic puis une frappe ne changent rien.
+    #[test]
+    fn un_champ_inactif_ne_se_modifie_pas() {
+        let renderer = crate::testing::capture::moteur();
+        let vue = Rectangle::with_size(Size::new(200.0, 30.0));
+        let frappe = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("a".into()),
+            modified_key: keyboard::Key::Character("a".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyA),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::default(),
+            text: Some("a".into()),
+            repeat: false,
+        });
+        let clic = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        for actif in [true, false] {
+            let champ = Input { placeholder: String::new(), value: "2".into(), action: 0, width: Some(200.0), size: 13, soumettre: None, sur_entree: None, nom: None, actif };
+            let mut e = champ.view();
+            let mut t = Tree::new(&e);
+            let n = e.as_widget_mut().layout(&mut t, &renderer, &layout::Limits::new(Size::ZERO, vue.size()));
+            let mut messages = vec![];
+            for ev in [&clic, &frappe] {
+                let mut shell = Shell::new(&mut messages);
+                e.as_widget_mut().update(&mut t, ev, Layout::new(&n), mouse::Cursor::Available(iced::Point::new(50.0, 12.0)), &renderer, &mut clipboard::Null, &mut shell, &vue);
+            }
+            assert_eq!(messages.iter().any(|m| matches!(m, Msg::Text(..))), actif, "actif {actif}");
+        }
     }
 }
