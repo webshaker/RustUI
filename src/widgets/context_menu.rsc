@@ -17,7 +17,7 @@ use iced::widget::container::Style;
 use iced::widget::{Space, column, container, mouse_area};
 use iced::{Border, Element, Length, Padding, Point};
 use crate::colors::*;
-use crate::menu::{MenuItem, item_button, largeur_texte};
+use crate::menu::{HAUTEUR_SEPARATEUR, MenuItem, item_button, largeur_texte, trait_separateur};
 
 /// Largeur de la boite ; plus, pour loger une entree a raccourci.
 pub(crate) const LARGEUR: f32 = 250.0;
@@ -43,11 +43,11 @@ pub fn context_menu<'a, Message: Clone + 'a>(
     items: Vec<MenuItem<Message>>,
     fermer: Message,
 ) -> Element<'a, Message> {
-    let hauteur = items.len() as f32 * HAUTEUR_ITEM;
+    let hauteur = items.iter().map(|i| if i.is_separator() { HAUTEUR_SEPARATEUR } else { HAUTEUR_ITEM }).sum();
     let boutons: Vec<Element<'a, Message>> =
-        items.iter().map(|item| item_button(item, [7, 16])).collect();
+        items.iter().map(|item| if item.is_separator() { trait_separateur() } else { item_button(item, [7, 16]) }).collect();
     // Les entrees sans tabulation n'elargissent pas la boite (comme avant).
-    let texte = items.iter().filter(|i| i.label.contains('\t')).map(|i| largeur_texte(&i.label)).fold(0.0, f32::max);
+    let texte = items.iter().filter(|i| i.label.contains('\t') && !i.is_separator()).map(|i| largeur_texte(&i.label)).fold(0.0, f32::max);
     poser(position, taille_fenetre, boutons, hauteur, largeur_boite(texte, 32.0), fermer, None)
 }
 

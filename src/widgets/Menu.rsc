@@ -75,6 +75,31 @@ pub class MenuItem<Message> {
     pub fn when(label: impl Into<Cow<'static, str>>, condition: bool, message: Message) -> Self {
         Self { label: label.into(), message: condition.then_some(message), children: vec![] }
     }
+
+    /// Un trait fin entre deux groupes d'entrees, sans action.
+    pub fn separator() -> Self {
+        Self { label: Cow::Borrowed(SEPARATEUR), message: None, children: vec![] }
+    }
+
+    /// Vrai pour un separateur (`MenuItem::separator`).
+    pub fn is_separator(&self) -> bool {
+        self.label == SEPARATEUR && self.message.is_none() && self.children.is_empty()
+    }
+}
+
+/// Le libelle qui marque un separateur : aucun texte d'application ne
+/// commence par un caractere nul.
+const SEPARATEUR: &str = "\u{0}separateur";
+
+/// Hauteur d'un separateur : le trait de 1 et 4 de marge dessus et dessous.
+pub(crate) const HAUTEUR_SEPARATEUR: f32 = 9.0;
+
+/// Le trait d'un separateur, comme celui du menu contextuel des ecrans.
+pub(crate) fn trait_separateur<'a, Message: 'a>() -> Element<'a, Message> {
+    container(container(Space::new().width(0).height(0)).width(Length::Fill).height(1).style(|_| Style { background: Some(BORDER.into()), ..Default::default() }))
+        .padding([4, 8])
+        .width(Length::Fill)
+        .into()
 }
 
 /// Ecart minimal entre un libelle et son raccourci.
@@ -341,6 +366,11 @@ fn boite_menu<'a, Message: 'a>(boutons: Vec<Element<'a, Message>>, largeur: f32)
         .into()
 }
 
+/// La hauteur d'une ligne de deroulant : entree ou separateur.
+fn hauteur_entree<Message>(item: &MenuItem<Message>) -> f32 {
+    if item.is_separator() { HAUTEUR_SEPARATEUR } else { HAUTEUR_ITEM }
+}
+
 /// Padding horizontal (20 de chaque cote) et bordure (1 de chaque cote) d'une
 /// entree de deroulant.
 const MARGES_ITEM: f32 = 42.0;
@@ -350,14 +380,14 @@ const MARGES_ITEM: f32 = 42.0;
 fn largeur_deroulant<Message>(items: &[MenuItem<Message>]) -> f32 {
     items
         .iter()
-        .filter(|c| c.label.contains('\t'))
+        .filter(|c| c.label.contains('\t') && !c.is_separator())
         .map(|c| largeur_texte(&c.label) + MARGES_ITEM)
         .fold(LARGEUR_DEROULANT, f32::max)
 }
 
 /// Largeur d'un sous-menu : 230, ou plus pour loger la plus longue entree.
 fn largeur_sous_menu<Message>(items: &[MenuItem<Message>]) -> f32 {
-    items.iter().map(|c| largeur_texte(&c.label) + MARGES_ITEM).fold(LARGEUR_DEROULANT, f32::max)
+    items.iter().filter(|c| !c.is_separator()).map(|c| largeur_texte(&c.label) + MARGES_ITEM).fold(LARGEUR_DEROULANT, f32::max)
 }
 
 /// Comme `menu_dropdown`, avec des sous-menus : survoler l'entree `k`, quelle
@@ -380,6 +410,10 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
         .iter()
         .enumerate()
         .map(|(k, item)| {
+            if item.is_separator() {
+                // Inerte ; son survol ferme le sous-menu ouvert, comme une entree.
+                return mouse_area(trait_separateur()).on_enter(ouvrir_sous(k)).into();
+            }
             if item.children.is_empty() {
                 // Son survol ferme le sous-menu ouvert : `ouvrir_sous(k)` pour
                 // une entree sans sous-menu n'en montre aucun.
@@ -395,9 +429,11 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
     if let Some(k) = sous.filter(|k| menus[i].items.get(*k).is_some_and(|it| !it.children.is_empty())) {
         let enfants = &menus[i].items[k].children;
         let largeur = largeur_sous_menu(enfants);
-        let boutons = enfants.iter().map(|c| item_button(c, [8, 20])).collect();
-        // Colle au deroulant : le passage de la souris ne rencontre aucune zone de fermeture.
-        groupes = groupes.push(column![Space::new().height(k as f32 * HAUTEUR_ITEM), boite_menu(boutons, largeur)]);
+        let boutons = enfants.iter().map(|c| if c.is_separator() { trait_separateur() } else { item_button(c, [8, 20]) }).collect();
+        // Colle au deroulant, en face de son entree (les separateurs au-dessus
+        // sont moins hauts) : le passage de la souris ne rencontre aucune zone de fermeture.
+        let haut: f32 = menus[i].items[..k].iter().map(hauteur_entree).sum();
+        groupes = groupes.push(column![Space::new().height(haut), boite_menu(boutons, largeur)]);
     }
     let boite: Element<'a, Message> = groupes.into();
 

@@ -1325,6 +1325,61 @@ mod tests {
         cliquer(&mut m, sous(1));
         assert_eq!(m.doc.arrets, 1, "le sous-menu d'Exporter s'est ferme");
     }
+    /// Les separateurs des menus de la barre (`MenuBuilder::separator`,
+    /// `SubMenu::separator`) : un trait de 9 px, inerte ; les entrees qui
+    /// suivent et le sous-menu restent en face de la souris.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn les_separateurs_des_menus() {
+        use iced::Point;
+        use iced::mouse::{Button, Event as Souris};
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let accueil = w.add_screen("accueil");
+        accueil.add_panel(|_, p: &mut Panel<DocLecteur>, _| { p.add_text("vide"); });
+        accueil.add_menu(|_, m: &mut MenuBar<DocLecteur>, _| {
+            m.menu("Fichier")
+                .item("Nouveau", |d: &mut DocLecteur| d.arrets += 1)
+                .separator()
+                .item("Ouvrir", |d: &mut DocLecteur| d.arrets += 10)
+                .separator()
+                .submenu("Exporter", |s| {
+                    s.item("STL", |d: &mut DocLecteur| d.arrets += 100);
+                    s.separator();
+                    s.item("PNG", |d: &mut DocLecteur| d.arrets += 1000);
+                });
+        });
+        let mut m = Moteur::new(w, DocLecteur::default());
+        // Le deroulant commence a 36 ; entrees de 32, separateurs de 9 :
+        // Nouveau 36-68, trait 68-77, Ouvrir 77-109, trait 109-118, Exporter 118-150.
+        let cliquer = |m: &mut Moteur<DocLecteur>, chemin: &[Point]| {
+            let p = *chemin.last().unwrap();
+            let mut ev: Vec<_> = chemin.iter().map(|q| (*q, Souris::CursorMoved { position: *q })).collect();
+            ev.extend([(p, Souris::ButtonPressed(Button::Left)), (p, Souris::ButtonReleased(Button::Left))]);
+            for msg in souris(&*m, &ev) {
+                let _ = m.mise_a_jour(msg);
+            }
+        };
+        let _ = m.mise_a_jour(Msg::OpenMenu(0));
+        cliquer(&mut m, &[Point::new(60.0, 72.5)]);
+        assert_eq!(m.doc.arrets, 0, "le trait ne lance rien");
+        let _ = m.mise_a_jour(Msg::OpenMenu(0));
+        cliquer(&mut m, &[Point::new(60.0, 93.0)]);
+        assert_eq!(m.doc.arrets, 10, "Ouvrir, sous le premier trait");
+        // Le sous-menu en face d'Exporter (en haut a 118) : STL 118-150, trait, PNG 159-191.
+        let exporter = Point::new(60.0, 134.0);
+        let _ = m.mise_a_jour(Msg::OpenMenu(0));
+        cliquer(&mut m, &[exporter]);
+        cliquer(&mut m, &[exporter, Point::new(294.0, 134.0)]);
+        assert_eq!(m.doc.arrets, 110, "STL, en face d'Exporter");
+        let _ = m.mise_a_jour(Msg::OpenMenu(0));
+        cliquer(&mut m, &[exporter]);
+        cliquer(&mut m, &[exporter, Point::new(294.0, 134.0), Point::new(294.0, 175.0)]);
+        assert_eq!(m.doc.arrets, 1110, "PNG, sous le trait du sous-menu");
+        // Le type : un separateur se reconnait, une entree non.
+        assert!(crate::MenuItem::<()>::separator().is_separator());
+        assert!(!crate::MenuItem::when("", false, ()).is_separator());
+    }
+
     /// Les boutons-icones apres le dernier menu : a la suite, de la hauteur
     /// des titres ; un clic lance l'action (par `around_actions`), un bouton
     /// grise ne fait rien.

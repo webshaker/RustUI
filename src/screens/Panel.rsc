@@ -896,6 +896,12 @@ pub class MenuBuilder<'b, 'a, D> {
         self
     }
 
+    /// Un trait fin entre deux groupes d'entrees (inerte).
+    pub fn separator(mut self) -> Self {
+        self.pousser(crate::MenuItem::separator());
+        self
+    }
+
     /// Une entree qui affiche un autre ecran.
     pub fn screen_item(mut self, label: impl Into<std::borrow::Cow<'static, str>>, screen: &'static str) -> Self {
         self.pousser(crate::MenuItem::new(label, Msg::Show(screen)));
@@ -924,5 +930,10 @@ pub class SubMenu<'a, D> {
     pub fn item_if(&mut self, label: impl Into<std::borrow::Cow<'static, str>>, enabled: bool, action: impl Fn(&mut D) + 'static) {
         let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
         self.items.push(crate::MenuItem::when(label, enabled, Msg::Action(i)));
+    }
+
+    /// Un trait fin entre deux groupes d'entrees (inerte).
+    pub fn separator(&mut self) {
+        self.items.push(crate::MenuItem::separator());
     }
 }
