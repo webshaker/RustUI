@@ -283,11 +283,11 @@ pub enum RenderStyle {
     /// droite). Les pieces pleines et opaques sont tracees ; fantomes,
     /// surbrillance, traits par-dessus, reperes, grille et axes : comme en
     /// `Shaded`, par-dessus. Le parcours de la scene est fait par le shader
-    /// (« PathTracing shader »).
+    /// (« PathTracing » ; la liste n'en propose qu'un, voir `offerts`).
     RayTraced,
     /// Comme `RayTraced`, meme image (memes matieres, memes tirages), mais la
     /// scene est parcourue par les coeurs RT de la carte (ray query de wgpu,
-    /// experimental, Vulkan) : « PathTracing RT ». Le calcul se fait sur un
+    /// experimental, Vulkan) : « PathTracing » aussi. Le calcul se fait sur un
     /// device Vulkan a part (celui de la fenetre ne peut pas l'activer) et
     /// l'image est recopiee dans la vue a chaque image. Sans ray query sur la
     /// machine (`View3d::rt_cores_available`), il se rabat sur `RayTraced`.
@@ -305,15 +305,29 @@ impl RenderStyle {
             Self::Shaded => "Lissée",
             Self::Shadowed => "Ombrée",
             Self::Sketch => "Croquis",
-            Self::RayTraced => "PathTracing shader",
-            Self::RayTracedRt => "PathTracing RT",
+            Self::RayTraced | Self::RayTracedRt => "PathTracing",
         }
     }
 
-    /// Le nom montre par l'icone du coin (« Lissée », « PathTracing RT »...),
-    /// pour qu'une application l'affiche pareil.
+    /// Le nom montre par l'icone du coin (« Lissée », « PathTracing »...),
+    /// pour qu'une application l'affiche pareil. Les deux path tracing ont le
+    /// meme : un seul est propose (`offerts`).
     pub fn label(self) -> &'static str {
         self.nom()
+    }
+
+    /// Les styles que propose la liste de l'icone, dans l'ordre de `ALL`, avec
+    /// un seul path tracing : `RayTracedRt` si la machine a les coeurs RT
+    /// (`View3d::rt_cores_available`), sinon `RayTraced`. Calcule une fois.
+    /// `set_render_style` accepte toujours les deux.
+    pub fn offerts() -> Vec<RenderStyle> {
+        static OFFERTS: std::sync::OnceLock<Vec<RenderStyle>> = std::sync::OnceLock::new();
+        OFFERTS.get_or_init(|| Self::offerts_selon(View3d::rt_cores_available())).clone()
+    }
+
+    pub(crate) fn offerts_selon(rt: bool) -> Vec<RenderStyle> {
+        let ecarte = if rt { Self::RayTraced } else { Self::RayTracedRt };
+        Self::ALL.iter().copied().filter(|s| *s != ecarte).collect()
     }
 
     /// Un des deux path tracing (`RayTraced`, `RayTracedRt`).
@@ -4128,7 +4142,7 @@ mod tests {
                 let (une, _) = chrono(&v, 1);
                 let (beaucoup, image) = chrono(&v, 257);
                 let par = (beaucoup - une) / 256.0;
-                eprintln!("{nom} | {:<18} | preparation {:7.0} ms | {:6.2} ms par echantillon | {:6.1} echantillons/s", style.label(), premiere - une, par, 1000.0 / par);
+                eprintln!("{nom} | {:<18} | preparation {:7.0} ms | {:6.2} ms par echantillon | {:6.1} echantillons/s", format!("{style:?}"), premiere - une, par, 1000.0 / par);
                 images.push(image);
             }
             let (a, b) = (&images[0], &images[1]);

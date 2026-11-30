@@ -482,11 +482,12 @@ fn places_du_coin(b: Rectangle, fond: bool, style: bool) -> PlacesCoin {
         .collect();
     // La liste des styles sous son icone, alignee sur son bord droit (elle reste dans la vue).
     let s = icone(Menu::Style);
-    let cadre_style = Rectangle { x: s.x + ICONE - LISTE, y: s.y + ICONE + 4.0, width: LISTE, height: super::RenderStyle::ALL.len() as f32 * LIGNE + 6.0 };
-    let styles = super::RenderStyle::ALL
-        .iter()
+    let offerts = super::RenderStyle::offerts();
+    let cadre_style = Rectangle { x: s.x + ICONE - LISTE, y: s.y + ICONE + 4.0, width: LISTE, height: offerts.len() as f32 * LIGNE + 6.0 };
+    let styles = offerts
+        .into_iter()
         .enumerate()
-        .map(|(i, st)| (*st, Rectangle { x: cadre_style.x + 3.0, y: cadre_style.y + 3.0 + i as f32 * LIGNE, width: LISTE - 6.0, height: LIGNE }))
+        .map(|(i, st)| (st,Rectangle { x: cadre_style.x + 3.0, y: cadre_style.y + 3.0 + i as f32 * LIGNE, width: LISTE - 6.0, height: LIGNE }))
         .collect();
     PlacesCoin { icones, cadre_fond, pastilles, cadre_style, styles }
 }
@@ -645,7 +646,8 @@ impl iced::advanced::Widget<Sortie, iced::Theme, iced::Renderer> for Coin {
             Some(Menu::Style) if self.style.is_some() => {
                 quads.push(quad(places.cadre_style, plaque, bord, 1.0, 6.0));
                 for (s, r) in &places.styles {
-                    if Some(*s) == self.style {
+                    // L'autre path tracing (pose par set_render_style) allume la meme ligne.
+                    if Some(*s) == self.style || (s.trace() && self.style.is_some_and(|c| c.trace())) {
                         quads.push(quad(*r, Color { a: 0.35, ..accent }, accent, 1.0, 4.0));
                     } else if survol == Some(CibleCoin::Style(*s)) {
                         quads.push(quad(*r, plaque_survol, Color::TRANSPARENT, 0.0, 4.0));
@@ -1407,7 +1409,8 @@ mod tests {
         assert_eq!((f.x + f.width, f.y), (B.width - MARGE_ICONE, MARGE_ICONE));
         assert_eq!((s.x + s.width + ECART_ICONES, s.y), (f.x, f.y), "a gauche du fond");
         assert!(pl.cadre_style.x >= 0.0 && pl.cadre_style.x + pl.cadre_style.width <= B.width);
-        assert_eq!(pl.styles.len(), RenderStyle::ALL.len());
+        assert_eq!(pl.styles.iter().map(|(s, _)| *s).collect::<Vec<_>>(), RenderStyle::offerts());
+        assert_eq!(pl.styles.iter().filter(|(s, _)| s.trace()).count(), 1, "un seul path tracing");
         assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[2].1)), Some(CibleCoin::Style(RenderStyle::Sketch)));
         assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[1].1)), Some(CibleCoin::Style(RenderStyle::Shadowed)));
         assert_eq!(cible_coin(&pl, Some(Menu::Fond), centre(pl.styles[1].1)), None, "la liste fermee");
@@ -1642,8 +1645,14 @@ mod tests {
         assert!(!redemande(&vue), "carte sans rendu");
         assert_eq!(texte_du_compteur(&vue), None);
         assert_eq!(vue.raytrace_progress(), 0);
-        // La liste des styles les propose.
-        let noms: Vec<_> = RenderStyle::ALL.iter().map(|s| s.label()).collect();
-        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "PathTracing shader", "PathTracing RT"]);
+        // La liste des styles n'en propose qu'un, selon les coeurs RT, sous un seul nom.
+        use RenderStyle::*;
+        assert_eq!(RenderStyle::offerts_selon(true), [Shaded, Shadowed, Sketch, RayTracedRt]);
+        assert_eq!(RenderStyle::offerts_selon(false), [Shaded, Shadowed, Sketch, RayTraced]);
+        let attendu = if View3d::rt_cores_available() { RayTracedRt } else { RayTraced };
+        assert_eq!(RenderStyle::offerts().last(), Some(&attendu));
+        let noms: Vec<_> = RenderStyle::offerts().iter().map(|s| s.label()).collect();
+        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "PathTracing"]);
+        assert_eq!(RayTraced.label(), RayTracedRt.label());
     }
 }
