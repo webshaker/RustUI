@@ -1136,6 +1136,63 @@ mod tests {
         assert_eq!((m.doc.vue.render_style(), m.doc.style, m.doc.actions), (RenderStyle::Sketch, Some(RenderStyle::Sketch), 1));
     }
 
+    /// Une modale a editeur en lecture seule puis bouton « Fermer » (Bool3D) :
+    /// le clic sur le bouton passe, l'editeur ait le focus ou non. Les
+    /// clics balaient la colonne du milieu, de haut en bas.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn le_bouton_sous_un_editeur_dans_une_modale() {
+        use crate::editor::{Action, Content, TextEditor};
+        use iced::Point;
+        use iced::mouse::{Button, Event as Souris};
+        struct DocModale {
+            texte: Content,
+            ouverte: bool,
+            editions: u32,
+        }
+        let fenetre = || {
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        w.add_screen("a").add_panel(|_, p: &mut Panel<DocModale>, _| { p.add_text("fond"); });
+        w.add_modal(|d: &DocModale| d.ouverte, 760.0, |_, p: &mut Panel<DocModale>, d| {
+            p.add_title("Messages");
+            p.add_line("Pieces", "3");
+            p.add_button("Cube", |_: &mut DocModale| {}).flat().mono().size(12);
+            let editeur = TextEditor::new(&d.texte).on_action(|a| a).font(iced::Font::MONOSPACE).size(12).height(iced::Length::Fixed(380.0)).line_numbers(false);
+            p.add_widget(editeur, |d: &mut DocModale, a: Action| {
+                if !a.is_edit() {
+                    d.editions += 1;
+                }
+            });
+            p.add_button("Fermer", |d: &mut DocModale| d.ouverte = false);
+        });
+        w
+        };
+        for focus in [false, true] {
+            let mut m = Moteur::new(fenetre(), DocModale { texte: Content::with_text(&"une ligne du journal\n".repeat(40)), ouverte: true, editions: 0 });
+            let _ = m.vue();
+            if focus {
+                // Un clic dans l'editeur (vers le milieu de la fenetre) lui donne le focus.
+                let p = Point::new(400.0, 300.0);
+                for msg in souris(&m, &[(p, Souris::CursorMoved { position: p }), (p, Souris::ButtonPressed(Button::Left)), (p, Souris::ButtonReleased(Button::Left))]) {
+                    let _ = m.mise_a_jour(msg);
+                }
+                assert!(m.doc.editions > 0, "le clic est arrive a l'editeur");
+            }
+            // Les boutons sont a gauche dans la modale : la bande x de 30 a 70.
+            let mut y = 0.0;
+            while m.doc.ouverte && y < 600.0 {
+                for x in [30.0, 50.0, 70.0] {
+                    let p = Point::new(x, y);
+                    for msg in souris(&m, &[(p, Souris::CursorMoved { position: p }), (p, Souris::ButtonPressed(Button::Left)), (p, Souris::ButtonReleased(Button::Left))]) {
+                        let _ = m.mise_a_jour(msg);
+                    }
+                }
+                y += 4.0;
+            }
+            assert!(!m.doc.ouverte, "focus {focus} : « Fermer » n'a jamais repondu");
+        }
+    }
+
     #[derive(Default)]
     struct DocMenu {
         ouvert: bool,

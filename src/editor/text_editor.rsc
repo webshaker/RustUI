@@ -744,11 +744,16 @@ where
 
                 shell.publish(on_edit(action));
             }
+            // Comme iced : ni le glisser, ni le relachement, ni la perte du
+            // focus ne sont pris ; sinon un bouton place apres l'editeur
+            // (meme colonne) ne verrait pas son relachement.
             Update::Drag(position) => {
                 shell.publish(on_edit(Action::Drag(decale(position))));
+                return event::Status::Ignored;
             }
             Update::Release => {
                 state.drag_click = None;
+                return event::Status::Ignored;
             }
             Update::Scroll(lines) => {
                 let bounds = self.content.0.borrow().editor.bounds();
@@ -852,6 +857,7 @@ where
                     }
                 }
 
+                let lache = matches!(binding, Binding::Unfocus);
                 apply_binding(
                     binding,
                     self.content,
@@ -863,6 +869,9 @@ where
 
                 if let Some(focus) = &mut state.focus {
                     focus.updated_at = Instant::now();
+                }
+                if lache {
+                    return event::Status::Ignored;
                 }
             }
         }
