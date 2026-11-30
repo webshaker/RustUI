@@ -143,13 +143,12 @@ pub class Image {
     /// La banniere (`View3d::set_banner`) centree en haut de l'image (les
     /// tailles de `place_banniere` pour l'image entiere), sur un fond
     /// translucide arrondi, clair ou sombre selon `clair` (comme la legende).
-    pub(crate) fn banniere(&mut self, texte: &str, clair: bool) {
+    pub(crate) fn banniere(&mut self, texte: &str, p: &PlaceBanniere, clair: bool) {
         use iced_graphics::text::cosmic_text as ct;
-        let p = place_banniere(self.width as f32, self.height as f32);
         let (fond, encre) = couleurs_legende(clair);
         let mut verrou = iced_graphics::text::font_system().write().expect("view3d : police");
         let fs = verrou.raw();
-        let (tampon, l, h) = tampon_banniere(texte, &p, 1.0, fs);
+        let (tampon, l, h) = tampon_banniere(texte, p, 1.0, fs);
         let cx = self.width as f32 * 0.5;
         let (bl, bh) = (l + 2.0 * p.marge_x, h + 2.0 * p.marge_y);
         let (x, y) = (cx - bl * 0.5, p.haut);
@@ -328,7 +327,9 @@ pub(crate) fn taille_etiquette(texte: &str, taille: f32) -> (f32, f32) {
 /// La banniere (`View3d::set_banner`) dans une vue de `l` x `h` pixels
 /// logiques : taille du texte et marge au haut de la vue (4 % du plus petit
 /// cote, 18 au moins : 43 en 1080 x 1920 comme en 1920 x 1080), largeur ou le texte passe a la ligne
-/// (80 % de la vue), marges interieures, rayon des coins.
+/// (80 % de la vue), marges interieures, rayon des coins. `haut` et
+/// `largeur` (`set_banner_top`, `set_banner_max_width`), en parts de la
+/// hauteur et de la largeur, remplacent la marge du haut et les 80 %.
 #[cfg(feature = "view3d")]
 pub(crate) struct PlaceBanniere {
     pub(crate) taille: f32,
@@ -341,10 +342,12 @@ pub(crate) struct PlaceBanniere {
 }
 
 #[cfg(feature = "view3d")]
-pub(crate) fn place_banniere(l: f32, h: f32) -> PlaceBanniere {
+pub(crate) fn place_banniere(l: f32, h: f32, haut: Option<f32>, largeur: Option<f32>) -> PlaceBanniere {
     let cote = l.min(h);
     let taille = (0.04 * cote).max(18.0);
-    PlaceBanniere { taille, ligne: taille * 1.3, haut: (0.04 * cote).max(18.0), largeur_max: (0.8 * l).max(taille * 4.0), marge_x: taille * 0.6, marge_y: taille * 0.3, coin: taille * 0.35 }
+    let haut = haut.map_or(taille, |f| f * h);
+    let largeur_max = (largeur.unwrap_or(0.8) * l).max(taille * 4.0).min(l);
+    PlaceBanniere { taille, ligne: taille * 1.3, haut, largeur_max, marge_x: taille * 0.6, marge_y: taille * 0.3, coin: taille * 0.35 }
 }
 
 /// La banniere mise en page (police de l'interface, lignes centrees dans

@@ -248,7 +248,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Banniere {
         use iced::advanced::text::{self, Renderer as _};
         let Some(contenu) = &self.vue.banniere else { return };
         let b = layout.bounds();
-        let p = super::place_banniere(b.width, b.height);
+        let p = self.vue.place_banniere(b.width, b.height);
         let (l, h) = super::taille_banniere(contenu, &p);
         let lignes = super::lignes_banniere(contenu, &p);
         let (bl, bh) = (l + 2.0 * p.marge_x, h + 2.0 * p.marge_y);

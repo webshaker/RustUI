@@ -667,6 +667,10 @@ pub class View3d {
     pub(crate) legende: Option<String>,
     /// Le texte centre en haut (`set_banner`).
     pub(crate) banniere: Option<String>,
+    /// Le haut de la banniere en part de la hauteur de la vue (`set_banner_top`).
+    pub(crate) banniere_haut: Option<f32>,
+    /// La largeur ou la banniere passe a la ligne, en part de la vue (`set_banner_max_width`).
+    pub(crate) banniere_largeur: Option<f32>,
     /// Rendu : les echantillons deja accumules a l'ecran (partage entre les
     /// copies de la vue ; `u32::MAX` : rendu impossible sur cette carte).
     pub(crate) rt_compteur: Arc<AtomicU32>,
@@ -713,6 +717,8 @@ pub class View3d {
             rt_gestes: false,
             legende: None,
             banniere: None,
+            banniere_haut: None,
+            banniere_largeur: None,
             rt_compteur: Arc::new(AtomicU32::new(0)),
             rt_chrono: Arc::new(std::sync::Mutex::new(ChronoRt::default())),
             preparations: Arc::new(AtomicU32::new(0)),
@@ -1039,6 +1045,36 @@ pub class View3d {
         self.banniere.as_deref()
     }
 
+    /// Ou poser la banniere : `None` (par defaut), en haut, a 4 % du plus
+    /// petit cote ; `Some(f)`, le haut de son cadre a `f` fois la hauteur de
+    /// la vue depuis le haut (0 a 1 ; 0,1 : sous une barre qui couvre le
+    /// dixieme du haut). Meme police, meme fond, toujours centree en largeur ;
+    /// a l'ecran comme dans `render`. Hors de 0..1, ramene dedans ; non fini : `None`.
+    pub fn set_banner_top(&mut self, top: Option<f32>) {
+        self.banniere_haut = top.filter(|f| f.is_finite()).map(|f| f.clamp(0.0, 1.0));
+    }
+
+    pub fn banner_top(&self) -> Option<f32> {
+        self.banniere_haut
+    }
+
+    /// La largeur au-dela de laquelle la banniere passe a la ligne, en part
+    /// de la largeur de la vue : `None` (par defaut), 80 % ; `Some(0.7)`
+    /// laisse 15 % libres de chaque cote (la banniere reste centree). Entre
+    /// 0,05 et 1 ; non fini : `None`. A l'ecran comme dans `render`.
+    pub fn set_banner_max_width(&mut self, width: Option<f32>) {
+        self.banniere_largeur = width.filter(|f| f.is_finite()).map(|f| f.clamp(0.05, 1.0));
+    }
+
+    pub fn banner_max_width(&self) -> Option<f32> {
+        self.banniere_largeur
+    }
+
+    /// Les tailles de la banniere dans une vue (ou une image) de `l` x `h`.
+    pub(crate) fn place_banniere(&self, l: f32, h: f32) -> super::PlaceBanniere {
+        super::place_banniere(l, h, self.banniere_haut, self.banniere_largeur)
+    }
+
     /// Rendu `RayTraced` : les echantillons par pixel deja accumules a l'ecran
     /// (0 pendant un geste, sauf avec `set_raytrace_during_gestures`).
     pub fn raytrace_progress(&self) -> u32 {
@@ -1285,7 +1321,7 @@ pub class View3d {
             image.legende(t, super::LEGENDE_COIN, super::LEGENDE_COIN, 1.0, v.fond_clair());
         }
         if let Some(t) = &v.banniere {
-            image.banniere(t, v.fond_clair());
+            image.banniere(t, &v.place_banniere(image.width as f32, image.height as f32), v.fond_clair());
         }
         Ok(image)
     }
@@ -2923,7 +2959,7 @@ mod tests {
                     }
                 }
             }
-            let p = super::super::place_banniere(l as f32, h as f32);
+            let p = v.place_banniere(l as f32, h as f32);
             let nom = format!("{l}x{h} {style:?}");
             assert!((y0 as f32 - p.haut).abs() <= 2.0, "{nom} : en haut a {y0}, attendu {}", p.haut);
             let milieu = (x0 + x1) as f32 * 0.5;
@@ -2937,9 +2973,9 @@ mod tests {
             assert!(encre > 200 && (sens < 0) == clair, "{nom} : {encre} pixels d'encre, sens {sens}, fond clair {clair}");
         }
         // Le plus petit cote : 43 px en portrait 1080 x 1920 comme en paysage.
-        assert!((super::super::place_banniere(1080.0, 1920.0).taille - 43.2).abs() < 0.01 && (super::super::place_banniere(1920.0, 1080.0).taille - 43.2).abs() < 0.01);
-        assert_eq!(super::super::place_banniere(1080.0, 1920.0).haut, super::super::place_banniere(1080.0, 1920.0).taille);
-        assert_eq!(super::super::place_banniere(400.0, 200.0).taille, 18.0, "18 px au moins");
+        assert!((super::super::place_banniere(1080.0, 1920.0, None, None).taille - 43.2).abs() < 0.01 && (super::super::place_banniere(1920.0, 1080.0, None, None).taille - 43.2).abs() < 0.01);
+        assert_eq!(super::super::place_banniere(1080.0, 1920.0, None, None).haut, super::super::place_banniere(1080.0, 1920.0, None, None).taille);
+        assert_eq!(super::super::place_banniere(400.0, 200.0, None, None).taille, 18.0, "18 px au moins");
         v.set_banner(Some("  ".to_string()));
         assert_eq!(v.banner(), None);
     }
@@ -2959,7 +2995,7 @@ mod tests {
         if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
             image.save_png(std::path::Path::new(&d).join("banniere_widget.png")).unwrap();
         }
-        let p = super::super::place_banniere(640.0, 400.0);
+        let p = super::super::place_banniere(640.0, 400.0, None, None);
         let change = |x: u32, y: u32| image.pixel(x, y) != sans.pixel(x, y);
         let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
         for y in 0..400 {
@@ -2977,6 +3013,87 @@ mod tests {
         let encre: Vec<u32> = (haut..haut + p.ligne as u32).flat_map(|y| (0..640).map(move |x| (x, y))).filter(|&(x, y)| image.pixel(x, y).unwrap().red() > 150).map(|(x, _)| x).collect();
         let (a, b) = (*encre.iter().min().unwrap(), *encre.iter().max().unwrap());
         assert!(((a + b) as f32 * 0.5 - 320.0).abs() <= 3.0 && b - a < 120, "« Etape 3 » centree : {a} a {b}");
+    }
+
+    /// La boite des pixels qui different entre deux images (x0, x1, y0, y1).
+    #[cfg(feature = "testing")]
+    fn boite_des_changements(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> (u32, u32, u32, u32) {
+        let (mut x0, mut x1, mut y0, mut y1) = (u32::MAX, 0, u32::MAX, 0);
+        for y in 0..a.height() {
+            for x in 0..a.width() {
+                if a.pixel(x, y) != b.pixel(x, y) {
+                    (x0, x1, y0, y1) = (x0.min(x), x1.max(x), y0.min(y), y1.max(y));
+                }
+            }
+        }
+        (x0, x1, y0, y1)
+    }
+
+    /// `set_banner_top` et `set_banner_max_width` : la banniere plus bas
+    /// (le haut de son cadre a la part demandee de la hauteur), coupee plus
+    /// etroit, toujours centree, meme police ; dans le widget (portrait
+    /// 360 x 640) comme dans `render` (1080 x 1920) ; les valeurs ramenees.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn banniere_placee_plus_bas_et_plus_etroite() {
+        let texte = "Volume des crampons : carcasse grossie de 7,5 mm, limitee a la bande de roulement du pneu avant";
+        let mut v = View3d::new();
+        assert_eq!((v.banner_top(), v.banner_max_width()), (None, None));
+        v.set_banner(Some(texte.to_string()));
+        let par_defaut = v.place_banniere(360.0, 640.0);
+        v.set_banner_top(Some(0.15));
+        v.set_banner_max_width(Some(0.6));
+        assert_eq!((v.banner_top(), v.banner_max_width()), (Some(0.15), Some(0.6)));
+        let p = v.place_banniere(360.0, 640.0);
+        assert_eq!((p.taille, p.haut, p.largeur_max), (par_defaut.taille, 0.15 * 640.0, 0.6 * 360.0), "meme police");
+
+        // A l'ecran.
+        let rendre = |v: &View3d| {
+            let mut calque: iced::Element<'_, ()> = iced::Element::new(super::super::Banniere { vue: v.clone() });
+            crate::testing::capture::rendre(&mut calque, 360, 640)
+        };
+        let mut vide = v.clone();
+        vide.set_banner(None);
+        let (x0, x1, y0, _) = boite_des_changements(&rendre(&v), &rendre(&vide));
+        assert!((y0 as f32 - 96.0).abs() <= 1.5, "a 15 % du haut : {y0}");
+        assert!(((x0 + x1) as f32 * 0.5 - 180.0).abs() <= 2.0, "centree : {x0} a {x1}");
+        assert!((x1 - x0) as f32 <= 0.6 * 360.0 + 2.0 * p.marge_x + 2.0, "coupee a 60 % : {x0} a {x1}");
+
+        // Dans render, en portrait 1080 x 1920.
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.5, 0.55, 0.6, 1.0], ..Default::default() });
+        v.set_view(StdView::Iso);
+        v.set_background_preset(BackgroundPreset::Charcoal);
+        let Ok(avec) = v.render(1080, 1920, None) else {
+            eprintln!("pas de GPU, rendu saute");
+            return;
+        };
+        let mut sans = v.clone();
+        sans.set_banner(None);
+        let sans = sans.render(1080, 1920, None).unwrap();
+        let mut boite = (u32::MAX, 0, u32::MAX, 0);
+        for y in 0..1920 {
+            for x in 0..1080 {
+                if avec.pixel(x, y) != sans.pixel(x, y) {
+                    boite = (boite.0.min(x), boite.1.max(x), boite.2.min(y), boite.3.max(y));
+                }
+            }
+        }
+        let (x0, x1, y0, _) = boite;
+        let p = v.place_banniere(1080.0, 1920.0);
+        assert!((y0 as f32 - 288.0).abs() <= 2.0, "render : a 15 % du haut : {y0}");
+        assert!(((x0 + x1) as f32 * 0.5 - 540.0).abs() <= 2.0, "render : centree : {x0} a {x1}");
+        assert!((x1 - x0) as f32 <= 0.6 * 1080.0 + 2.0 * p.marge_x + 2.0, "render : coupee a 60 % : {x0} a {x1}");
+
+        // Les valeurs ramenees ; None : comme avant.
+        v.set_banner_top(Some(1.5));
+        v.set_banner_max_width(Some(0.0));
+        assert_eq!((v.banner_top(), v.banner_max_width()), (Some(1.0), Some(0.05)));
+        v.set_banner_top(Some(f32::NAN));
+        v.set_banner_max_width(Some(f32::INFINITY));
+        assert_eq!((v.banner_top(), v.banner_max_width()), (None, None));
+        let p = v.place_banniere(360.0, 640.0);
+        assert_eq!((p.haut, p.largeur_max), (par_defaut.haut, par_defaut.largeur_max));
     }
     /// `set_overlay_labels` : une cote centree sur la projection de sa
     /// position, texte clair sur fond sombre arrondi, devant le modele, dans
