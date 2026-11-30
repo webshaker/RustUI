@@ -72,6 +72,10 @@ pub struct Instance {
     pub pickable: bool,
     /// La coupe ne s'applique pas a ce maillage (reperes, annotations).
     pub ignore_section: bool,
+    /// Compte dans l'etendue de la grille (`show_grid`), vrai par defaut ;
+    /// faux pour un maillage pose devant la camera (vignettes, reperes) qui
+    /// ne doit pas l'agrandir. Le cadrage et la profondeur le comptent toujours.
+    pub in_grid: bool,
 }
 
 #[cfg(feature = "view3d")]
@@ -85,6 +89,7 @@ impl Default for Instance {
             highlight: false,
             pickable: true,
             ignore_section: false,
+            in_grid: true,
         }
     }
 }
@@ -1418,9 +1423,18 @@ pub class View3d {
 
     /// La boite des maillages visibles.
     pub(crate) fn boite(&self) -> Option<(Vec3, Vec3)> {
+        self.boite_de(|_| true)
+    }
+
+    /// La boite des maillages visibles qui comptent pour la grille (`Instance::in_grid`).
+    pub(crate) fn boite_grille(&self) -> Option<(Vec3, Vec3)> {
+        self.boite_de(|i| i.in_grid)
+    }
+
+    fn boite_de(&self, garder: impl Fn(&Instance) -> bool) -> Option<(Vec3, Vec3)> {
         let mut b: Option<(Vec3, Vec3)> = None;
         for m in self.maillages.values() {
-            if m.instance.style == Style::Hidden || m.geometrie.positions.is_empty() {
+            if m.instance.style == Style::Hidden || m.geometrie.positions.is_empty() || !garder(&m.instance) {
                 continue;
             }
             let t = Mat4::from_cols_array_2d(&m.instance.transform);
@@ -1445,7 +1459,7 @@ pub class View3d {
     pub(crate) fn sphere(&self) -> (Vec3, f32) {
         let boite = self.boite();
         let mut b = boite;
-        let grille = self.grille_xy(boite).map(|(_, x, y)| [Vec3::new(x[0], y[0], 0.0), Vec3::new(x[1], y[1], 0.0)]);
+        let grille = self.grille_xy().map(|(_, x, y)| [Vec3::new(x[0], y[0], 0.0), Vec3::new(x[1], y[1], 0.0)]);
         let traits = self.lignes.iter().flat_map(|l| [Vec3::from(l.a), Vec3::from(l.b)]);
         for p in traits.chain(grille.into_iter().flatten()) {
             b = Some(match b {
@@ -1475,7 +1489,7 @@ pub class View3d {
         // Vue exactement par la tranche, la grille n'est qu'un trait, sur l'axe X : non.
         let (oeil, avant) = (self.camera.oeil(), self.camera.avant());
         let tranche = avant.z.abs() < 1e-3 && (self.camera.ortho || oeil.z.abs() < 1e-3 * self.camera.distance.max(1e-6));
-        if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy(boite).filter(|_| !tranche) {
+        if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy().filter(|_| !tranche) {
             // Les axes infinis passent sur les lignes x = 0 et y = 0 : elles les cacheraient.
             let sur_un_axe = |v: f32| self.axes && self.style_axes == AxesStyle::SketchUp && v.abs() < pas * 0.5;
             // Un gris lisible sur le fond : moyen sur un fond sombre, clair sur
@@ -1507,10 +1521,11 @@ pub class View3d {
     }
 
     /// La grille (dans le plan z = 0) : son pas et ses bornes en x et en y.
-    /// Au moins 5 pas autour de l'origine, etendue a la boite des maillages ;
-    /// pas plus de 200 traits par sens (le pas grandit au besoin).
-    pub(crate) fn grille_xy(&self, boite: Option<(Vec3, Vec3)>) -> Option<(f32, [f32; 2], [f32; 2])> {
+    /// Au moins 5 pas autour de l'origine, etendue a la boite des maillages
+    /// `in_grid` ; pas plus de 200 traits par sens (le pas grandit au besoin).
+    pub(crate) fn grille_xy(&self) -> Option<(f32, [f32; 2], [f32; 2])> {
         let mut pas = self.grille?;
+        let boite = self.boite_grille();
         let m = Vec3::new(5.0 * pas, 5.0 * pas, 0.0);
         let (a, z) = match boite {
             Some((a, z)) => (a.min(-m), z.max(m)),
@@ -2146,12 +2161,24 @@ mod tests {
     fn grille_minimale_autour_de_l_origine() {
         let mut v = View3d::new();
         v.show_grid(Some(10.0));
-        assert_eq!(v.grille_xy(v.boite()), Some((10.0, [-60.0, 60.0], [-60.0, 60.0])), "scene vide : un carre");
+        assert_eq!(v.grille_xy(), Some((10.0, [-60.0, 60.0], [-60.0, 60.0])), "scene vide : un carre");
         let (_, r) = v.sphere();
         assert!(r >= 60.0 * std::f32::consts::SQRT_2, "la grille dans la sphere : {r}");
         let id = v.add_mesh(cube());
         v.set_instance(id, Instance { transform: Mat4::from_translation(Vec3::new(100.0, 0.0, 0.0)).to_cols_array_2d(), ..Default::default() });
-        assert_eq!(v.grille_xy(v.boite()), Some((10.0, [-60.0, 120.0], [-60.0, 60.0])), "etendue a la piece");
+        assert_eq!(v.grille_xy(), Some((10.0, [-60.0, 120.0], [-60.0, 60.0])), "etendue a la piece");
+        // Un maillage hors grille (une vignette loin de l'origine) ne l'etend
+        // pas ; il compte toujours pour le cadrage et la profondeur.
+        let (_, r_avant) = v.sphere();
+        let vignette = v.add_mesh(cube());
+        v.set_instance(vignette, Instance { transform: Mat4::from_translation(Vec3::new(-400.0, 300.0, 50.0)).to_cols_array_2d(), in_grid: false, ..Default::default() });
+        assert!(Instance::default().in_grid);
+        assert_eq!(v.grille_xy(), Some((10.0, [-60.0, 120.0], [-60.0, 60.0])), "pas etendue a la vignette");
+        assert!(v.boite().is_some_and(|(a, z)| a.x < -390.0 && z.y > 290.0), "la boite la compte : {:?}", v.boite());
+        assert!(v.sphere().1 > r_avant * 2.0, "la profondeur la compte");
+        v.set_instance(vignette, Instance { transform: Mat4::from_translation(Vec3::new(-400.0, 300.0, 50.0)).to_cols_array_2d(), ..Default::default() });
+        assert_eq!(v.grille_xy(), Some((10.0, [-420.0, 120.0], [-60.0, 320.0])), "in_grid vrai : etendue");
+        v.remove_mesh(vignette);
         // Les lignes x = 0 et y = 0 : avec les axes gizmo, pas avec les axes infinis.
         let sur_un_axe = |v: &View3d| v.tous_les_traits().iter().filter(|l| (l.a[0] == 0.0 && l.b[0] == 0.0) || (l.a[1] == 0.0 && l.b[1] == 0.0)).count();
         v.show_axes(true);
