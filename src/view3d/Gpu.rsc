@@ -728,87 +728,6 @@ pub(crate) class Gpu {
         let image = self.image;
         let aspect = viewport[2] / viewport[3].max(1.0);
 
-        // Les maillages : charges, recolores, aretes au besoin. Le calcul se
-        // fait hors du fil de l'interface (sauf hors fenetre) ; en attendant,
-        // l'ancienne version reste, ou la piece manque si elle est nouvelle.
-        let ici = self.hors_ecran;
-        for (id, m) in &vue.maillages {
-            if m.instance.style == Style::Hidden {
-                continue;
-            }
-            let k = (vue.id, *id);
-            let a_jour = self.maillages.get(&k).is_some_and(|g| g.version == m.version);
-            if !a_jour {
-                let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
-                let pret = self.atelier_faces.obtenir(k, m.version, ici, move || MaillageGpu::calculer(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs));
-                if let Some(cpu) = pret {
-                    self.maillages.insert(k, MaillageGpu::charger(device, cpu));
-                }
-            }
-            let Some(g) = self.maillages.get_mut(&k) else { continue };
-            g.vu = image;
-            // L'ancienne version en attendant la nouvelle : telle quelle.
-            if g.version != m.version {
-                continue;
-            }
-            if g.version_couleurs != m.version_couleurs {
-                g.recolorer(device, queue, m);
-            }
-            if g.aretes.is_none() && (m.instance.edges || m.instance.style == Style::Wire) {
-                let geometrie = m.geometrie.clone();
-                if let Some(a) = self.atelier_aretes.obtenir(k, m.version, ici, move || Aretes::calculer(&geometrie)) {
-                    g.aretes = Some(Aretes::charger(device, a));
-                }
-            }
-        }
-        // Les pieces cachees a preparer d'avance (`set_preload`) : apres les
-        // visibles (aucun travail d'une piece visible en cours), quelques-unes
-        // a la fois (une piece qui se montre n'attend pas derriere toutes) ;
-        // aretes comprises, qu'elle en montre ou non une fois visible. Celles
-        // qui attendent leur tour comptent dans `vue.preparations` : la vue
-        // se redessine jusqu'a ce qu'elles soient pretes.
-        let mut attente = 0;
-        if !ici {
-            let visible = |k: &(u64, MeshId)| k.0 == vue.id && vue.maillages.get(&k.1).is_some_and(|m| m.instance.style != Style::Hidden);
-            let cachee = |k: &(u64, MeshId)| k.0 == vue.id && vue.maillages.get(&k.1).is_some_and(|m| m.instance.style == Style::Hidden);
-            let libre = self.atelier_faces.en_cours(visible) + self.atelier_aretes.en_cours(visible) == 0;
-            let mut place = PRECHARGES.saturating_sub(self.atelier_faces.en_cours(cachee) + self.atelier_aretes.en_cours(cachee));
-            for (id, m) in vue.maillages.iter().filter(|(_, m)| m.precharger && m.instance.style == Style::Hidden) {
-                let k = (vue.id, *id);
-                if self.maillages.get(&k).is_none_or(|g| g.version != m.version) {
-                    let lance = self.atelier_faces.en_cours(|c| *c == k) > 0;
-                    if !lance && (!libre || place == 0) {
-                        attente += 1;
-                        continue;
-                    }
-                    place -= usize::from(!lance);
-                    let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
-                    if let Some(cpu) = self.atelier_faces.obtenir(k, m.version, false, move || MaillageGpu::calculer(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs)) {
-                        self.maillages.insert(k, MaillageGpu::charger(device, cpu));
-                    }
-                }
-                let Some(g) = self.maillages.get_mut(&k) else { continue };
-                g.vu = image;
-                if g.version != m.version || g.aretes.is_some() {
-                    continue;
-                }
-                let lance = self.atelier_aretes.en_cours(|c| *c == k) > 0;
-                if !lance && (!libre || place == 0) {
-                    attente += 1;
-                    continue;
-                }
-                place -= usize::from(!lance);
-                let geometrie = m.geometrie.clone();
-                if let Some(a) = self.atelier_aretes.obtenir(k, m.version, false, move || Aretes::calculer(&geometrie)) {
-                    g.aretes = Some(Aretes::charger(device, a));
-                }
-            }
-        }
-        // Les travaux des pieces retirees de la vue : oublies.
-        self.atelier_faces.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
-        self.atelier_aretes.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
-
-        // Les instances et les appels.
         let croquis = vue.style_rendu == super::RenderStyle::Sketch;
         // Le rendu : trace a cette image (sinon, pendant un geste, Shaded).
         // Les coeurs RT : par le pont (sinon, le traceur du shader).
@@ -835,6 +754,108 @@ pub(crate) class Gpu {
         {
             p.sans_attente(vue.id);
         }
+
+        // Les maillages : charges, recolores, aretes au besoin. Le calcul se
+        // fait hors du fil de l'interface (sauf hors fenetre) ; en attendant,
+        // l'ancienne version reste, ou la piece manque si elle est nouvelle.
+        let ici = self.hors_ecran;
+        // Les aretes ne se preparent que si l'image les dessine (voir les
+        // appels plus bas) : pas en croquis (sauf `Wire`), pas pour une piece
+        // tracee (pleine, opaque) quand le rendu est dans l'image. A l'ecran,
+        // une piece tracee les a quand meme, pour les images de geste (en
+        // Shaded), mais une fois l'arbre du rendu pret : le premier rendu
+        // complet ne les attend pas.
+        let trace_occupe = vue.style_rendu.trace() && self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id)) + self.pont.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.en_preparation(vue.id)) > 0;
+        let aretes_utiles = |style: Style, couleur: [f32; 4], aretes: bool| {
+            if style == Style::Wire {
+                return true;
+            }
+            if !aretes || croquis {
+                return false;
+            }
+            let tracee = vue.style_rendu.trace() && style == Style::Solid && couleur[3] >= 0.999;
+            match (tracee, ici) {
+                (false, _) => true,
+                (true, true) => !rendu,
+                (true, false) => !trace_occupe,
+            }
+        };
+        for (id, m) in &vue.maillages {
+            if m.instance.style == Style::Hidden {
+                continue;
+            }
+            let k = (vue.id, *id);
+            let a_jour = self.maillages.get(&k).is_some_and(|g| g.version == m.version);
+            if !a_jour {
+                let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
+                let pret = self.atelier_faces.obtenir(k, m.version, ici, move || MaillageGpu::calculer(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs));
+                if let Some(cpu) = pret {
+                    self.maillages.insert(k, MaillageGpu::charger(device, cpu));
+                }
+            }
+            let Some(g) = self.maillages.get_mut(&k) else { continue };
+            g.vu = image;
+            // L'ancienne version en attendant la nouvelle : telle quelle.
+            if g.version != m.version {
+                continue;
+            }
+            if g.version_couleurs != m.version_couleurs {
+                g.recolorer(device, queue, m);
+            }
+            if g.aretes.is_none() && aretes_utiles(m.instance.style, m.instance.color, m.instance.edges) {
+                let geometrie = m.geometrie.clone();
+                if let Some(a) = self.atelier_aretes.obtenir(k, m.version, ici, move || Aretes::calculer(&geometrie)) {
+                    g.aretes = Some(Aretes::charger(device, a));
+                }
+            }
+        }
+        // Les pieces cachees a preparer d'avance (`set_preload`) : apres les
+        // visibles (aucun travail d'une piece visible en cours), quelques-unes
+        // a la fois (une piece qui se montre n'attend pas derriere toutes) ;
+        // aretes comprises si elle en montre une fois visible (pleine). Celles
+        // qui attendent leur tour comptent dans `vue.preparations` : la vue
+        // se redessine jusqu'a ce qu'elles soient pretes.
+        let mut attente = 0;
+        if !ici {
+            let visible = |k: &(u64, MeshId)| k.0 == vue.id && vue.maillages.get(&k.1).is_some_and(|m| m.instance.style != Style::Hidden);
+            let cachee = |k: &(u64, MeshId)| k.0 == vue.id && vue.maillages.get(&k.1).is_some_and(|m| m.instance.style == Style::Hidden);
+            let libre = self.atelier_faces.en_cours(visible) + self.atelier_aretes.en_cours(visible) == 0;
+            let mut place = PRECHARGES.saturating_sub(self.atelier_faces.en_cours(cachee) + self.atelier_aretes.en_cours(cachee));
+            for (id, m) in vue.maillages.iter().filter(|(_, m)| m.precharger && m.instance.style == Style::Hidden) {
+                let k = (vue.id, *id);
+                if self.maillages.get(&k).is_none_or(|g| g.version != m.version) {
+                    let lance = self.atelier_faces.en_cours(|c| *c == k) > 0;
+                    if !lance && (!libre || place == 0) {
+                        attente += 1;
+                        continue;
+                    }
+                    place -= usize::from(!lance);
+                    let (geometrie, couleurs, version, version_couleurs) = (m.geometrie.clone(), m.couleurs.clone(), m.version, m.version_couleurs);
+                    if let Some(cpu) = self.atelier_faces.obtenir(k, m.version, false, move || MaillageGpu::calculer(&geometrie, couleurs.as_deref().map(|c| c.as_slice()), version, version_couleurs)) {
+                        self.maillages.insert(k, MaillageGpu::charger(device, cpu));
+                    }
+                }
+                let Some(g) = self.maillages.get_mut(&k) else { continue };
+                g.vu = image;
+                if g.version != m.version || g.aretes.is_some() || !aretes_utiles(Style::Solid, m.instance.color, m.instance.edges) {
+                    continue;
+                }
+                let lance = self.atelier_aretes.en_cours(|c| *c == k) > 0;
+                if !lance && (!libre || place == 0) {
+                    attente += 1;
+                    continue;
+                }
+                place -= usize::from(!lance);
+                let geometrie = m.geometrie.clone();
+                if let Some(a) = self.atelier_aretes.obtenir(k, m.version, false, move || Aretes::calculer(&geometrie)) {
+                    g.aretes = Some(Aretes::charger(device, a));
+                }
+            }
+        }
+        // Les travaux des pieces retirees de la vue : oublies.
+        self.atelier_faces.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
+        self.atelier_aretes.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
+
         let de_la_vue = |k: &(u64, MeshId)| k.0 == vue.id;
         let en_cours = attente
             + self.atelier_faces.en_cours(de_la_vue)
@@ -2358,6 +2379,72 @@ mod preparation_differee {
                 assert_eq!(traceur(&gpu), Some(seconde));
             }
         }
+    }
+
+    /// Les aretes ne se preparent que si l'image les dessine. Hors fenetre :
+    /// pas pour une piece tracee (pleine, opaque) en rendu, ni en croquis ;
+    /// oui en Shaded, pour un fantome ou un fil de fer en rendu, et pour un
+    /// fil de fer en croquis. A l'ecran, en rendu : pas tant que l'arbre du
+    /// rendu se construit, puis oui (pour les images de geste).
+    #[test]
+    fn les_aretes_seulement_si_elles_se_dessinent() {
+        use crate::view3d::Style;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+        let Ok(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
+            eprintln!("pas de GPU, test saute");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), ..Default::default() })).unwrap();
+        let place = [0.0, 0.0, 160.0, 120.0];
+        let solide = Instance { edges: true, ..Default::default() };
+        let fantome = Instance { edges: true, style: Style::Ghost(0.5), ..Default::default() };
+        let fil = Instance { style: Style::Wire, ..Default::default() };
+        let sans = Instance { edges: false, ..Default::default() };
+        for (style, instance, attendu) in [
+            (RenderStyle::Shaded, solide, true),
+            (RenderStyle::Shadowed, solide, true),
+            (RenderStyle::Shaded, sans, false),
+            (RenderStyle::RayTraced, solide, false),
+            (RenderStyle::RayTraced, fantome, true),
+            (RenderStyle::RayTraced, fil, true),
+            (RenderStyle::Sketch, solide, false),
+            (RenderStyle::Sketch, fil, true),
+        ] {
+            let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+            gpu.hors_ecran = true;
+            gpu.profondeur(&device, 160, 120);
+            let mut v = View3d::new();
+            v.set_render_style(style);
+            let id = v.add_mesh(grille(40));
+            v.set_instance(id, instance);
+            gpu.preparer(&device, &queue, &v, 1, place, 1.0);
+            let g = &gpu.maillages[&(v.id, id)];
+            assert_eq!(g.aretes.is_some(), attendu, "hors fenetre, {style:?}, {:?} aretes {}", instance.style, instance.edges);
+        }
+
+        // A l'ecran, en rendu : l'arbre d'abord, les aretes ensuite.
+        let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+        gpu.profondeur(&device, 160, 120);
+        let mut v = View3d::new();
+        v.set_render_style(RenderStyle::RayTraced);
+        let id = v.add_mesh(grille(300));
+        v.set_instance(id, solide);
+        let k = (v.id, id);
+        let mut arbre_avant = false;
+        for n in 0.. {
+            assert!(n < 20_000, "preparations jamais finies");
+            gpu.preparer(&device, &queue, &v, 1, place, 1.0);
+            let arbre = gpu.traceur.as_ref().is_some_and(|t| t.en_preparation(v.id) > 0);
+            if arbre {
+                assert_eq!(gpu.atelier_aretes.en_cours(|c| *c == k), 0, "pas d'aretes pendant l'arbre");
+                arbre_avant = true;
+            }
+            if v.preparations.load(std::sync::atomic::Ordering::Relaxed) == 0 && gpu.maillages.get(&k).is_some_and(|g| g.aretes.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(arbre_avant || gpu.traceur.is_none(), "l'arbre s'est construit");
     }
 
     /// `set_preload` : une piece cachee se prepare d'avance, apres les
