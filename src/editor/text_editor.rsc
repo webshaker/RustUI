@@ -120,7 +120,7 @@ pub struct TextEditor<
     height: Length,
     padding: Padding,
     wrapping: Wrapping,
-    stopped_line: Option<usize>,
+    stopped_lines: Vec<usize>,
     numeros: bool,
     class: Theme::Class<'a>,
     key_binding: Option<Box<dyn Fn(KeyPress) -> Option<Binding<Message>> + 'a>>,
@@ -151,7 +151,7 @@ where
             height: Length::Shrink,
             padding: Padding::new(5.0),
             wrapping: Wrapping::default(),
-            stopped_line: None,
+            stopped_lines: Vec::new(),
             numeros: true,
             class: Theme::default(),
             key_binding: None,
@@ -173,8 +173,18 @@ where
     Renderer: text::Renderer<Font = iced::Font, Editor = iced_graphics::text::Editor>,
 {
     /// Ligne source arretee (base zero), independante du focus et de la selection.
+    /// Revient a `stopped_lines` avec zero ou une ligne.
     pub fn stopped_line(mut self, line: Option<usize>) -> Self {
-        self.stopped_line = line;
+        self.stopped_lines = line.into_iter().collect();
+        self
+    }
+
+    /// Plusieurs lignes arretees a la fois (base zero ; des fils paralleles),
+    /// chacune dessinee comme `stopped_line` : bande jaune fonce, numero jaune.
+    /// Remplace les precedentes ; vide : aucune. Pour les faire voir :
+    /// `Content::reveal_line`.
+    pub fn stopped_lines(mut self, lines: impl IntoIterator<Item = usize>) -> Self {
+        self.stopped_lines = lines.into_iter().collect();
         self
     }
 
@@ -287,7 +297,7 @@ where
             height: self.height,
             padding: self.padding,
             wrapping: self.wrapping,
-            stopped_line: self.stopped_line,
+            stopped_lines: self.stopped_lines,
             numeros: self.numeros,
             class: self.class,
             key_binding: self.key_binding,
@@ -418,6 +428,22 @@ where
     /// Returns the current cursor position of the [`Content`].
     pub fn cursor_position(&self) -> (usize, usize) {
         curseur(&self.0.borrow().editor)
+    }
+
+    /// Fait voir la ligne `line` (base zero) : si elle sort de la vue, le
+    /// texte defile pour la mettre au milieu ; deja visible, rien ne bouge. Le
+    /// curseur et la selection restent ou ils sont. A appeler quand la ligne a
+    /// montrer change (pas a chaque image : entre deux, l'utilisateur fait
+    /// defiler librement). Avant le premier affichage (taille inconnue) ou
+    /// hors du texte : rien.
+    pub fn reveal_line(&mut self, line: usize) {
+        let internal = self.0.get_mut();
+        let vue = internal.editor.bounds().height;
+        let n = defilement_pour_voir(internal.editor.buffer(), vue, line);
+        if n != 0 {
+            internal.editor.perform(Action::Scroll { lines: n });
+            internal.is_dirty = true;
+        }
     }
 }
 
@@ -1057,12 +1083,12 @@ where
                 shaping: text::Shaping::Basic, wrapping: Wrapping::None,
             // Aligne a droite : iced place le BORD DROIT du texte au point donne.
             }, Point::new(bounds.x + self.padding.left - 10.0, text_bounds.y + run.line_top),
-                if self.stopped_line == Some(run.line_i) { Color::from_rgb(1.0,0.82,0.2) } else { Color::from_rgb(0.50,0.52,0.55) }, bounds);
+                if self.stopped_lines.contains(&run.line_i) { Color::from_rgb(1.0,0.82,0.2) } else { Color::from_rgb(0.50,0.52,0.55) }, bounds);
         }
 
         // Les positions viennent du meme buffer que le texte : retours a la
         // ligne, defilement et redimensionnement restent synchronises.
-        if let Some(line) = self.stopped_line {
+        for &line in &self.stopped_lines {
             for bounds in stopped_regions(&internal.editor, line, text_bounds) {
                 renderer.fill_quad(renderer::Quad { bounds, ..Default::default() },
                     Color::from_rgb(0.42, 0.34, 0.08));
@@ -1670,16 +1696,38 @@ fn hauteur_contenu(buffer: &iced_graphics::text::cosmic_text::Buffer) -> (f32, f
     let scroll = buffer.scroll();
     let (mut avant, mut total) = (0.0, 0.0);
     for (i, l) in buffer.lines.iter().enumerate() {
-        let h = match l.layout_opt().as_ref() {
-            Some(lignes) if !lignes.is_empty() => lignes.iter().map(|v| v.line_height_opt.unwrap_or(lh)).sum(),
-            _ => lh,
-        };
+        let h = hauteur_ligne(l, lh);
         if i < scroll.line {
             avant += h;
         }
         total += h;
     }
     (total, avant + scroll.vertical)
+}
+
+/// Hauteur d'une ligne source, repliee ou non ; pas encore mise en page : une
+/// ligne visuelle (exact sans retour a la ligne).
+fn hauteur_ligne(l: &iced_graphics::text::cosmic_text::BufferLine, lh: f32) -> f32 {
+    match l.layout_opt().as_ref() {
+        Some(lignes) if !lignes.is_empty() => lignes.iter().map(|v| v.line_height_opt.unwrap_or(lh)).sum(),
+        _ => lh,
+    }
+}
+
+/// Lignes a faire defiler pour que la ligne `line` se voie : 0 si elle est
+/// deja entierement dans la vue ; sinon de quoi la mettre au milieu.
+fn defilement_pour_voir(buffer: &iced_graphics::text::cosmic_text::Buffer, vue: f32, line: usize) -> i32 {
+    let lh = buffer.metrics().line_height;
+    if lh <= 0.0 || vue <= 0.0 || line >= buffer.lines.len() {
+        return 0;
+    }
+    let haut: f32 = buffer.lines[..line].iter().map(|l| hauteur_ligne(l, lh)).sum();
+    let h = hauteur_ligne(&buffer.lines[line], lh);
+    let (_, dy) = hauteur_contenu(buffer);
+    if haut >= dy - 0.5 && haut + h <= dy + vue + 0.5 {
+        return 0;
+    }
+    ((haut + h * 0.5 - vue * 0.5 - dy) / lh).round() as i32
 }
 
 /// Geometrie issue des lignes visibles du moteur, y compris les lignes repliees.
@@ -1867,6 +1915,72 @@ mod curseur_souris {
         let c = Color::from_rgba(0.2, 0.4, 0.8, 0.9);
         assert_eq!(selection_sans_focus(c, true), c);
         assert!((selection_sans_focus(c, false).a - 0.45).abs() < 1e-6);
+    }
+
+    /// Plusieurs lignes arretees, chacune avec sa bande ; `reveal_line` fait
+    /// defiler jusqu'a une ligne hors de la vue sans toucher au curseur ni a
+    /// la selection, et ne bouge pas pour une ligne deja visible.
+    #[test]
+    fn lignes_arretees_et_reveal_line() {
+        let texte = (1..=60).map(|i| format!("ligne numero {i}")).collect::<Vec<_>>().join("\n");
+        let mut content = Content::with_text(&texte);
+        let rendre = |content: &Content, lignes: &[usize], une: Option<usize>| {
+            let mut e = TextEditor::new(content).on_action(|_| ()).height(200).wrapping(Wrapping::None);
+            e = if let Some(l) = une { e.stopped_line(Some(l)) } else { e.stopped_lines(lignes.iter().copied()) };
+            let mut editeur: Element<'_, ()> = e.into();
+            crate::testing::capture::rendre(&mut editeur, 300, 200)
+        };
+        // Bande jaune fonce : (0.42, 0.34, 0.08) -> (107, 87, 20).
+        let bande = |p: &tiny_skia::Pixmap| p.pixels().iter().filter(|c| {
+            (c.red() as i32 - 107).abs() <= 2 && (c.green() as i32 - 87).abs() <= 2 && (c.blue() as i32 - 20).abs() <= 2
+        }).count();
+        let aucune = bande(&rendre(&content, &[], None));
+        assert_eq!(aucune, 0);
+        let une = rendre(&content, &[], Some(1));
+        let n1 = bande(&une);
+        assert!(n1 > 1000, "{n1}");
+        assert_eq!(une.data(), rendre(&content, &[1], None).data(), "stopped_line(Some(l)) = stopped_lines([l])");
+        let deux = bande(&rendre(&content, &[1, 3], None));
+        assert!((deux as i32 - 2 * n1 as i32).abs() < n1 as i32 / 10, "deux bandes : {deux} contre {n1}");
+        // Une ligne hors du texte ou hors de la vue : rien de plus.
+        assert_eq!(bande(&rendre(&content, &[1, 99, 50], None)), n1);
+
+        // Curseur et selection sur la ligne 3.
+        content.perform(Action::Move(Motion::DocumentStart));
+        content.perform(Action::Move(Motion::Down));
+        content.perform(Action::Move(Motion::Down));
+        content.perform(Action::Select(Motion::End));
+        let pos = content.cursor_position();
+        let haut = |c: &Content| c.0.borrow().editor.buffer().scroll().line;
+        let _ = rendre(&content, &[], None);
+        assert_eq!(haut(&content), 0);
+
+        // Ligne 5, deja visible : rien ne bouge.
+        content.reveal_line(4);
+        let _ = rendre(&content, &[4], None);
+        assert_eq!(haut(&content), 0);
+
+        // Ligne 41 : au milieu de la vue, curseur et selection intacts.
+        content.reveal_line(40);
+        let image = rendre(&content, &[40], None);
+        let h = haut(&content);
+        assert!((30..=40).contains(&h), "ligne 41 vers le milieu : haut {h}");
+        assert!(bande(&image) > 1000, "la ligne arretee se voit");
+        assert_eq!(content.cursor_position(), pos);
+        assert_eq!(content.selection().as_deref(), Some("ligne numero 3"));
+        // Rendre encore ne ramene pas au curseur.
+        let _ = rendre(&content, &[40], None);
+        assert_eq!(haut(&content), h);
+        // Deja visible : rien.
+        content.reveal_line(h + 1);
+        assert_eq!(haut(&content), h);
+        // Vers le haut.
+        content.reveal_line(0);
+        let _ = rendre(&content, &[0], None);
+        assert_eq!(haut(&content), 0);
+        // Hors du texte : rien.
+        content.reveal_line(500);
+        assert_eq!(haut(&content), 0);
     }
 
     /// Le clic droit : le curseur sous la souris, puis le message de
