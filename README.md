@@ -60,7 +60,7 @@ fn gauche(_ecran: &str, p: &mut Panel<Document>, doc: &Document) {
 ```
 
 Chaque `add_*` rend l'élément, qui se règle en chaîne (`.color()`,
-`.size()`, `.mono()`, `.small()`, `.selected()`...).
+`.size()`, `.mono()`, `.small()`, `.selected()`...). Un texte : `.single_line()` le garde sur une ligne, rogné ; `.truncate()` aussi, coupé à la place qui reste et fini par « … », le texte complet en bulle au survol quand il est coupé (barre d'état).
 
 | | |
 |---|---|

@@ -15,6 +15,8 @@ use iced::{Border, Color, Element, Font, Length};
 use crate::colors::*;
 import { Msg } from "./Panel.rsc";
 import { ElementImage } from "./ImageMenu.rsc";
+import { TexteCoupe } from "./TexteCoupe.rsc";
+import { BulleSiCoupe } from "./BulleSiCoupe.rsc";
 #[cfg(feature = "image")]
 import { EntreeImage } from "./ImageMenu.rsc";
 
@@ -25,13 +27,14 @@ pub struct Text {
     pub(crate) color: Color,
     pub(crate) mono: bool,
     pub(crate) single_line: bool,
+    pub(crate) truncate: bool,
     pub(crate) width: Option<f32>,
     pub(crate) tooltip: Option<String>,
 }
 
 impl Text {
     pub(crate) fn new(content: String, size: u16, color: Color) -> Self {
-        Text { content, size, color, mono: false, single_line: false, width: None, tooltip: None }
+        Text { content, size, color, mono: false, single_line: false, truncate: false, width: None, tooltip: None }
     }
 
     /// Taille des caracteres, en pixels.
@@ -58,6 +61,16 @@ impl Text {
         self
     }
 
+    /// Une seule ligne, coupee a la largeur disponible et finie par « … »
+    /// quand elle depasse (a chaque largeur, redimensionnement compris) ; le
+    /// texte complet en bulle au survol quand il est coupe (sauf `tooltip`
+    /// donne, montre toujours). Prend la largeur restante d'une rangee ; avec
+    /// `width`, cette largeur. Les retours a la ligne deviennent des espaces.
+    pub fn truncate(&mut self) -> &mut Self {
+        self.truncate = true;
+        self
+    }
+
     /// Largeur fixe, en pixels (une colonne de libelles).
     pub fn width(&mut self, pixels: f32) -> &mut Self {
         self.width = Some(pixels);
@@ -71,6 +84,18 @@ impl Text {
     }
 
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
+        if self.truncate {
+            let coupe = std::rc::Rc::new(std::cell::Cell::new(false));
+            let police = self.mono.then_some(Font::MONOSPACE);
+            let e: Element<'a, Msg> = TexteCoupe::new(&self.content, self.size, self.color, police, self.width, coupe.clone()).into();
+            let (bulle, toujours) = match self.tooltip {
+                Some(t) => (t, true),
+                None => (self.content, false),
+            };
+            let bulle = bulle_style(bulle);
+            let bulle: Element<'a, Msg> = if toujours { bulle } else { BulleSiCoupe::new(bulle, coupe).into() };
+            return tooltip(e, bulle, tooltip::Position::Top).into();
+        }
         let mut t = text(self.content).size(u32::from(self.size)).color(self.color);
         if self.mono {
             t = t.font(Font::MONOSPACE);
@@ -85,13 +110,18 @@ impl Text {
             t.into()
         };
         if let Some(bulle) = self.tooltip {
-            let bulle = container(text(bulle).size(12).width(500).wrapping(iced::advanced::text::Wrapping::WordOrGlyph))
-                .padding(8)
-                .style(|_| container::Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() });
-            e = tooltip(e, bulle, tooltip::Position::Top).into();
+            e = tooltip(e, bulle_style(bulle), tooltip::Position::Top).into();
         }
         e
     }
+}
+
+/// La bulle d'un texte : 500 px au plus, a la ligne aux mots.
+fn bulle_style<'a>(t: String) -> Element<'a, Msg> {
+    container(text(t).size(12).width(500).wrapping(iced::advanced::text::Wrapping::WordOrGlyph))
+        .padding(8)
+        .style(|_| container::Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() })
+        .into()
 }
 
 /// L'allure d'un bouton.
