@@ -30,11 +30,18 @@ pub(crate) class TexteCoupe {
     police: Option<Font>,
     largeur: Option<f32>,
     coupe: Rc<Cell<bool>>,
+    align: alignment::Horizontal,
 
     /// Les retours a la ligne du texte deviennent des espaces.
     pub(crate) fn new(contenu: &str, taille: u16, couleur: Color, police: Option<Font>, largeur: Option<f32>, coupe: Rc<Cell<bool>>) -> Self {
         let contenu = contenu.replace("\r\n", " ").replace(['\n', '\r'], " ");
-        TexteCoupe { contenu, taille, couleur, police, largeur, coupe }
+        TexteCoupe { contenu, taille, couleur, police, largeur, coupe, align: alignment::Horizontal::Left }
+    }
+
+    /// Le texte a gauche (defaut), au milieu ou a droite de sa place.
+    pub(crate) fn align(mut self, align: alignment::Horizontal) -> Self {
+        self.align = align;
+        self
     }
 
     /// Le paragraphe d'une ligne de `s`, sans limite de largeur.
@@ -109,7 +116,13 @@ pub(crate) class TexteCoupe {
         fn draw(&self, tree: &Tree, renderer: &mut Renderer, _theme: &Theme, _style: &renderer::Style, layout: Layout<'_>, _cursor: mouse::Cursor, _viewport: &Rectangle) {
             let bornes = layout.bounds();
             if let Some(p) = tree.state.downcast_ref::<Etat>().paragraphe.as_ref() {
-                renderer.fill_paragraph(p, bornes.position(), self.couleur, bornes);
+                let reste = (bornes.width - p.min_width()).max(0.0);
+                let dx = match self.align {
+                    alignment::Horizontal::Left => 0.0,
+                    alignment::Horizontal::Center => (reste / 2.0).floor(),
+                    alignment::Horizontal::Right => reste,
+                };
+                renderer.fill_paragraph(p, bornes.position() + iced::Vector::new(dx, 0.0), self.couleur, bornes);
             }
         }
     }

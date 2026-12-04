@@ -1,0 +1,295 @@
+//! `Table` : un tableau en lecture (`Panel::add_table`). En-tete fixe en
+//! haut, les lignes defilent dessous ; le tout defile de cote quand les
+//! colonnes ne tiennent pas dans la largeur (leurs minimums). Lignes zebrees,
+//! traits fins, la ligne choisie surlignee ; lignes de groupe sur toute la
+//! largeur et lignes de total en gras, ni l'une ni l'autre cliquable.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use iced::alignment::Vertical;
+use iced::widget::scrollable::{Direction, Scrollbar};
+use iced::widget::{Space, checkbox, column, container, row, scrollable};
+use iced::{Border, Color, Element, Font, Length};
+
+use crate::colors::*;
+import { Msg } from "./Panel.rsc";
+import { TableColumn, Largeur } from "./TableColumn.rsc";
+import { TableCell, Contenu } from "./TableCell.rsc";
+import { TableRow } from "./TableRow.rsc";
+import { TexteCoupe } from "./TexteCoupe.rsc";
+import { LigneTableau } from "./LigneTableau.rsc";
+import { LargeurPartagee } from "./LargeurPartagee.rsc";
+
+/// Hauteur d'une ligne, en pixels.
+pub(crate) const HAUTEUR_LIGNE: f32 = 24.0;
+/// Marge de chaque cote d'une cellule.
+const MARGE: f32 = 6.0;
+/// La place laissee a droite de chaque ligne pour la barre de defilement
+/// verticale, qui passe par-dessus : l'en-tete l'a aussi, les colonnes restent
+/// alignees.
+const BARRE: f32 = 10.0;
+
+const ZEBRE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.03);
+const FOND_GROUPE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.09);
+const FOND_TOTAL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
+
+/// Une ligne du tableau.
+#[derive(Debug, Clone)]
+pub(crate) enum Ligne {
+    Donnee(TableRow),
+    Groupe(String),
+    Total(TableRow),
+}
+
+/// Les lignes d'un tableau, ajoutees de haut en bas.
+#[derive(Debug, Clone, Default)]
+pub class Table {
+    pub(crate) lignes: Vec<Ligne>,
+
+    /// Une ligne de donnees : `fill` y met les cellules. Les lignes de
+    /// donnees sont numerotees dans l'ordre (0, 1, ...), sans compter les
+    /// groupes ni les totaux : c'est ce rang que recoit l'action du clic.
+    pub fn row(&mut self, fill: impl FnOnce(&mut TableRow)) -> &mut TableRow {
+        let mut r = TableRow::default();
+        fill(&mut r);
+        self.lignes.push(Ligne::Donnee(r));
+        match self.lignes.last_mut() {
+            Some(Ligne::Donnee(r)) => r,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Une ligne de groupe : un texte en gras sur toute la largeur.
+    pub fn group(&mut self, title: impl Into<String>) {
+        self.lignes.push(Ligne::Groupe(title.into()));
+    }
+
+    /// Une ligne de total : des cellules en gras, sur un fond a part.
+    pub fn total(&mut self, fill: impl FnOnce(&mut TableRow)) {
+        let mut r = TableRow::default();
+        fill(&mut r);
+        self.lignes.push(Ligne::Total(r));
+    }
+
+    /// Le nombre de lignes de donnees.
+    pub fn row_count(&self) -> usize {
+        self.lignes.iter().filter(|l| matches!(l, Ligne::Donnee(_))).count()
+    }
+
+    /// La largeur sous laquelle les colonnes ne tiennent plus : les fixes, et
+    /// assez de place pour que chaque colonne a parts ait son minimum.
+    pub(crate) fn largeur_min(colonnes: &[TableColumn]) -> f32 {
+        let mut fixe = BARRE;
+        let mut parts = 0u32;
+        for c in colonnes {
+            match c.largeur {
+                Largeur::Fixe(px) => fixe += px,
+                Largeur::Part { part, .. } => parts += u32::from(part),
+            }
+        }
+        let reste = colonnes
+            .iter()
+            .filter_map(|c| match c.largeur {
+                Largeur::Part { part, min } => Some(min * parts as f32 / f32::from(part)),
+                Largeur::Fixe(_) => None,
+            })
+            .fold(0.0, f32::max);
+        fixe + reste
+    }
+
+    fn longueur(c: &TableColumn) -> Length {
+        match c.largeur {
+            Largeur::Fixe(px) => Length::Fixed(px),
+            Largeur::Part { part, .. } => Length::FillPortion(part),
+        }
+    }
+
+    fn police(gras: bool) -> Option<Font> {
+        gras.then_some(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
+    }
+
+    fn cellule<'a>(c: Option<&TableCell>, col: &TableColumn, gras: bool) -> Element<'a, Msg> {
+        let vide = TableCell::new(Contenu::Vide);
+        let c = c.unwrap_or(&vide);
+        let dedans: Element<'a, Msg> = match &c.contenu {
+            Contenu::Texte(t) => TexteCoupe::new(t, 12, c.couleur.unwrap_or(TEXT), Self::police(gras || c.gras), None, Rc::default()).align(col.align).into(),
+            Contenu::Pastille(couleur) => {
+                let couleur = *couleur;
+                container(Space::new().width(12).height(12))
+                    .style(move |_| container::Style {
+                        background: Some(couleur.into()),
+                        border: Border { color: Color::from_rgba(1.0, 1.0, 1.0, 0.3), width: 1.0, radius: 6.0.into() },
+                        ..Default::default()
+                    })
+                    .into()
+            }
+            Contenu::Case(oui) => {
+                let oui = *oui;
+                checkbox(oui).size(13).style(move |theme, _| checkbox::primary(theme, checkbox::Status::Active { is_checked: oui })).into()
+            }
+            Contenu::Vide => Space::new().into(),
+        };
+        container(dedans)
+            .width(Self::longueur(col))
+            .height(HAUTEUR_LIGNE)
+            .padding([0.0, MARGE])
+            .align_x(col.align)
+            .align_y(Vertical::Center)
+            .into()
+    }
+
+    /// Une rangee de cellules, et la place de la barre.
+    fn rangee<'a>(cellules: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+        row(cellules).push(Space::new().width(BARRE)).width(Length::Fill).into()
+    }
+
+    /// Le tableau ; `action` : l'action des clics (`Msg::Event`, rang et touches).
+    pub(crate) fn view<'a>(self, colonnes: &[TableColumn], action: usize) -> Element<'a, Msg> {
+        let titres = colonnes.iter().map(|c| {
+            let t: Element<'a, Msg> = TexteCoupe::new(&c.titre, 12, TEXT_SECONDARY, None, None, Rc::default()).align(c.align).into();
+            container(t).width(Self::longueur(c)).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_y(Vertical::Center).into()
+        });
+        let entete = LigneTableau::new(Self::rangee(titres.collect()), MENU_BG, None);
+
+        let mut rang = 0;
+        let lignes = self.lignes.into_iter().map(|l| -> Element<'a, Msg> {
+            match l {
+                Ligne::Donnee(r) => {
+                    let fond = if r.choisie { SELECTION } else if rang % 2 == 1 { ZEBRE } else { Color::TRANSPARENT };
+                    let cellules = colonnes.iter().enumerate().map(|(i, col)| Self::cellule(r.cellules.get(i), col, false)).collect();
+                    let e = LigneTableau::new(Self::rangee(cellules), fond, Some((action, rang))).into();
+                    rang += 1;
+                    e
+                }
+                Ligne::Total(r) => {
+                    let cellules = colonnes.iter().enumerate().map(|(i, col)| Self::cellule(r.cellules.get(i), col, true)).collect();
+                    LigneTableau::new(Self::rangee(cellules), FOND_TOTAL, None).into()
+                }
+                Ligne::Groupe(t) => {
+                    let texte: Element<'a, Msg> = TexteCoupe::new(&t, 12, TEXT, Self::police(true), None, Rc::default()).into();
+                    let ligne = container(texte).width(Length::Fill).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_y(Vertical::Center);
+                    LigneTableau::new(Self::rangee(vec![ligne.into()]), FOND_GROUPE, None).into()
+                }
+            }
+        });
+        let lignes = scrollable(column(lignes.collect::<Vec<_>>()).width(Length::Fill))
+            .direction(Direction::Vertical(Scrollbar::new()))
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let tableau = column![entete, lignes].width(Length::Fill).height(Length::Fill);
+        let largeur = Rc::new(Cell::new(0.0));
+        let de_cote = scrollable(LargeurPartagee::au_moins(tableau, largeur.clone(), Self::largeur_min(colonnes)))
+            .direction(Direction::Horizontal(Scrollbar::new().spacing(2)))
+            .width(Length::Fill)
+            .height(Length::Fill);
+        LargeurPartagee::mesure(de_cote, largeur).into()
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use iced::advanced::layout::Layout;
+    use iced::keyboard::Modifiers;
+    use iced::Rectangle;
+    import { Panel, Item, Action, Payload } from "./Panel.rsc";
+
+    fn colonnes() -> Vec<TableColumn> {
+        vec![TableColumn::new("Plateau").width(50.0).right(), TableColumn::new("Pièce").min_width(100.0), TableColumn::new("Matériau").portion(2), TableColumn::new("Supports").width(70.0).center()]
+    }
+
+    fn tableau() -> Table {
+        let mut t = Table::default();
+        t.group("ASA Jaune — 3 plateaux — ≈ 5,68 kg");
+        for k in 0..30 {
+            t.row(|r| {
+                r.text(format!("{}", k / 10 + 1));
+                r.text(format!("piece_{k}_avec_un_nom_bien_trop_long_pour_sa_colonne"));
+                r.text("ASA").color(ORANGE);
+                r.check(k % 2 == 0);
+            })
+            .selected(k == 3);
+        }
+        t.total(|r| {
+            r.empty();
+            r.text("Total").bold();
+        });
+        t
+    }
+
+    /// Les minimums : les fixes, la barre, et assez pour chaque part.
+    #[test]
+    fn largeur_minimale() {
+        // 50 + 70 + 10, puis max(100 × 3 / 1, 60 × 3 / 2) = 300.
+        assert_eq!(Table::largeur_min(&colonnes()), 430.0);
+        assert_eq!(Table::largeur_min(&[TableColumn::new("a").width(40.0)]), 50.0);
+        assert_eq!(tableau().row_count(), 30);
+    }
+
+    /// En-tete et lignes : memes colonnes, alignees ; 24 px par ligne ; a
+    /// 300 px le tableau prend sa largeur minimale (il defile de cote), a
+    /// 700 px toute la largeur, les parts partagees 1 pour 2.
+    #[test]
+    fn colonnes_alignees_et_defilement_de_cote() {
+        let renderer = crate::testing::capture::moteur();
+        for (largeur, attendue) in [(300u32, 430.0f32), (700, 700.0)] {
+            let mut e = tableau().view(&colonnes(), 0);
+            let (_, racine) = crate::testing::capture::disposer(&mut e, &renderer, largeur, 400);
+            let racine = Layout::new(&racine);
+            assert_eq!(racine.bounds().width, largeur as f32);
+            let de_cote = racine.children().next().unwrap();
+            assert_eq!(de_cote.bounds().width, largeur as f32, "la vue reste dans le panneau");
+            let contenu = de_cote.children().next().unwrap();
+            assert_eq!(contenu.bounds().width, attendue, "{largeur} px");
+            let tableau = contenu.children().next().unwrap();
+            let mut parties = tableau.children();
+            let entete: Vec<Rectangle> = parties.next().unwrap().children().map(|l| l.bounds()).collect();
+            let lignes = parties.next().unwrap().children().next().unwrap();
+            let lignes: Vec<Layout<'_>> = lignes.children().collect();
+            assert_eq!(lignes.len(), 32, "un groupe, 30 lignes, un total");
+            let premiere: Vec<Rectangle> = lignes[1].children().map(|l| l.bounds()).collect();
+            assert_eq!(entete.len(), 5, "4 colonnes et la place de la barre");
+            for (h, l) in entete.iter().zip(&premiere) {
+                assert_eq!((h.x, h.width), (l.x, l.width), "{largeur} px : colonnes alignees");
+            }
+            assert_eq!(premiere[0].width, 50.0);
+            assert_eq!(premiere[3].width, 70.0);
+            assert!((premiere[2].width - 2.0 * premiere[1].width).abs() < 1.5, "{premiere:?}");
+            assert!(premiere[1].width >= 100.0 - 0.5);
+            assert!(lignes.iter().all(|l| l.bounds().height == HAUTEUR_LIGNE));
+            assert_eq!(lignes[0].bounds().width, attendue, "le groupe sur toute la largeur");
+        }
+    }
+
+    /// Le clic : le rang des lignes de donnees (sans groupes ni totaux) et
+    /// les touches tenues vont a l'action.
+    #[test]
+    fn clic_sur_une_ligne() {
+        let actions = RefCell::new(vec![]);
+        let mut p: Panel<'_, Vec<(usize, bool)>> = Panel::new(&actions, false);
+        let mut lignes = 0;
+        p.add_table(&colonnes(), |d: &mut Vec<(usize, bool)>, k, m| d.push((k, m.control())), |t| {
+            *t = tableau();
+            lignes = t.row_count();
+        });
+        assert_eq!(lignes, 30);
+        assert!(matches!(p.items.first(), Some(Item::Element(_))));
+        let mut d = vec![];
+        if let Action::Event(f) = &actions.borrow()[0] {
+            f(&mut d, &Payload(std::sync::Arc::new((4usize, Modifiers::CTRL))));
+            f(&mut d, &Payload(std::sync::Arc::new((0usize, Modifiers::empty()))));
+        }
+        assert_eq!(d, [(4, true), (0, false)]);
+    }
+
+    /// RUSTUI_CAPTURE=dossier : le tableau en PNG, pour le regarder.
+    #[test]
+    fn capture_du_tableau() {
+        if let Some(dossier) = std::env::var_os("RUSTUI_CAPTURE") {
+            let mut e: Element<'_, Msg> = container(tableau().view(&colonnes(), 0)).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
+            crate::testing::capture_png(&mut e, 500, 300, &std::path::PathBuf::from(dossier).join("tableau.png"));
+        }
+    }
+}
