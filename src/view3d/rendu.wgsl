@@ -25,7 +25,7 @@ struct Rt {
     // x : decalage des rayons ; y : force de l'ombre au sol ; z : eclairement du soleil ; w : ciel.
     scene: vec4<f32>,
     // x : echantillons deja faits ; y : a faire maintenant ; z : total apres ;
-    // w : 1 sol, 2 coupe, 4 cible sRGB.
+    // w : 1 sol, 2 coupe, 4 cible sRGB ; bits 8 a 23 : l'opacite du sol (sur 65535).
     compte: vec4<u32>,
     // x : instances ; y : echantillons vises ; z : debruiteur (1 : oui).
     tailles: vec4<u32>,
@@ -448,8 +448,18 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         // ni une vitre ; les passages par le verre n'y comptent pas.
         let apparent = rebond - miroirs - passages;
         let t = lancer(o, d, 1e30, false);
-        // Le sol (premier rayon, ou vu dans un miroir) : il ne recoit que les ombres.
-        if apparent == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > rt.fond.w {
+        // Le sol (premier rayon, ou vu dans un miroir) : il ne recoit que les
+        // ombres. Translucide (en fondu) : le rayon s'y arrete avec la
+        // probabilite de son opacite, sinon il passe ; l'accumulation donne
+        // le melange de la scene avec et sans sol. Opaque : pas de tirage.
+        // Le tirage seulement s'il est translucide : opaque, la suite des
+        // nombres du hasard (et l'image) reste celle d'avant.
+        let opacite_sol = (rt.compte.w >> 8u) & 0xffffu;
+        var au_sol = apparent == 0 && (rt.compte.w & 1u) != 0u && d.z < 0.0 && o.z > rt.fond.w;
+        if au_sol && opacite_sol < 65535u {
+            au_sol = hasard() * 65535.0 < f32(opacite_sol);
+        }
+        if au_sol {
             let ts = (rt.fond.w - o.z) / d.z;
             if ts < t.t {
                 let p = o + d * ts;

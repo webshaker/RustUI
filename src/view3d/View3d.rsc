@@ -664,6 +664,8 @@ pub class View3d {
     pub(crate) sol: bool,
     /// La hauteur du sol (`set_ground_height`).
     pub(crate) hauteur_sol: f32,
+    /// L'opacite du sol et de la grille (`set_ground_opacity`).
+    pub(crate) opacite_sol: f32,
     /// Rendu : debruiter tant que les echantillons sont peu nombreux.
     pub(crate) debruiteur: bool,
     /// Rendu : tracer aussi pendant les gestes (sinon `Shaded`).
@@ -718,6 +720,7 @@ pub class View3d {
             rt_max: 256,
             sol: true,
             hauteur_sol: 0.0,
+            opacite_sol: 1.0,
             debruiteur: true,
             rt_gestes: false,
             legende: None,
@@ -996,6 +999,21 @@ pub class View3d {
         self.hauteur_sol
     }
 
+    /// L'opacite du sol (`set_ground_shadows`), de 0 a 1 (1 par defaut), pour
+    /// le faire apparaitre ou disparaitre en fondu. `Shadowed` : son ombre
+    /// est d'autant plus legere ; `RayTraced` : l'image est le melange, a ce
+    /// facteur, de la scene avec le sol et sans lui (ce qui passe dessous
+    /// apparait). La grille (`show_grid`), dans tous les rendus, s'efface
+    /// avec lui. 0 : comme sans sol et sans grille ; 1 : rien ne change.
+    /// Ramenee dans 0..1 ; non finie : 1.
+    pub fn set_ground_opacity(&mut self, a: f32) {
+        self.opacite_sol = if a.is_finite() { a.clamp(0.0, 1.0) } else { 1.0 };
+    }
+
+    pub fn ground_opacity(&self) -> f32 {
+        self.opacite_sol
+    }
+
     /// Rendu `RayTraced` : debruiter l'image tant que les echantillons sont
     /// peu nombreux (filtre qui respecte les aretes, guide par la normale, la
     /// distance et la couleur des pieces), puis passer en douceur a l'image
@@ -1127,7 +1145,7 @@ pub class View3d {
     pub(crate) fn signature_rt(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}{:?}{:?}{}{}", self.camera, self.fond, self.coupe, self.sol, self.hauteur_sol).hash(&mut h);
+        format!("{:?}{:?}{:?}{}{}{}", self.camera, self.fond, self.coupe, self.sol, self.hauteur_sol, self.opacite_sol).hash(&mut h);
         for (id, m) in &self.maillages {
             (id.0, m.version, m.version_couleurs).hash(&mut h);
             format!("{:?}{:?}", m.instance, m.materiau).hash(&mut h);
@@ -1489,12 +1507,12 @@ pub class View3d {
         // Vue exactement par la tranche, la grille n'est qu'un trait, sur l'axe X : non.
         let (oeil, avant) = (self.camera.oeil(), self.camera.avant());
         let tranche = avant.z.abs() < 1e-3 && (self.camera.ortho || oeil.z.abs() < 1e-3 * self.camera.distance.max(1e-6));
-        if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy().filter(|_| !tranche) {
+        if let Some((pas, [x0, x1], [y0, y1])) = self.grille_xy().filter(|_| !tranche && self.opacite_sol > 0.0) {
             // Les axes infinis passent sur les lignes x = 0 et y = 0 : elles les cacheraient.
             let sur_un_axe = |v: f32| self.axes && self.style_axes == AxesStyle::SketchUp && v.abs() < pas * 0.5;
             // Un gris lisible sur le fond : moyen sur un fond sombre, clair sur
             // un gris moyen, fonce sur un fond clair.
-            let c = match luminance(self.fond_effectif()) {
+            let mut c = match luminance(self.fond_effectif()) {
                 // Le croquis : des traits de construction bleu clair.
                 _ if self.style_rendu == RenderStyle::Sketch => [0.38, 0.58, 0.9, 0.55],
                 l if l < 0.15 => [0.4, 0.4, 0.45, 0.5],
@@ -1502,6 +1520,8 @@ pub class View3d {
                 l if l < 0.6 => [0.78, 0.78, 0.82, 0.55],
                 _ => [0.25, 0.25, 0.3, 0.5],
             };
+            // Elle s'efface avec le sol (`set_ground_opacity`).
+            c[3] *= self.opacite_sol;
             let mut x = x0;
             while x <= x1 + pas * 0.5 {
                 if !sur_un_axe(x) {
@@ -2933,6 +2953,83 @@ mod tests {
         }
         v.set_ground_height(f32::NAN);
         assert_eq!(v.ground_height(), 0.0);
+    }
+
+    /// `set_ground_opacity` : 1 ne change rien, 0 est l'image sans sol (et
+    /// sans grille), entre les deux le melange, en `Shadowed` et `RayTraced`
+    /// (le sol a z = 0 y cache le bas du cube : il reapparait en fondu). La
+    /// grille s'efface avec le sol, dans tous les rendus.
+    #[test]
+    fn opacite_du_sol() {
+        let mut v = View3d::new();
+        assert_eq!(v.ground_opacity(), 1.0);
+        v.set_ground_opacity(2.0);
+        assert_eq!(v.ground_opacity(), 1.0);
+        v.set_ground_opacity(-1.0);
+        assert_eq!(v.ground_opacity(), 0.0);
+        v.set_ground_opacity(f32::NAN);
+        assert_eq!(v.ground_opacity(), 1.0);
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.85, 0.15, 0.1, 1.0], ..Default::default() });
+        v.show_axes(false);
+        v.show_grid(None);
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_view(StdView::Iso);
+        if v.render(64, 48, None).is_err() {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        }
+        let (l, h) = (320u32, 240u32);
+        // En lumiere lineaire (sur 3000 par canal) : le melange s'y fait.
+        let lin = |c: u8| ((c as f32 / 255.0).powf(2.2) * 3000.0) as i32;
+        let pixels = |i: &Image| (0..h).flat_map(|y| (0..l).map(move |x| (x, y))).map(|(x, y)| { let p = i.pixel(x, y); lin(p[0]) + lin(p[1]) + lin(p[2]) }).collect::<Vec<i32>>();
+        // La part du chemin de « sans sol » a « avec » : l'ecart signe,
+        // projete sur celui du sol plein (le bruit du trace s'y annule).
+        let part = |sans: &[i32], plein: &[i32], milieu: &[i32]| {
+            let (mut num, mut den) = (0i64, 0i64);
+            for k in 0..sans.len() {
+                let e = (plein[k] - sans[k]) as i64;
+                num += (milieu[k] - sans[k]) as i64 * e.signum();
+                den += e.abs();
+            }
+            num as f64 / den.max(1) as f64
+        };
+        for (style, n) in [(RenderStyle::Shadowed, 16), (RenderStyle::RayTraced, 128)] {
+            v.set_render_style(style);
+            v.set_ground_opacity(1.0);
+            let plein = v.render_with_samples(l, h, None, n).unwrap();
+            v.set_ground_shadows(false);
+            let sans = v.render_with_samples(l, h, None, n).unwrap();
+            v.set_ground_shadows(true);
+            v.set_ground_opacity(0.0);
+            let zero = v.render_with_samples(l, h, None, n).unwrap();
+            assert!(zero.rgba == sans.rgba, "{style:?} : opacite 0 = sans sol");
+            v.set_ground_opacity(0.5);
+            let demi = v.render_with_samples(l, h, None, n).unwrap();
+            v.set_ground_opacity(1.0);
+            let encore = v.render_with_samples(l, h, None, n).unwrap();
+            assert!(encore.rgba == plein.rgba, "{style:?} : opacite 1 = comme avant");
+            let (s, p, d) = (pixels(&sans), pixels(&plein), pixels(&demi));
+            let ecart: i64 = s.iter().zip(&p).map(|(a, b)| (a - b).abs() as i64).sum();
+            assert!(ecart > 100_000, "{style:?} : le sol se voit ({ecart})");
+            let k = part(&s, &p, &d);
+            assert!((0.35..=0.65).contains(&k), "{style:?} : opacite 0,5 a mi-chemin : {k:.3}");
+        }
+
+        // La grille s'efface avec le sol (ici en Shaded, sans sol).
+        v.set_render_style(RenderStyle::Shaded);
+        v.set_ground_opacity(1.0);
+        let sans_grille = v.render(l, h, None).unwrap();
+        v.show_grid(Some(0.25));
+        let grille = v.render(l, h, None).unwrap();
+        v.set_ground_opacity(0.0);
+        let effacee = v.render(l, h, None).unwrap();
+        v.set_ground_opacity(0.5);
+        let demi = v.render(l, h, None).unwrap();
+        assert!(grille.rgba != sans_grille.rgba, "la grille se voit");
+        assert!(effacee.rgba == sans_grille.rgba, "opacite 0 : plus de grille");
+        let k = part(&pixels(&sans_grille), &pixels(&grille), &pixels(&demi));
+        assert!((0.3..=0.7).contains(&k), "grille a mi-chemin : {k:.3}");
     }
 
     /// `set_banner` dans `render` : centree en haut (4 % du plus petit cote), a la

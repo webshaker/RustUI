@@ -617,7 +617,9 @@ pub(crate) class Traceur {
             };
             let soleil = camera.soleil();
             let diagonale = vue.boite().map(|(a, b)| (b - a).length()).unwrap_or(rayon * 2.0).max(1e-6);
-            let drapeaux = (vue.sol as u32) | ((coupe as u32) << 1) | ((srgb as u32) << 2);
+            // Bits 8 a 23 : l'opacite du sol (`set_ground_opacity`), sur 65535.
+            let opacite = (vue.opacite_sol.clamp(0.0, 1.0) * 65535.0).round() as u32;
+            let drapeaux = ((vue.sol && opacite > 0) as u32) | ((coupe as u32) << 1) | ((srgb as u32) << 2) | (opacite << 8);
             vrt.u = UniformeRt {
                 inv_view_proj: vue_proj.inverse().to_cols_array_2d(),
                 viewport: [viewport[0], viewport[1], l as f32, h as f32],

@@ -971,7 +971,7 @@ pub(crate) class Gpu {
         // sol, vu d'en dessus seulement, apres eux.
         let porteurs = ombree.then(|| opaques.clone());
         let au_dessus = if camera.ortho { camera.avant().z < -1e-3 } else { oeil.z > vue.hauteur_sol };
-        let sol = ombree && vue.sol && au_dessus;
+        let sol = ombree && vue.sol && vue.opacite_sol > 0.0 && au_dessus;
         // En croquis, les opaques font leur propre passe (avec les normales).
         let (mut appels, premiers, profondeurs) = if croquis {
             (vec![], Some(opaques), None)
@@ -1086,7 +1086,7 @@ pub(crate) class Gpu {
                 let texel = etendue / CARTE as f32;
                 // Flou d'environ trois texels : bords doux, sans escalier.
                 let flou = 3.0 / CARTE as f32;
-                let sol_u = [centre.x, centre.y, diagonale * 1.5, if sol { 0.45 } else { 0.0 }];
+                let sol_u = [centre.x, centre.y, diagonale * 1.5, if sol { 0.45 * vue.opacite_sol } else { 0.0 }];
                 ((projection * regard).to_cols_array_2d(), [1.0, texel, flou, 0.45], sol_u)
             }
             None => (Mat4::IDENTITY.to_cols_array_2d(), [0.0; 4], [0.0; 4]),
