@@ -446,8 +446,8 @@ fn style(kind: Kind, choisi: bool, actif: bool, theme: &iced::Theme, statut: but
             ..Default::default()
         },
         Kind::Tab => button::Style {
-            background: Some(if choisi { SELECTION } else if survol { Color::from_rgb(0.25, 0.25, 0.28) } else { Color::from_rgb(0.18, 0.18, 0.2) }.into()),
-            text_color: Color::WHITE,
+            background: Some(if choisi { SELECTION } else if survol && actif { Color::from_rgb(0.25, 0.25, 0.28) } else { Color::from_rgb(0.18, 0.18, 0.2) }.into()),
+            text_color: if actif || choisi { Color::WHITE } else { TEXT_MUTED },
             border: arrondi(4.0),
             ..Default::default()
         },

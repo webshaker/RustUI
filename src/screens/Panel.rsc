@@ -23,6 +23,7 @@ use crate::colors::*;
 use crate::tree::{Expanded, Node};
 import { Button, CheckBox, Input, Text } from "./items.rsc";
 import { Mesure } from "./Mesure.rsc";
+import { Tabs, TabsPosition } from "./Tabs.rsc";
 
 /// Ce qu'un element de l'ecran peut demander au moteur.
 #[derive(Debug, Clone)]
@@ -110,6 +111,7 @@ pub(crate) enum Item<'a, D> {
     Input(Input),
     Check(CheckBox),
     Group(Group<'a, D>),
+    Tabs(Tabs<'a>),
     Element(Element<'a, Msg>),
 }
 
@@ -128,6 +130,7 @@ impl<'a, D> Item<'a, D> {
             Item::Input(i) => i.view(),
             Item::Check(c) => c.view(),
             Item::Group(g) => g.view(),
+            Item::Tabs(t) => t.view(),
             Item::Element(e) => e,
         }
     }
@@ -341,6 +344,56 @@ pub class Panel<'a, D> {
     /// Une zone qui defile, dans la hauteur restante.
     pub fn add_scroll(&mut self, fill: impl FnOnce(&mut Panel<'a, D>)) -> &mut Group<'a, D> {
         self.groupe(false, true, fill)
+    }
+
+    /// Des onglets : une barre (`position` : en haut ou en bas) avec un
+    /// onglet par titre, et sous elle (ou au-dessus) le contenu de l'onglet
+    /// `active` (rang dans `titles`, lu dans les donnees) dans toute la
+    /// hauteur restante : `fill` le remplit, avec ce rang (seul l'onglet actif
+    /// est construit ; un `add_scroll` y defile dans la place qui reste). Un
+    /// clic sur un autre onglet appelle `on_select` avec son rang (par
+    /// `Window::around_actions`, comme un bouton) ; sur l'onglet actif, rien.
+    /// L'actif est en couleur, comme un bouton `.tab()` ; les onglets se
+    /// partagent la largeur. `.enabled(k, false)` grise l'onglet `k`.
+    ///
+    /// ```ignore
+    /// p.add_tabs(TabsPosition::Bottom, &["Arbre", "Simulation"], doc.onglet, |d: &mut Doc, k| d.onglet = k, |p, k| match k {
+    ///     0 => { p.add_scroll(|p| arbre(p, doc)); }
+    ///     _ => { p.add_scroll(|p| axes(p, doc)); }
+    /// })
+    /// .enabled(1, !doc.axes.is_empty());
+    /// ```
+    pub fn add_tabs(
+        &mut self,
+        position: TabsPosition,
+        titles: &[&str],
+        active: usize,
+        on_select: impl Fn(&mut D, usize) + 'static,
+        fill: impl FnOnce(&mut Panel<'a, D>, usize),
+    ) -> &mut Tabs<'a> {
+        let on_select = std::rc::Rc::new(on_select);
+        let onglets = titles
+            .iter()
+            .enumerate()
+            .map(|(k, titre)| {
+                let msg = if k == active {
+                    Msg::Rien
+                } else {
+                    let f = on_select.clone();
+                    Msg::Action(enregistrer(self.actions, Action::Simple(Box::new(move |d| f(d, k)))))
+                };
+                let mut b = Button::new((*titre).to_string(), Some(msg));
+                b.tab().fill().selected(k == active);
+                b
+            })
+            .collect();
+        let mut p = Panel::new(self.actions, false);
+        fill(&mut p, active);
+        self.items.push(Item::Tabs(Tabs { position, onglets, contenu: p.contenu(true) }));
+        match self.items.last_mut() {
+            Some(Item::Tabs(t)) => t,
+            _ => unreachable!(),
+        }
     }
 
     /// Un arbre repliable. `expanded` : les cles des noeuds ouverts ;
