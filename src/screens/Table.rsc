@@ -144,8 +144,9 @@ pub class Table {
         row(cellules).push(Space::new().width(BARRE)).width(Length::Fill).into()
     }
 
-    /// Le tableau ; `action` : l'action des clics (`Msg::Event`, rang et touches).
-    pub(crate) fn view<'a>(self, colonnes: &[TableColumn], action: usize) -> Element<'a, Msg> {
+    /// Le tableau ; `action` : l'action du clic gauche (`Msg::Event`, rang et
+    /// touches) ; `droit` : celle du clic droit, une fois demandee.
+    pub(crate) fn view<'a>(self, colonnes: &[TableColumn], action: usize, droit: Rc<Cell<Option<usize>>>) -> Element<'a, Msg> {
         let titres = colonnes.iter().map(|c| {
             let t: Element<'a, Msg> = TexteCoupe::new(&c.titre, 12, TEXT_SECONDARY, None, None, Rc::default()).align(c.align).into();
             container(t).width(Self::longueur(c)).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_y(Vertical::Center).into()
@@ -158,7 +159,7 @@ pub class Table {
                 Ligne::Donnee(r) => {
                     let fond = if r.choisie { SELECTION } else if rang % 2 == 1 { ZEBRE } else { Color::TRANSPARENT };
                     let cellules = colonnes.iter().enumerate().map(|(i, col)| Self::cellule(r.cellules.get(i), col, false)).collect();
-                    let e = LigneTableau::new(Self::rangee(cellules), fond, Some((action, rang))).into();
+                    let e = LigneTableau::new(Self::rangee(cellules), fond, Some((action, rang))).clic_droit(droit.clone()).into();
                     rang += 1;
                     e
                 }
@@ -235,7 +236,7 @@ mod tests {
     fn colonnes_alignees_et_defilement_de_cote() {
         let renderer = crate::testing::capture::moteur();
         for (largeur, attendue) in [(300u32, 430.0f32), (700, 700.0)] {
-            let mut e = tableau().view(&colonnes(), 0);
+            let mut e = tableau().view(&colonnes(), 0, Rc::default());
             let (_, racine) = crate::testing::capture::disposer(&mut e, &renderer, largeur, 400);
             let racine = Layout::new(&racine);
             assert_eq!(racine.bounds().width, largeur as f32);
@@ -284,11 +285,68 @@ mod tests {
         assert_eq!(d, [(4, true), (0, false)]);
     }
 
+    /// Le clic droit : `on_right_click` enregistre sa propre action, appelee
+    /// avec le rang et les touches.
+    #[test]
+    fn on_right_click_appelle_son_action() {
+        let actions = RefCell::new(vec![]);
+        let mut p: Panel<'_, Vec<(&str, usize, bool)>> = Panel::new(&actions, false);
+        let clics = p.add_table(&colonnes(), |d: &mut Vec<(&str, usize, bool)>, k, m| d.push(("gauche", k, m.control())), |t| *t = tableau());
+        assert_eq!(clics.droit.get(), None, "pas de clic droit tant qu'il n'est pas demande");
+        clics.on_right_click(|d, k, m| d.push(("droit", k, m.control())));
+        let droit = clics.droit.get().expect("l'action du clic droit");
+        assert_ne!(droit, 0);
+        let mut d = vec![];
+        if let Action::Event(f) = &actions.borrow()[droit] {
+            f(&mut d, &Payload(std::sync::Arc::new((7usize, Modifiers::CTRL))));
+        }
+        assert_eq!(d, [("droit", 7, true)]);
+    }
+
+    /// De vrais clics sur les lignes : le gauche publie l'action du tableau ;
+    /// le droit, celle de `on_right_click` une fois posee, sinon il n'est pas
+    /// pris (il reste au menu contextuel de la fenetre) ; rien sur un groupe,
+    /// ni pour le bouton du milieu.
+    #[test]
+    fn clic_droit_sur_une_ligne() {
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Shell, clipboard};
+        use iced::{Event, Point, Size, mouse};
+        let renderer = crate::testing::capture::moteur();
+        let vue = Rectangle::with_size(Size::new(500.0, 400.0));
+        let droit = Rc::new(Cell::new(None));
+        let mut e = tableau().view(&colonnes(), 7, droit.clone());
+        let mut t = Tree::new(&e);
+        let n = e.as_widget_mut().layout(&mut t, &renderer, &iced::advanced::layout::Limits::new(Size::ZERO, vue.size()));
+        // En-tete (0 a 24), groupe (24 a 48), puis les lignes 0 (48 a 72), 1, 2...
+        let mut cliquer = |bouton: mouse::Button, y: f32| -> (Vec<(usize, usize)>, bool) {
+            let mut messages = vec![];
+            let mut shell = Shell::new(&mut messages);
+            let souris = mouse::Cursor::Available(Point::new(150.0, y));
+            e.as_widget_mut().update(&mut t, &Event::Mouse(mouse::Event::ButtonPressed(bouton)), Layout::new(&n), souris, &renderer, &mut clipboard::Null, &mut shell, &vue);
+            let pris = shell.is_event_captured();
+            let lus = messages
+                .into_iter()
+                .map(|m| match m {
+                    Msg::Event(a, p) => (a, p.0.downcast_ref::<(usize, Modifiers)>().expect("rang et touches").0),
+                    m => panic!("{m:?}"),
+                })
+                .collect();
+            (lus, pris)
+        };
+        assert_eq!(cliquer(mouse::Button::Left, 84.0), (vec![(7, 1)], true));
+        assert_eq!(cliquer(mouse::Button::Right, 84.0), (vec![], false), "clic droit non demande : il passe");
+        droit.set(Some(9));
+        assert_eq!(cliquer(mouse::Button::Right, 108.0), (vec![(9, 2)], true));
+        assert_eq!(cliquer(mouse::Button::Right, 36.0), (vec![], false), "sur le groupe : rien");
+        assert_eq!(cliquer(mouse::Button::Middle, 108.0), (vec![], false));
+    }
+
     /// RUSTUI_CAPTURE=dossier : le tableau en PNG, pour le regarder.
     #[test]
     fn capture_du_tableau() {
         if let Some(dossier) = std::env::var_os("RUSTUI_CAPTURE") {
-            let mut e: Element<'_, Msg> = container(tableau().view(&colonnes(), 0)).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
+            let mut e: Element<'_, Msg> = container(tableau().view(&colonnes(), 0, Rc::default())).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
             crate::testing::capture_png(&mut e, 500, 300, &std::path::PathBuf::from(dossier).join("tableau.png"));
         }
     }

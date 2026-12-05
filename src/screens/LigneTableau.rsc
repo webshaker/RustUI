@@ -1,7 +1,10 @@
 //! `LigneTableau` : une ligne d'un tableau : son fond (zebre, choisie,
 //! groupe, en-tete), un trait fin dessous, et le clic (avec les touches
-//! tenues : Ctrl+clic) quand elle est cliquable.
+//! tenues : Ctrl+clic) quand elle est cliquable : le gauche toujours, le
+//! droit s'il est demande (`clic_droit`), chacun a son action.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use iced::advanced::layout::{self, Layout};
@@ -29,9 +32,18 @@ pub(crate) class LigneTableau<'a> {
     fond: Color,
     /// L'action (`Msg::Event`) et le rang de la ligne, si elle est cliquable.
     clic: Option<(usize, usize)>,
+    /// L'action du clic droit, lue au moment du clic (elle peut etre posee
+    /// apres la construction de la ligne) ; sans elle, le clic droit passe.
+    droit: Rc<Cell<Option<usize>>>,
 
     pub(crate) fn new(contenu: impl Into<Element<'a, Msg>>, fond: Color, clic: Option<(usize, usize)>) -> Self {
-        LigneTableau { contenu: contenu.into(), fond, clic }
+        LigneTableau { contenu: contenu.into(), fond, clic, droit: Rc::default() }
+    }
+
+    /// Le clic droit (sur une ligne cliquable) : l'action lue dans `droit`.
+    pub(crate) fn clic_droit(mut self, droit: Rc<Cell<Option<usize>>>) -> Self {
+        self.droit = droit;
+        self
     }
 
     impl Widget<Msg, Theme, Renderer> {
@@ -82,8 +94,13 @@ pub(crate) class LigneTableau<'a> {
             let dessus = self.clic.is_some() && cursor.is_over(layout.bounds());
             match event {
                 Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => etat.touches = *m,
-                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if dessus => {
-                    if let Some((action, rang)) = self.clic {
+                Event::Mouse(mouse::Event::ButtonPressed(bouton)) if dessus => {
+                    let action = match (bouton, self.clic) {
+                        (mouse::Button::Left, Some((gauche, rang))) => Some((gauche, rang)),
+                        (mouse::Button::Right, Some((_, rang))) => self.droit.get().map(|droit| (droit, rang)),
+                        _ => None,
+                    };
+                    if let Some((action, rang)) = action {
                         shell.publish(Msg::Event(action, Payload(Arc::new((rang, etat.touches)))));
                         shell.capture_event();
                     }
