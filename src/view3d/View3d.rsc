@@ -569,10 +569,12 @@ pub enum View3dEvent {
     /// Une touche, curseur sur la vue (`set_key_events`) : enfoncee
     /// (`pressed`) ou relachee. Hors `around_actions`.
     Key { key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, pressed: bool },
-    /// Ctrl + molette sur la vue (`set_wheel_events`), a la place du zoom.
-    /// `delta` : en crans, positif vers le haut (une molette de pave tactile
-    /// donne des fractions) ; `ray`, `x`, `y` : sous le curseur. Hors
-    /// `around_actions`.
+    /// Ctrl + molette (`set_wheel_events`) ou Maj + molette
+    /// (`set_shift_wheel_events`) sur la vue, a la place du zoom ; `modifiers`
+    /// les distingue. `delta` : en crans, positif vers le haut (une molette de
+    /// pave tactile donne des fractions ; avec Maj, une molette que Windows
+    /// change en defilement horizontal donne le meme signe) ; `ray`, `x`, `y` :
+    /// sous le curseur. Hors `around_actions`.
     Wheel { delta: f32, modifiers: iced::keyboard::Modifiers, ray: Ray, x: f32, y: f32 },
     /// Ctrl, Maj, Alt ou Logo enfonce ou relache, curseur sur la vue
     /// (`set_key_events`), sans clic : l'etat complet des touches. Les
@@ -691,6 +693,7 @@ pub class View3d {
     pub(crate) cles_navigation: bool,
     pub(crate) cles_application: bool,
     pub(crate) molette: bool,
+    pub(crate) molette_maj: bool,
     /// Augmente a chaque `claim_keys` : le widget reprend alors les touches.
     pub(crate) reprise_cles: u64,
     pub(crate) curseur: Cursor,
@@ -735,6 +738,7 @@ pub class View3d {
             cles_navigation: true,
             cles_application: false,
             molette: false,
+            molette_maj: false,
             reprise_cles: 0,
             curseur: Cursor::Default,
             navigation: Navigation::Default,
@@ -1207,10 +1211,21 @@ pub class View3d {
     }
 
     /// Ctrl + molette pour l'application (`View3dEvent::Wheel`, non par
-    /// defaut) au lieu du zoom : deplacer un plan de coupe... La molette seule
-    /// (ou avec Maj) zoome toujours.
+    /// defaut) au lieu du zoom : la taille d'un pinceau... La molette seule
+    /// zoome toujours ; Maj + molette aussi, sauf `set_shift_wheel_events`.
     pub fn set_wheel_events(&mut self, on: bool) {
         self.molette = on;
+    }
+
+    /// Maj + molette pour l'application (`View3dEvent::Wheel`, non par
+    /// defaut) au lieu du zoom : avancer ou reculer un plan de coupe...
+    /// Independant de `set_wheel_events` (Ctrl + molette) ; `modifiers` dit
+    /// lesquelles sont tenues (Ctrl + Maj + molette va a l'application si
+    /// l'une des deux options est mise). Quand le pilote change Maj + molette
+    /// en defilement horizontal (Windows, selon la souris), le cran est lu en
+    /// x, de meme signe que la molette verticale.
+    pub fn set_shift_wheel_events(&mut self, on: bool) {
+        self.molette_maj = on;
     }
 
     /// Rend les touches a la vue sans clic dedans, comme si on venait d'y

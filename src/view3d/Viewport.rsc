@@ -1012,11 +1012,15 @@ pub(crate) class Programme {
             }
             iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 if let Some(local) = cursor.position_in(bounds) {
-                    let crans = match delta {
-                        mouse::ScrollDelta::Lines { y, .. } => y,
-                        mouse::ScrollDelta::Pixels { y, .. } => y / 40.0,
+                    let (x, y, par) = match delta {
+                        mouse::ScrollDelta::Lines { x, y } => (x, y, 1.0),
+                        mouse::ScrollDelta::Pixels { x, y } => (x, y, 40.0),
                     };
-                    if self.vue.molette && etat.touches.control() {
+                    // Maj + molette arrive parfois en defilement horizontal
+                    // (Windows, selon la souris) : winit y donne x positif pour
+                    // la molette vers le haut, comme y.
+                    let crans = if y == 0.0 && etat.touches.shift() { x } else { y } / par;
+                    if (self.vue.molette && etat.touches.control()) || (self.vue.molette_maj && etat.touches.shift()) {
                         let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
                         return (event::Status::Captured, Some(Sortie::Event(View3dEvent::Wheel { delta: crans, modifiers: etat.touches, ray, x: local.x, y: local.y })));
                     }
@@ -1342,6 +1346,43 @@ mod tests {
         assert!(camera(&molette(&vue, &mut etat, cran)));
         ctrl(&mut etat, keyboard::Modifiers::SHIFT);
         assert!(camera(&molette(&vue, &mut etat, cran)));
+    }
+
+    #[test]
+    fn maj_molette_pour_l_application() {
+        let mut vue = scene(Navigation::Default);
+        let mut etat = Etat3d::default();
+        let c = Point::new(200.0, 150.0);
+        let molette = |vue: &View3d, etat: &mut Etat3d, delta: mouse::ScrollDelta| envoyer(vue, etat, iced::Event::Mouse(mouse::Event::WheelScrolled { delta }), c);
+        let roue = |s: &[Sortie]| match s.first() {
+            Some(Sortie::Event(View3dEvent::Wheel { delta, modifiers, .. })) => Some((*delta, modifiers.control(), modifiers.shift())),
+            _ => None,
+        };
+        let cran = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        // Par defaut, Maj + molette zoome ; set_wheel_events (Ctrl) ne change rien a Maj.
+        etat.touches = keyboard::Modifiers::SHIFT;
+        assert!(camera(&molette(&vue, &mut etat, cran)));
+        vue.set_wheel_events(true);
+        assert!(camera(&molette(&vue, &mut etat, cran)), "Ctrl seulement");
+        vue.set_wheel_events(false);
+        vue.set_shift_wheel_events(true);
+        assert_eq!(roue(&molette(&vue, &mut etat, cran)), Some((1.0, false, true)));
+        // En defilement horizontal (Windows) : x, de meme signe ; en pixels aussi.
+        assert_eq!(roue(&molette(&vue, &mut etat, mouse::ScrollDelta::Lines { x: 1.0, y: 0.0 })), Some((1.0, false, true)));
+        assert_eq!(roue(&molette(&vue, &mut etat, mouse::ScrollDelta::Pixels { x: -20.0, y: 0.0 })), Some((-0.5, false, true)));
+        // Ctrl seul zoome encore (set_wheel_events n'est pas mis) ; Ctrl + Maj va a l'application.
+        etat.touches = keyboard::Modifiers::CTRL;
+        assert!(camera(&molette(&vue, &mut etat, cran)));
+        etat.touches = keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT;
+        assert_eq!(roue(&molette(&vue, &mut etat, cran)), Some((1.0, true, true)));
+        // Les deux options : chacune ses touches, l'application les distingue.
+        vue.set_wheel_events(true);
+        etat.touches = keyboard::Modifiers::CTRL;
+        assert_eq!(roue(&molette(&vue, &mut etat, cran)), Some((1.0, true, false)));
+        // La molette seule zoome toujours ; un defilement horizontal sans Maj ne va pas a l'application.
+        etat.touches = keyboard::Modifiers::empty();
+        assert!(camera(&molette(&vue, &mut etat, cran)));
+        assert!(roue(&molette(&vue, &mut etat, mouse::ScrollDelta::Lines { x: 1.0, y: 0.0 })).is_none());
     }
 
     #[test]
