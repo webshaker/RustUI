@@ -355,8 +355,12 @@ pub class Panel<'a, D> {
     /// est construit ; un `add_scroll` y defile dans la place qui reste). Un
     /// clic sur un autre onglet appelle `on_select` avec son rang (par
     /// `Window::around_actions`, comme un bouton) ; sur l'onglet actif, rien.
-    /// L'actif est en couleur, comme un bouton `.tab()` ; les onglets se
-    /// partagent la largeur. `.enabled(k, false)` grise l'onglet `k`.
+    /// Comme les intercalaires d'un classeur : le contenu sur une feuille
+    /// encadree, plus claire que le panneau ; l'onglet actif de la couleur de
+    /// la feuille, raccorde sans trait ; les autres plus sombres et plus
+    /// courts, derriere le bord de la feuille, eclaircis au survol. Chaque
+    /// onglet a la largeur de son titre, alignes a gauche. `.enabled(k, false)`
+    /// grise l'onglet `k` (texte attenue).
     ///
     /// ```ignore
     /// p.add_tabs(TabsPosition::Bottom, &["Arbre", "Simulation"], doc.onglet, |d: &mut Doc, k| d.onglet = k, |p, k| match k {
