@@ -569,9 +569,9 @@ pub enum View3dEvent {
     /// Une touche, curseur sur la vue (`set_key_events`) : enfoncee
     /// (`pressed`) ou relachee. Hors `around_actions`.
     Key { key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, pressed: bool },
-    /// Ctrl + molette (`set_wheel_events`) ou Maj + molette
-    /// (`set_shift_wheel_events`) sur la vue, a la place du zoom ; `modifiers`
-    /// les distingue. `delta` : en crans, positif vers le haut (une molette de
+    /// Ctrl + molette (`set_wheel_events`), Maj + molette
+    /// (`set_shift_wheel_events`) ou Alt + molette (`set_alt_wheel_events`) sur
+    /// la vue, a la place du zoom ; `modifiers` les distingue. `delta` : en crans, positif vers le haut (une molette de
     /// pave tactile donne des fractions ; avec Maj, une molette que Windows
     /// change en defilement horizontal donne le meme signe) ; `ray`, `x`, `y` :
     /// sous le curseur. Hors `around_actions`.
@@ -696,6 +696,7 @@ pub class View3d {
     pub(crate) cles_application: bool,
     pub(crate) molette: bool,
     pub(crate) molette_maj: bool,
+    pub(crate) molette_alt: bool,
     /// Augmente a chaque `claim_keys` : le widget reprend alors les touches.
     pub(crate) reprise_cles: u64,
     pub(crate) curseur: Cursor,
@@ -742,6 +743,7 @@ pub class View3d {
             cles_application: false,
             molette: false,
             molette_maj: false,
+            molette_alt: false,
             reprise_cles: 0,
             curseur: Cursor::Default,
             navigation: Navigation::Default,
@@ -1289,6 +1291,15 @@ pub class View3d {
     /// x, de meme signe que la molette verticale.
     pub fn set_shift_wheel_events(&mut self, on: bool) {
         self.molette_maj = on;
+    }
+
+    /// Alt + molette pour l'application (`View3dEvent::Wheel`, non par
+    /// defaut) au lieu du zoom : un reglage fin... Independant de Ctrl et de
+    /// Maj ; plusieurs touches tenues : a l'application si l'une a son option.
+    /// (Sous Windows, Alt relache ne reveille pas de menu : les fenetres n'ont
+    /// pas de menu natif.)
+    pub fn set_alt_wheel_events(&mut self, on: bool) {
+        self.molette_alt = on;
     }
 
     /// Rend les touches a la vue sans clic dedans, comme si on venait d'y

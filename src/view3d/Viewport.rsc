@@ -1020,7 +1020,7 @@ pub(crate) class Programme {
                     // (Windows, selon la souris) : winit y donne x positif pour
                     // la molette vers le haut, comme y.
                     let crans = if y == 0.0 && etat.touches.shift() { x } else { y } / par;
-                    if (self.vue.molette && etat.touches.control()) || (self.vue.molette_maj && etat.touches.shift()) {
+                    if (self.vue.molette && etat.touches.control()) || (self.vue.molette_maj && etat.touches.shift()) || (self.vue.molette_alt && etat.touches.alt()) {
                         let ray = self.vue.ray(local.x, local.y, bounds.width, bounds.height);
                         return (event::Status::Captured, Some(Sortie::Event(View3dEvent::Wheel { delta: crans, modifiers: etat.touches, ray, x: local.x, y: local.y })));
                     }
@@ -1383,6 +1383,35 @@ mod tests {
         etat.touches = keyboard::Modifiers::empty();
         assert!(camera(&molette(&vue, &mut etat, cran)));
         assert!(roue(&molette(&vue, &mut etat, mouse::ScrollDelta::Lines { x: 1.0, y: 0.0 })).is_none());
+    }
+
+    #[test]
+    fn alt_molette_pour_l_application() {
+        let mut vue = scene(Navigation::Default);
+        let mut etat = Etat3d::default();
+        let c = Point::new(200.0, 150.0);
+        let molette = |vue: &View3d, etat: &mut Etat3d| envoyer(vue, etat, iced::Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 } }), c);
+        let roue = |s: &[Sortie]| match s.first() {
+            Some(Sortie::Event(View3dEvent::Wheel { delta, modifiers, .. })) => Some((*delta, modifiers.alt(), modifiers.shift())),
+            _ => None,
+        };
+        // Par defaut, Alt + molette zoome, meme avec les options de Ctrl et de Maj.
+        etat.touches = keyboard::Modifiers::ALT;
+        assert!(camera(&molette(&vue, &mut etat)));
+        vue.set_wheel_events(true);
+        vue.set_shift_wheel_events(true);
+        assert!(camera(&molette(&vue, &mut etat)), "ni Ctrl ni Maj");
+        vue.set_alt_wheel_events(true);
+        assert_eq!(roue(&molette(&vue, &mut etat)), Some((-1.0, true, false)));
+        // Alt + Maj : l'application voit les deux.
+        etat.touches = keyboard::Modifiers::ALT | keyboard::Modifiers::SHIFT;
+        assert_eq!(roue(&molette(&vue, &mut etat)), Some((-1.0, true, true)));
+        // Sans l'option de Maj, Alt + Maj va quand meme a l'application (Alt a la sienne).
+        vue.set_shift_wheel_events(false);
+        assert_eq!(roue(&molette(&vue, &mut etat)), Some((-1.0, true, true)));
+        // La molette seule zoome toujours.
+        etat.touches = keyboard::Modifiers::empty();
+        assert!(camera(&molette(&vue, &mut etat)));
     }
 
     #[test]
