@@ -1003,6 +1003,25 @@ pub(crate) class Gpu {
                 dessus.extend([s(l.a, l.b, 0.0), s(l.b, l.a, 0.0)]);
             }
         };
+        // Le plan de coupe (`set_section_visible`), sous les traits de
+        // l'application : un aplat translucide (des triangles « epais » de
+        // largeur nulle : ils ne s'elargissent pas) puis son contour plein, la
+        // ou il se voit (passes « visible »).
+        if let (Some(couleur), Some(poly)) = (vue.coupe_visible, vue.polygone_de_coupe()) {
+            let s = |p: Vec3, couleur: [f32; 4]| SommetDessus { position: p.into(), autre: p.into(), couleur, params: [0.0; 4] };
+            let debut = dessus.len() as u32;
+            for k in 1..poly.len() - 1 {
+                dessus.extend([s(poly[0], couleur), s(poly[k], couleur), s(poly[k + 1], couleur)]);
+            }
+            let contour = dessus.len() as u32;
+            let plein = [couleur[0], couleur[1], couleur[2], 1.0];
+            for (k, &p) in poly.iter().enumerate() {
+                let q = poly[(k + 1) % poly.len()];
+                dessus.extend([SommetDessus { autre: q.into(), ..s(p, plein) }, SommetDessus { autre: p.into(), ..s(q, plein) }]);
+            }
+            appels.push(Appel::Dessus { pipeline: 4, premier: debut, sommets: contour - debut });
+            appels.push(Appel::Dessus { pipeline: 1, premier: contour, sommets: dessus.len() as u32 - contour });
+        }
         for epais in [false, true] {
             // Les pipelines 0, 1, 2 (traits fins) ou 3, 4, 5 (epais).
             let p = if epais { 3 } else { 0 };

@@ -655,6 +655,8 @@ pub class View3d {
     pub(crate) lettres_axes: bool,
     pub(crate) grille: Option<f32>,
     pub(crate) coupe: Option<Plane>,
+    /// La couleur du plan de coupe dessine (`set_section_visible`).
+    pub(crate) coupe_visible: Option<[f32; 4]>,
     pub(crate) camera: Camera,
     pub(crate) fond: [f32; 4],
     pub(crate) selecteur_fond: bool,
@@ -714,6 +716,7 @@ pub class View3d {
             lettres_axes: true,
             grille: None,
             coupe: None,
+            coupe_visible: None,
             camera: Camera::new(),
             fond: BackgroundPreset::Black.color(),
             selecteur_fond: false,
@@ -873,6 +876,66 @@ pub class View3d {
 
     pub fn section(&self) -> Option<Plane> {
         self.coupe
+    }
+
+    /// Dessiner le plan de coupe (`set_section`) dans cette couleur, `None`
+    /// (par defaut) : invisible. Le plan est limite a la boite des maillages
+    /// que la coupe touche (le polygone ou il la traverse, un peu elargi), en
+    /// aplat de cette couleur (son alpha : translucide) cerne d'un trait plein
+    /// de la meme couleur, opaque. Il n'est pas coupe lui-meme, ne se designe
+    /// pas, ne compte ni dans `bounds` ni dans la grille ; ce qui est devant
+    /// lui le cache. Dans tous les styles de rendu, a l'ecran comme dans
+    /// `render`. Rien sans coupe, ou si le plan passe a cote de la boite.
+    pub fn set_section_visible(&mut self, color: Option<[f32; 4]>) {
+        self.coupe_visible = color;
+    }
+
+    pub fn section_visible(&self) -> Option<[f32; 4]> {
+        self.coupe_visible
+    }
+
+    /// Le polygone du plan de coupe dessine : ou le plan traverse la boite
+    /// des maillages coupes, elargie de 2 % de sa diagonale (le trait ne
+    /// colle pas aux faces), sommets dans l'ordre autour du centre. `None`
+    /// sans coupe, sans boite ou si le plan passe a cote.
+    pub(crate) fn polygone_de_coupe(&self) -> Option<Vec<Vec3>> {
+        let plan = self.coupe?;
+        let n = Vec3::from(plan.normal).normalize_or_zero();
+        if n == Vec3::ZERO {
+            return None;
+        }
+        let (a, b) = self.boite_de(|i| !i.ignore_section)?;
+        let marge = Vec3::splat((b - a).length().max(1e-3) * 0.02);
+        let (a, b) = (a - marge, b + marge);
+        let coin = |k: usize| Vec3::new(if k & 1 == 0 { a.x } else { b.x }, if k & 2 == 0 { a.y } else { b.y }, if k & 4 == 0 { a.z } else { b.z });
+        let o = Vec3::from(plan.point);
+        let mut points: Vec<Vec3> = vec![];
+        // Les 12 aretes : les paires de coins qui different d'un seul axe.
+        for i in 0..8usize {
+            for axe in [1usize, 2, 4] {
+                let j = i | axe;
+                if j == i {
+                    continue;
+                }
+                let (p, q) = (coin(i), coin(j));
+                let (dp, dq) = ((p - o).dot(n), (q - o).dot(n));
+                if (dp <= 0.0) != (dq <= 0.0) {
+                    points.push(p + (q - p) * (dp / (dp - dq)));
+                }
+            }
+        }
+        if points.len() < 3 {
+            return None;
+        }
+        let centre = points.iter().copied().sum::<Vec3>() / points.len() as f32;
+        let u = n.any_orthonormal_vector();
+        let v = n.cross(u);
+        points.sort_by(|p, q| {
+            let angle = |r: &Vec3| (*r - centre).dot(v).atan2((*r - centre).dot(u));
+            angle(p).total_cmp(&angle(q))
+        });
+        points.dedup_by(|p, q| p.distance(*q) < 1e-6);
+        (points.len() >= 3).then_some(points)
     }
 
     pub fn camera(&self) -> Camera {
@@ -4410,5 +4473,87 @@ mod tests {
                 b.save_png(d.join(format!("banc_rt_{}.png", lourde as u8))).unwrap();
             }
         }
+    }
+
+    /// Le polygone du plan de coupe dessine : la ou le plan traverse la boite
+    /// des maillages coupes (elargie de 2 %), dans l'ordre ; rien a cote.
+    #[test]
+    fn polygone_du_plan_de_coupe() {
+        let mut v = View3d::new();
+        assert!(v.polygone_de_coupe().is_none(), "sans coupe");
+        v.add_mesh(cube());
+        // Un repere hors coupe loin du cube ne compte pas.
+        let loin = v.add_mesh(cube());
+        v.set_instance(loin, Instance { transform: Mat4::from_translation(Vec3::new(50.0, 0.0, 0.0)).to_cols_array_2d(), ignore_section: true, ..Default::default() });
+        let m = 1.0 + 0.02 * (2.0 * 3f32.sqrt());
+        v.set_section(Some(Plane { point: [0.0, 0.0, 0.5], normal: [0.0, 0.0, 1.0], cap_color: None }));
+        let p = v.polygone_de_coupe().expect("un carre");
+        assert_eq!(p.len(), 4, "{p:?}");
+        for q in &p {
+            assert!((q.z - 0.5).abs() < 1e-5 && (q.x.abs() - m).abs() < 1e-4 && (q.y.abs() - m).abs() < 1e-4, "{q:?}");
+        }
+        // Les sommets se suivent : deux voisins different d'une seule coordonnee.
+        for k in 0..4 {
+            let (a, b) = (p[k], p[(k + 1) % 4]);
+            assert!((a.x - b.x).abs() < 1e-4 || (a.y - b.y).abs() < 1e-4, "{p:?}");
+        }
+        // En travers de la diagonale : un hexagone.
+        v.set_section(Some(Plane { point: [0.0; 3], normal: [1.0, 1.0, 1.0], cap_color: None }));
+        assert_eq!(v.polygone_de_coupe().map(|p| p.len()), Some(6));
+        // A cote de la boite : rien.
+        v.set_section(Some(Plane { point: [0.0, 0.0, 3.0], normal: [0.0, 0.0, 1.0], cap_color: None }));
+        assert!(v.polygone_de_coupe().is_none());
+    }
+
+    /// Le plan de coupe dessine (`set_section_visible`), perpendiculaire a la
+    /// camera comme dans Bool3D : un voile de sa couleur sur la coupe, dans
+    /// tous les styles ; rien ailleurs ; bounds ne change pas ; un maillage
+    /// hors coupe devant lui le cache.
+    #[test]
+    fn plan_de_coupe_visible() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        v.set_instance(bloc, Instance { color: [0.85, 0.15, 0.1, 1.0], ..Default::default() });
+        v.show_axes(false);
+        v.show_grid(None);
+        v.set_background([0.1, 0.1, 0.1, 1.0]);
+        v.set_view(StdView::Iso);
+        let vers_l_oeil = -v.camera.avant();
+        v.set_section(Some(Plane { point: [0.0; 3], normal: vers_l_oeil.into(), cap_color: None }));
+        if v.render(64, 48, None).is_err() {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        }
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let (l, h) = (320u32, 240u32);
+        let bornes = v.bounds();
+        let froid = |p: [u8; 4]| p[1] as i32 + p[2] as i32 - 2 * p[0] as i32;
+        for style in [RenderStyle::Shaded, RenderStyle::Shadowed, RenderStyle::Sketch, RenderStyle::RayTraced] {
+            v.set_render_style(style);
+            let rendre = |v: &View3d| v.render_with_samples(l, h, None, 16).unwrap();
+            v.set_section_visible(None);
+            let sans = rendre(&v);
+            sans.save_png(dossier.join(format!("plan_de_coupe_{style:?}_sans.png"))).unwrap();
+            v.set_section_visible(Some([0.0, 0.8, 1.0, 0.4]));
+            assert_eq!(v.section_visible(), Some([0.0, 0.8, 1.0, 0.4]));
+            let avec = rendre(&v);
+            avec.save_png(dossier.join(format!("plan_de_coupe_{style:?}.png"))).unwrap();
+            assert_eq!(v.bounds(), bornes, "{style:?} : hors de bounds");
+            let (a, b) = (sans.pixel(l / 2, h / 2), avec.pixel(l / 2, h / 2));
+            assert!(froid(b) > froid(a) + 40, "{style:?} : le voile bleu-vert au centre : {a:?} -> {b:?}");
+            assert_eq!(sans.pixel(2, 2), avec.pixel(2, 2), "{style:?} : le coin ne change pas");
+            let changes = (0..h).flat_map(|y| (0..l).map(move |x| (x, y))).filter(|&(x, y)| sans.pixel(x, y) != avec.pixel(x, y)).count();
+            assert!(changes > 2000 && changes < (l * h) as usize / 2, "{style:?} : {changes} pixels changent");
+        }
+        // Devant le plan, un petit cube hors coupe le cache.
+        v.set_render_style(RenderStyle::Shaded);
+        let devant = v.add_mesh(cube());
+        let pose = Mat4::from_translation(vers_l_oeil * 1.5) * Mat4::from_scale(Vec3::splat(0.25));
+        v.set_instance(devant, Instance { transform: pose.to_cols_array_2d(), color: [0.9, 0.9, 0.2, 1.0], ignore_section: true, ..Default::default() });
+        v.set_section_visible(None);
+        let sans = v.render(l, h, None).unwrap();
+        v.set_section_visible(Some([0.0, 0.8, 1.0, 0.4]));
+        let avec = v.render(l, h, None).unwrap();
+        assert_eq!(sans.pixel(l / 2, h / 2), avec.pixel(l / 2, h / 2), "le cube devant cache le plan");
     }
 }
