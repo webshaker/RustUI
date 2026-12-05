@@ -53,18 +53,19 @@ pub class Tabs<'a> {
                 Radius { top_left: autre, top_right: autre, bottom_right: barre, bottom_left: barre }
             }
         };
-        // Un cadre de trois cotes : un fond de la couleur du trait, et le
-        // contenu en retrait d'un pixel. Ouvert du cote ou feuille et onglets
-        // se touchent : du cote de la barre pour la feuille (`onglet` faux), du
-        // cote de la feuille pour un onglet.
-        let cadre = move |interieur: Element<'a, Msg>, onglet: bool, rayon: Radius| -> Element<'a, Msg> {
-            let ouvert_en_haut = haut != onglet;
+        // Un cadre : un fond de la couleur du trait, et le contenu en retrait
+        // d'un pixel a gauche, a droite, et en haut et en bas selon `ferme`
+        // (haut, bas). La feuille est ouverte du cote de la barre, l'onglet
+        // actif du cote de la feuille ; un onglet inactif est ferme partout :
+        // son cote feuille est le bord de la feuille, qui passe devant lui.
+        let cadre = move |interieur: Element<'a, Msg>, ferme: (bool, bool), rayon: Radius| -> Element<'a, Msg> {
+            let px = |b: bool| if b { 1.0 } else { 0.0 };
             container(interieur)
-                .padding(Padding { top: if ouvert_en_haut { 0.0 } else { 1.0 }, bottom: if ouvert_en_haut { 1.0 } else { 0.0 }, left: 1.0, right: 1.0 })
+                .padding(Padding { top: px(ferme.0), bottom: px(ferme.1), left: 1.0, right: 1.0 })
                 .style(move |_| container::Style { background: Some(TRAIT.into()), border: Border { radius: rayon, ..Default::default() }, ..Default::default() })
                 .into()
         };
-        // Le bord de la feuille devant les onglets ranges derriere.
+        // Un bout du bord de la feuille, entre les onglets.
         let trait_ = |largeur: Length| -> Element<'a, Msg> {
             container(Space::new().width(largeur).height(1)).style(|_| container::Style { background: Some(TRAIT.into()), ..Default::default() }).into()
         };
@@ -75,7 +76,7 @@ pub class Tabs<'a> {
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| container::Style { background: Some(FEUILLE.into()), border: Border { radius: coins(false, 3.0), ..Default::default() }, ..Default::default() });
-        let feuille = container(cadre(interieur.into(), false, coins(false, 4.0))).width(Length::Fill).height(Length::Fill);
+        let feuille = container(cadre(interieur.into(), (!haut, haut), coins(false, 4.0))).width(Length::Fill).height(Length::Fill);
         let mut barre = row![].width(Length::Fill).align_y(if haut { Alignment::End } else { Alignment::Start });
         let mut premier = true;
         for b in self.onglets {
@@ -86,7 +87,7 @@ pub class Tabs<'a> {
                 let titre = container(text(b.label).size(13).line_height(HAUTEUR_TITRE).color(Color::WHITE))
                     .padding([6, 16])
                     .style(move |_| container::Style { background: Some(FEUILLE.into()), border: Border { radius: coins(true, 3.0), ..Default::default() }, ..Default::default() });
-                barre = barre.push(cadre(titre.into(), true, coins(true, 4.0)));
+                barre = barre.push(cadre(titre.into(), (haut, !haut), coins(true, 4.0)));
                 continue;
             }
             let actif = b.msg.is_some();
@@ -102,8 +103,7 @@ pub class Tabs<'a> {
             if let Some(m) = b.msg {
                 bouton = bouton.on_press(m);
             }
-            let onglet = cadre(bouton.into(), true, coins(true, 4.0));
-            barre = barre.push(if haut { column![onglet, trait_(Length::Fill)] } else { column![trait_(Length::Fill), onglet] }.width(Length::Shrink));
+            barre = barre.push(cadre(bouton.into(), (true, true), coins(true, 4.0)));
         }
         barre = barre.push(trait_(Length::Fill));
         let tout = match self.position {
