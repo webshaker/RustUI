@@ -35,11 +35,11 @@ pub(crate) const MARGE_PANNEAU: u16 = 10;
 const ZEBRE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.03);
 const FOND_GROUPE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.09);
 const FOND_TOTAL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
-/// `plain_rows` : les lignes de donnees unies, tres sombres ; les totaux sur
-/// un gris net, les groupes entre les deux.
-const FOND_UNI: Color = Color::from_rgb(0.055, 0.055, 0.06);
-const FOND_TOTAL_UNI: Color = Color::from_rgb(0.25, 0.25, 0.27);
-const FOND_GROUPE_UNI: Color = Color::from_rgb(0.16, 0.16, 0.175);
+/// `plain_rows` : les lignes de donnees sur le fond du panneau (elles s'y
+/// fondent) ; les groupes et, plus clairs encore, les totaux ressortent.
+pub(crate) const FOND_UNI: Color = PANEL_BG;
+pub(crate) const FOND_GROUPE_UNI: Color = Color::from_rgb(0.2, 0.2, 0.215);
+pub(crate) const FOND_TOTAL_UNI: Color = Color::from_rgb(0.29, 0.29, 0.31);
 
 /// Une ligne du tableau.
 #[derive(Debug, Clone)]
@@ -69,9 +69,9 @@ pub class Table {
         }
     }
 
-    /// Les lignes de donnees toutes sur le meme fond tres sombre (sans
-    /// zebrure), les totaux sur un gris net, les groupes entre les deux : un
-    /// total ressort de ses lignes. La ligne choisie et le survol restent
+    /// Les lignes de donnees toutes sur le fond du panneau (sans zebrure),
+    /// les groupes sur un gris plus clair et les totaux plus clairs encore :
+    /// un total ressort de ses lignes. La ligne choisie et le survol restent
     /// visibles. Sans cet appel, le tableau est zebre.
     pub fn plain_rows(&mut self) -> &mut Self {
         self.uni = true;
@@ -512,7 +512,7 @@ mod tests {
         }
     }
 
-    /// `plain_rows` : les lignes de donnees unies et tres sombres, le total
+    /// `plain_rows` : les lignes de donnees unies sur le fond du panneau, le total
     /// sur un gris net, la ligne choisie visible ; sans lui, la zebrure.
     #[test]
     fn lignes_unies_et_totaux_contrastes() {
@@ -542,7 +542,7 @@ mod tests {
         };
         let octet = |c: Color| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
         let proche = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= 2);
-        // Unies : les deux premieres lignes au meme fond tres sombre.
+        // Unies : les deux premieres lignes au fond du panneau.
         assert!(proche(fond(true, 60), octet(FOND_UNI)) && proche(fond(true, 84), octet(FOND_UNI)), "{:?} {:?}", fond(true, 60), fond(true, 84));
         assert!(proche(fond(true, 156), octet(FOND_TOTAL_UNI)), "le total : {:?}", fond(true, 156));
         assert!(fond(true, 156)[0] >= fond(true, 60)[0] + 40, "le total ressort");
