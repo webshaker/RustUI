@@ -18,7 +18,7 @@ import { TableColumn, Largeur } from "./TableColumn.rsc";
 import { TableCell, Contenu } from "./TableCell.rsc";
 import { TableRow } from "./TableRow.rsc";
 import { TexteCoupe } from "./TexteCoupe.rsc";
-import { LigneTableau } from "./LigneTableau.rsc";
+import { LigneTableau, ActionsDesLignes } from "./LigneTableau.rsc";
 import { LargeurPartagee } from "./LargeurPartagee.rsc";
 
 /// Hauteur d'une ligne, en pixels.
@@ -144,33 +144,35 @@ pub class Table {
         row(cellules).push(Space::new().width(BARRE)).width(Length::Fill).into()
     }
 
-    /// Le tableau ; `action` : l'action du clic gauche (`Msg::Event`, rang et
-    /// touches) ; `droit` : celle du clic droit, une fois demandee.
-    pub(crate) fn view<'a>(self, colonnes: &[TableColumn], action: usize, droit: Rc<Cell<Option<usize>>>) -> Element<'a, Msg> {
+    /// Le tableau ; `clics` : les actions des lignes de donnees et des totaux
+    /// (`Msg::Event`, rang et touches), lues au moment du clic.
+    pub(crate) fn view<'a>(self, colonnes: &[TableColumn], clics: &ActionsDesLignes) -> Element<'a, Msg> {
         let titres = colonnes.iter().map(|c| {
             let t: Element<'a, Msg> = TexteCoupe::new(&c.titre, 12, TEXT_SECONDARY, None, None, Rc::default()).align(c.align).into();
             container(t).width(Self::longueur(c)).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_y(Vertical::Center).into()
         });
-        let entete = LigneTableau::new(Self::rangee(titres.collect()), MENU_BG, None);
+        let entete = LigneTableau::new(Self::rangee(titres.collect()), MENU_BG);
 
-        let mut rang = 0;
+        let (mut rang, mut total) = (0, 0);
         let lignes = self.lignes.into_iter().map(|l| -> Element<'a, Msg> {
             match l {
                 Ligne::Donnee(r) => {
                     let fond = if r.choisie { SELECTION } else if rang % 2 == 1 { ZEBRE } else { Color::TRANSPARENT };
                     let cellules = colonnes.iter().enumerate().map(|(i, col)| Self::cellule(r.cellules.get(i), col, false)).collect();
-                    let e = LigneTableau::new(Self::rangee(cellules), fond, Some((action, rang))).clic_droit(droit.clone()).into();
+                    let e = LigneTableau::new(Self::rangee(cellules), fond).clics(rang, &clics.donnees).into();
                     rang += 1;
                     e
                 }
                 Ligne::Total(r) => {
                     let cellules = colonnes.iter().enumerate().map(|(i, col)| Self::cellule(r.cellules.get(i), col, true)).collect();
-                    LigneTableau::new(Self::rangee(cellules), FOND_TOTAL, None).into()
+                    let e = LigneTableau::new(Self::rangee(cellules), FOND_TOTAL).clics(total, &clics.totaux).into();
+                    total += 1;
+                    e
                 }
                 Ligne::Groupe(t) => {
                     let texte: Element<'a, Msg> = TexteCoupe::new(&t, 12, TEXT, Self::police(true), None, Rc::default()).into();
                     let ligne = container(texte).width(Length::Fill).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_y(Vertical::Center);
-                    LigneTableau::new(Self::rangee(vec![ligne.into()]), FOND_GROUPE, None).into()
+                    LigneTableau::new(Self::rangee(vec![ligne.into()]), FOND_GROUPE).into()
                 }
             }
         });
@@ -236,7 +238,7 @@ mod tests {
     fn colonnes_alignees_et_defilement_de_cote() {
         let renderer = crate::testing::capture::moteur();
         for (largeur, attendue) in [(300u32, 430.0f32), (700, 700.0)] {
-            let mut e = tableau().view(&colonnes(), 0, Rc::default());
+            let mut e = tableau().view(&colonnes(), &ActionsDesLignes::default());
             let (_, racine) = crate::testing::capture::disposer(&mut e, &renderer, largeur, 400);
             let racine = Layout::new(&racine);
             assert_eq!(racine.bounds().width, largeur as f32);
@@ -292,9 +294,10 @@ mod tests {
         let actions = RefCell::new(vec![]);
         let mut p: Panel<'_, Vec<(&str, usize, bool)>> = Panel::new(&actions, false);
         let clics = p.add_table(&colonnes(), |d: &mut Vec<(&str, usize, bool)>, k, m| d.push(("gauche", k, m.control())), |t| *t = tableau());
-        assert_eq!(clics.droit.get(), None, "pas de clic droit tant qu'il n'est pas demande");
+        assert_eq!(clics.lignes.donnees[1].get(), None, "pas de clic droit tant qu'il n'est pas demande");
+        assert_eq!(clics.lignes.donnees[0].get(), Some(0), "le clic gauche, toujours");
         clics.on_right_click(|d, k, m| d.push(("droit", k, m.control())));
-        let droit = clics.droit.get().expect("l'action du clic droit");
+        let droit = clics.lignes.donnees[1].get().expect("l'action du clic droit");
         assert_ne!(droit, 0);
         let mut d = vec![];
         if let Action::Event(f) = &actions.borrow()[droit] {
@@ -314,8 +317,10 @@ mod tests {
         use iced::{Event, Point, Size, mouse};
         let renderer = crate::testing::capture::moteur();
         let vue = Rectangle::with_size(Size::new(500.0, 400.0));
-        let droit = Rc::new(Cell::new(None));
-        let mut e = tableau().view(&colonnes(), 7, droit.clone());
+        let clics = ActionsDesLignes::default();
+        clics.donnees[0].set(Some(7));
+        let droit = clics.donnees[1].clone();
+        let mut e = tableau().view(&colonnes(), &clics);
         let mut t = Tree::new(&e);
         let n = e.as_widget_mut().layout(&mut t, &renderer, &iced::advanced::layout::Limits::new(Size::ZERO, vue.size()));
         // En-tete (0 a 24), groupe (24 a 48), puis les lignes 0 (48 a 72), 1, 2...
@@ -342,11 +347,79 @@ mod tests {
         assert_eq!(cliquer(mouse::Button::Middle, 108.0), (vec![], false));
     }
 
+    /// Les totaux : inertes tant qu'aucune action n'est posee (aucun clic
+    /// pris) ; avec `on_total_click` / `on_total_right_click`, leur rang parmi
+    /// les totaux seuls va a leur action. Les lignes de donnees gardent les
+    /// leurs.
+    #[test]
+    fn clics_sur_les_totaux() {
+        use iced::advanced::widget::Tree;
+        use iced::advanced::{Shell, clipboard};
+        use iced::{Event, Point, Size, mouse};
+        let actions = RefCell::new(vec![]);
+        let mut p: Panel<'_, Vec<(&str, usize, bool)>> = Panel::new(&actions, false);
+        let plateaux = |t: &mut Table| {
+            t.group("ASA");
+            t.row(|r| { r.text("a"); });
+            t.row(|r| { r.text("b"); });
+            t.total(|r| { r.text("plateau 1"); });
+            t.group("PLA");
+            t.row(|r| { r.text("c"); });
+            t.total(|r| { r.text("plateau 2"); });
+        };
+        let clics = p.add_table(&colonnes(), |d: &mut Vec<(&str, usize, bool)>, k, m| d.push(("ligne", k, m.control())), plateaux);
+        assert_eq!(clics.lignes.totaux.clone().map(|c| c.get()), [None, None], "inertes par defaut");
+        clics.on_total_click(|d, k, m| d.push(("total", k, m.control()))).on_total_right_click(|d, k, m| d.push(("total droit", k, m.control())));
+        let [gauche, droit] = clics.lignes.totaux.clone().map(|c| c.get().expect("posee"));
+        let mut d = vec![];
+        for (a, k) in [(gauche, 1usize), (droit, 0)] {
+            if let Action::Event(f) = &actions.borrow()[a] {
+                f(&mut d, &Payload(std::sync::Arc::new((k, Modifiers::empty()))));
+            }
+        }
+        assert_eq!(d, [("total", 1, false), ("total droit", 0, false)]);
+
+        // De vrais clics : en-tete 0-24, groupe 24-48, a 48-72, b 72-96,
+        // total 1 96-120, groupe 120-144, c 144-168, total 2 168-192.
+        let renderer = crate::testing::capture::moteur();
+        let vue = Rectangle::with_size(Size::new(500.0, 400.0));
+        let lignes = ActionsDesLignes::default();
+        lignes.donnees[0].set(Some(3));
+        let mut t = Table::default();
+        plateaux(&mut t);
+        let mut e = t.view(&colonnes(), &lignes);
+        let mut arbre = Tree::new(&e);
+        let n = e.as_widget_mut().layout(&mut arbre, &renderer, &iced::advanced::layout::Limits::new(Size::ZERO, vue.size()));
+        let mut cliquer = |bouton: mouse::Button, y: f32| -> (Vec<(usize, usize)>, bool) {
+            let mut messages = vec![];
+            let mut shell = Shell::new(&mut messages);
+            let souris = mouse::Cursor::Available(Point::new(150.0, y));
+            e.as_widget_mut().update(&mut arbre, &Event::Mouse(mouse::Event::ButtonPressed(bouton)), Layout::new(&n), souris, &renderer, &mut clipboard::Null, &mut shell, &vue);
+            let pris = shell.is_event_captured();
+            let lus = messages
+                .into_iter()
+                .map(|m| match m {
+                    Msg::Event(a, p) => (a, p.0.downcast_ref::<(usize, Modifiers)>().expect("rang et touches").0),
+                    m => panic!("{m:?}"),
+                })
+                .collect();
+            (lus, pris)
+        };
+        assert_eq!(cliquer(mouse::Button::Left, 108.0), (vec![], false), "total inerte");
+        assert_eq!(cliquer(mouse::Button::Left, 156.0), (vec![(3, 2)], true), "la ligne c : rang 2 sans groupes ni totaux");
+        lignes.totaux[0].set(Some(5));
+        assert_eq!(cliquer(mouse::Button::Left, 180.0), (vec![(5, 1)], true), "le second total");
+        assert_eq!(cliquer(mouse::Button::Right, 108.0), (vec![], false), "pas de clic droit sur les totaux");
+        lignes.totaux[1].set(Some(6));
+        assert_eq!(cliquer(mouse::Button::Right, 108.0), (vec![(6, 0)], true));
+        assert_eq!(cliquer(mouse::Button::Left, 132.0), (vec![], false), "groupe : rien");
+    }
+
     /// RUSTUI_CAPTURE=dossier : le tableau en PNG, pour le regarder.
     #[test]
     fn capture_du_tableau() {
         if let Some(dossier) = std::env::var_os("RUSTUI_CAPTURE") {
-            let mut e: Element<'_, Msg> = container(tableau().view(&colonnes(), 0, Rc::default())).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
+            let mut e: Element<'_, Msg> = container(tableau().view(&colonnes(), &ActionsDesLignes::default())).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
             crate::testing::capture_png(&mut e, 500, 300, &std::path::PathBuf::from(dossier).join("tableau.png"));
         }
     }

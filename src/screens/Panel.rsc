@@ -438,8 +438,10 @@ pub class Panel<'a, D> {
     /// ```
     ///
     /// Rend `TableClicks` : `.on_right_click(action)` pour le clic droit sur
-    /// une ligne de donnees (meme rang, memes touches). Sans lui, le tableau
-    /// ne prend pas le clic droit.
+    /// une ligne de donnees (meme rang, memes touches) ; sans lui, le tableau
+    /// ne prend pas le clic droit. `.on_total_click(action)` et
+    /// `.on_total_right_click(action)` : les clics sur les totaux, avec leur
+    /// rang parmi les totaux ; sans eux, les totaux restent inertes.
     pub fn add_table(&mut self, columns: &[TableColumn], on_click: impl Fn(&mut D, usize, iced::keyboard::Modifiers) + 'static, fill: impl FnOnce(&mut Table)) -> TableClicks<'a, D> {
         let i = enregistrer(
             self.actions,
@@ -449,10 +451,11 @@ pub class Panel<'a, D> {
                 }
             })),
         );
-        let clics = TableClicks { actions: self.actions, droit: std::rc::Rc::default() };
+        let clics = TableClicks { actions: self.actions, lignes: Default::default() };
+        clics.lignes.donnees[0].set(Some(i));
         let mut t = Table::default();
         fill(&mut t);
-        self.items.push(Item::Element(t.view(columns, i, clics.droit.clone())));
+        self.items.push(Item::Element(t.view(columns, &clics.lignes)));
         clics
     }
 

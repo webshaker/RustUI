@@ -1,7 +1,7 @@
 //! `LigneTableau` : une ligne d'un tableau : son fond (zebre, choisie,
 //! groupe, en-tete), un trait fin dessous, et le clic (avec les touches
-//! tenues : Ctrl+clic) quand elle est cliquable : le gauche toujours, le
-//! droit s'il est demande (`clic_droit`), chacun a son action.
+//! tenues : Ctrl+clic) quand elle est cliquable : le gauche et le droit,
+//! chacun a son action s'il est demande (`clics`).
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -21,6 +21,17 @@ const TRAIT: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.07);
 /// Le voile d'une ligne cliquable survolee.
 const SURVOL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.07);
 
+/// Le numero d'une action (`Msg::Event`), lu au moment du clic.
+pub(crate) type ActionLue = Rc<Cell<Option<usize>>>;
+
+/// Les actions des lignes d'un tableau : [gauche, droit] pour les lignes de
+/// donnees et pour les totaux.
+#[derive(Clone, Default)]
+pub(crate) struct ActionsDesLignes {
+    pub(crate) donnees: [ActionLue; 2],
+    pub(crate) totaux: [ActionLue; 2],
+}
+
 #[derive(Default)]
 struct Etat {
     touches: Modifiers,
@@ -30,20 +41,31 @@ struct Etat {
 pub(crate) class LigneTableau<'a> {
     contenu: Element<'a, Msg>,
     fond: Color,
-    /// L'action (`Msg::Event`) et le rang de la ligne, si elle est cliquable.
-    clic: Option<(usize, usize)>,
-    /// L'action du clic droit, lue au moment du clic (elle peut etre posee
-    /// apres la construction de la ligne) ; sans elle, le clic droit passe.
-    droit: Rc<Cell<Option<usize>>>,
+    /// Le rang de la ligne, si elle peut etre cliquee.
+    rang: Option<usize>,
+    /// Les actions (`Msg::Event` : rang et touches) du clic gauche et du clic
+    /// droit, lues au moment du clic (posees apres la construction de la
+    /// ligne) ; sans action, le clic passe. Ni l'une ni l'autre : la ligne est
+    /// inerte, sans survol.
+    gauche: ActionLue,
+    droit: ActionLue,
 
-    pub(crate) fn new(contenu: impl Into<Element<'a, Msg>>, fond: Color, clic: Option<(usize, usize)>) -> Self {
-        LigneTableau { contenu: contenu.into(), fond, clic, droit: Rc::default() }
+    /// Une ligne inerte (en-tete, groupe, total sans action).
+    pub(crate) fn new(contenu: impl Into<Element<'a, Msg>>, fond: Color) -> Self {
+        LigneTableau { contenu: contenu.into(), fond, rang: None, gauche: Rc::default(), droit: Rc::default() }
     }
 
-    /// Le clic droit (sur une ligne cliquable) : l'action lue dans `droit`.
-    pub(crate) fn clic_droit(mut self, droit: Rc<Cell<Option<usize>>>) -> Self {
-        self.droit = droit;
+    /// Les clics de la ligne `rang` : ses actions [gauche, droit].
+    pub(crate) fn clics(mut self, rang: usize, actions: &[ActionLue; 2]) -> Self {
+        self.rang = Some(rang);
+        self.gauche = actions[0].clone();
+        self.droit = actions[1].clone();
         self
+    }
+
+    /// Cliquable : un rang et au moins une action.
+    fn cliquable(&self) -> bool {
+        self.rang.is_some() && (self.gauche.get().is_some() || self.droit.get().is_some())
     }
 
     impl Widget<Msg, Theme, Renderer> {
@@ -91,15 +113,16 @@ pub(crate) class LigneTableau<'a> {
                 return;
             }
             let etat = tree.state.downcast_mut::<Etat>();
-            let dessus = self.clic.is_some() && cursor.is_over(layout.bounds());
+            let dessus = self.cliquable() && cursor.is_over(layout.bounds());
             match event {
                 Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => etat.touches = *m,
                 Event::Mouse(mouse::Event::ButtonPressed(bouton)) if dessus => {
-                    let action = match (bouton, self.clic) {
-                        (mouse::Button::Left, Some((gauche, rang))) => Some((gauche, rang)),
-                        (mouse::Button::Right, Some((_, rang))) => self.droit.get().map(|droit| (droit, rang)),
+                    let action = match bouton {
+                        mouse::Button::Left => self.gauche.get(),
+                        mouse::Button::Right => self.droit.get(),
                         _ => None,
                     };
+                    let action = action.zip(self.rang);
                     if let Some((action, rang)) = action {
                         shell.publish(Msg::Event(action, Payload(Arc::new((rang, etat.touches)))));
                         shell.capture_event();
@@ -118,7 +141,7 @@ pub(crate) class LigneTableau<'a> {
             if self.fond.a > 0.0 {
                 renderer.fill_quad(renderer::Quad { bounds: b, ..Default::default() }, self.fond);
             }
-            if self.clic.is_some() && cursor.is_over(b) {
+            if self.cliquable() && cursor.is_over(b) {
                 renderer.fill_quad(renderer::Quad { bounds: b, ..Default::default() }, SURVOL);
             }
             renderer.fill_quad(renderer::Quad { bounds: Rectangle { y: b.y + b.height - 1.0, height: 1.0, ..b }, ..Default::default() }, TRAIT);
@@ -126,7 +149,7 @@ pub(crate) class LigneTableau<'a> {
         }
 
         fn mouse_interaction(&self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer) -> mouse::Interaction {
-            if self.clic.is_some() && cursor.is_over(layout.bounds()) {
+            if self.cliquable() && cursor.is_over(layout.bounds()) {
                 return mouse::Interaction::Pointer;
             }
             self.contenu.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
