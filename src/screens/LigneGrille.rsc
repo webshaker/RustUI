@@ -16,8 +16,7 @@ use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Them
 
 import { Msg, Payload } from "./Panel.rsc";
 import { Largeur } from "./TableColumn.rsc";
-import { BARRE, HAUTEUR_LIGNE } from "./Table.rsc";
-import { GridButton } from "./Grid.rsc";
+import { BARRE, HAUTEUR_LIGNE, GridButton } from "./Grid.rsc";
 
 /// Le trait fin sous chaque ligne.
 const TRAIT: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.07);

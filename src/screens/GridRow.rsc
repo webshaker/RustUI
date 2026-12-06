@@ -1,7 +1,9 @@
 //! `GridRow` : une ligne d'une grille (`Panel::add_grid`) : ses cellules, de
 //! gauche a droite (une cellule peut couvrir plusieurs colonnes :
 //! `TableCell::span`, `span_rest`), sa cle (une ligne avec une cle est
-//! cliquable), son style, son fond, son encre.
+//! cliquable), son style, son fond, son texte (couleur, gras, italique,
+//! souligne, barre, taille). Une cellule peut regler les siens
+//! (`TableCell`) : ils l'emportent sur ceux de sa ligne.
 
 use iced::Color;
 
@@ -15,11 +17,15 @@ pub class GridRow<K> {
     pub(crate) style: RowStyle,
     pub(crate) fond: Option<Color>,
     pub(crate) gras: bool,
+    pub(crate) italique: bool,
+    pub(crate) souligne: bool,
+    pub(crate) barre: bool,
+    pub(crate) taille: Option<u16>,
     pub(crate) encre: Option<Color>,
     pub(crate) choisie: bool,
 
     pub(crate) fn new() -> Self {
-        GridRow { cellules: vec![], cle: None, style: RowStyle::Normal, fond: None, gras: false, encre: None, choisie: false }
+        GridRow { cellules: vec![], cle: None, style: RowStyle::Normal, fond: None, gras: false, italique: false, souligne: false, barre: false, taille: None, encre: None, choisie: false }
     }
 
     fn pousser(&mut self, c: Contenu) -> &mut TableCell {
@@ -71,6 +77,30 @@ pub class GridRow<K> {
     /// Toute la ligne en gras.
     pub fn bold(&mut self) -> &mut Self {
         self.gras = true;
+        self
+    }
+
+    /// Toute la ligne en italique.
+    pub fn italic(&mut self) -> &mut Self {
+        self.italique = true;
+        self
+    }
+
+    /// Toute la ligne soulignee.
+    pub fn underline(&mut self) -> &mut Self {
+        self.souligne = true;
+        self
+    }
+
+    /// Toute la ligne barree (une piece retiree...).
+    pub fn strikethrough(&mut self) -> &mut Self {
+        self.barre = true;
+        self
+    }
+
+    /// La taille du texte de la ligne, en pixels (12 par defaut ; de 8 a 16).
+    pub fn size(&mut self, pixels: u16) -> &mut Self {
+        self.taille = Some(pixels.clamp(8, 16));
         self
     }
 

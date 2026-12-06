@@ -24,10 +24,8 @@ use crate::tree::{Expanded, Node};
 import { Button, CheckBox, Input, Text } from "./items.rsc";
 import { Mesure } from "./Mesure.rsc";
 import { Tabs, TabsPosition } from "./Tabs.rsc";
-import { Table, MARGE_PANNEAU } from "./Table.rsc";
 import { TableColumn } from "./TableColumn.rsc";
-import { TableClicks } from "./TableClicks.rsc";
-import { Grid, GridClick } from "./Grid.rsc";
+import { Grid, GridClick, MARGE_PANNEAU } from "./Grid.rsc";
 import { ClicGrille } from "./LigneGrille.rsc";
 
 /// Ce qu'un element de l'ecran peut demander au moteur.
@@ -445,62 +443,6 @@ pub class Panel<'a, D> {
             })),
         );
         self.items.push(Item::Element(g.view(columns, i)));
-    }
-
-    /// Un tableau en lecture, dans toute la place qui reste : `columns` le
-    /// titre, la largeur et l'alignement de chaque colonne ; `fill` ajoute
-    /// les lignes de haut en bas (`Table::row`, `group`, `total`). En-tete
-    /// fixe, les lignes defilent dessous ; le tout defile de cote quand les
-    /// colonnes ne tiennent pas. Un clic sur une ligne de donnees appelle
-    /// `on_click` avec son rang (0 pour la premiere `row`, sans compter
-    /// groupes ni totaux) et les touches tenues (`m.control()` : Ctrl+clic),
-    /// par `Window::around_actions`, comme un bouton.
-    ///
-    /// ```ignore
-    /// let colonnes = [
-    ///     TableColumn::new("Plateau").width(56.0).right(),
-    ///     TableColumn::new("Pièce").portion(2).min_width(120.0),
-    ///     TableColumn::new("Couleur").width(56.0).center(),
-    ///     TableColumn::new("Poids").width(70.0).right(),
-    ///     TableColumn::new("Supports").width(70.0).center(),
-    /// ];
-    /// p.add_table(&colonnes, |d: &mut Doc, k, m| d.choisir_piece(k, m.control()), |t| {
-    ///     t.group("ASA Jaune — 3 plateaux — ≈ 5,68 kg");
-    ///     for (k, piece) in doc.pieces.iter().enumerate() {
-    ///         t.row(|r| {
-    ///             r.text(piece.plateau.to_string());
-    ///             r.text(&piece.nom);
-    ///             r.swatch(Color::from_rgb8(230, 190, 40));
-    ///             r.text(format!("{:.0} g", piece.poids)).color(rust_ui::ORANGE);
-    ///             r.check(piece.supports);
-    ///         })
-    ///         .selected(doc.selection.contains(&k));
-    ///     }
-    ///     t.total(|r| { r.empty(); r.text("Total"); r.empty(); r.text("5 680 g"); });
-    /// })
-    /// .on_right_click(|d: &mut Doc, k, _| d.reglages_de_piece = Some(k));
-    /// ```
-    ///
-    /// Rend `TableClicks` : `.on_right_click(action)` pour le clic droit sur
-    /// une ligne de donnees (meme rang, memes touches) ; sans lui, le tableau
-    /// ne prend pas le clic droit. `.on_total_click(action)` et
-    /// `.on_total_right_click(action)` : les clics sur les totaux, avec leur
-    /// rang parmi les totaux ; sans eux, les totaux restent inertes.
-    pub fn add_table(&mut self, columns: &[TableColumn], on_click: impl Fn(&mut D, usize, iced::keyboard::Modifiers) + 'static, fill: impl FnOnce(&mut Table)) -> TableClicks<'a, D> {
-        let i = enregistrer(
-            self.actions,
-            Action::Event(Box::new(move |d, p: &Payload| {
-                if let Some((rang, touches)) = p.0.downcast_ref::<(usize, iced::keyboard::Modifiers)>() {
-                    on_click(d, *rang, *touches);
-                }
-            })),
-        );
-        let clics = TableClicks { actions: self.actions, lignes: Default::default() };
-        clics.lignes.donnees[0].set(Some(i));
-        let mut t = Table::default();
-        fill(&mut t);
-        self.items.push(Item::Element(t.view(columns, &clics.lignes)));
-        clics
     }
 
     /// Un arbre repliable. `expanded` : les cles des noeuds ouverts ;

@@ -11,6 +11,7 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::text::{self as atext, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Widget, renderer};
+use iced::advanced::Renderer as _;
 use iced::{Color, Element, Font, Length, Pixels, Rectangle, Renderer, Size, Theme, alignment, mouse};
 
 type Paragraphe = <Renderer as atext::Renderer>::Paragraph;
@@ -31,16 +32,27 @@ pub(crate) class TexteCoupe {
     largeur: Option<f32>,
     coupe: Rc<Cell<bool>>,
     align: alignment::Horizontal,
+    /// Un trait sous le texte, a travers le texte.
+    souligne: bool,
+    barre: bool,
 
     /// Les retours a la ligne du texte deviennent des espaces.
     pub(crate) fn new(contenu: &str, taille: u16, couleur: Color, police: Option<Font>, largeur: Option<f32>, coupe: Rc<Cell<bool>>) -> Self {
         let contenu = contenu.replace("\r\n", " ").replace(['\n', '\r'], " ");
-        TexteCoupe { contenu, taille, couleur, police, largeur, coupe, align: alignment::Horizontal::Left }
+        TexteCoupe { contenu, taille, couleur, police, largeur, coupe, align: alignment::Horizontal::Left, souligne: false, barre: false }
     }
 
     /// Le texte a gauche (defaut), au milieu ou a droite de sa place.
     pub(crate) fn align(mut self, align: alignment::Horizontal) -> Self {
         self.align = align;
+        self
+    }
+
+    /// Souligne et / ou barre : un trait d'un pixel de la couleur du texte,
+    /// sur la largeur du texte montre.
+    pub(crate) fn decor(mut self, souligne: bool, barre: bool) -> Self {
+        self.souligne = souligne;
+        self.barre = barre;
         self
     }
 
@@ -123,6 +135,19 @@ pub(crate) class TexteCoupe {
                     alignment::Horizontal::Right => reste,
                 };
                 renderer.fill_paragraph(p, bornes.position() + iced::Vector::new(dx, 0.0), self.couleur, bornes);
+                // Le texte occupe le haut de sa ligne (`min_height`) : le
+                // souligne pres du bas, le barre un peu au-dessus du milieu.
+                let (l, h) = (p.min_width(), p.min_height());
+                let trait_ = |renderer: &mut Renderer, y: f32| {
+                    let r = Rectangle { x: (bornes.x + dx).round(), y: (bornes.y + y).round(), width: l.round(), height: 1.0 };
+                    renderer.fill_quad(renderer::Quad { bounds: r, ..Default::default() }, self.couleur);
+                };
+                if self.souligne {
+                    trait_(renderer, h * 0.86);
+                }
+                if self.barre {
+                    trait_(renderer, h * 0.55);
+                }
             }
         }
     }

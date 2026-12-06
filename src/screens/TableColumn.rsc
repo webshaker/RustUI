@@ -1,4 +1,4 @@
-//! `TableColumn` : une colonne d'un tableau (`Panel::add_table`) : son
+//! `TableColumn` : une colonne d'une grille (`Panel::add_grid`) : son
 //! titre, sa largeur, l'alignement de ses cellules.
 
 use iced::alignment::Horizontal;

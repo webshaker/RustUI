@@ -13,18 +13,68 @@ use std::sync::Arc;
 use iced::alignment::{Horizontal, Vertical};
 use iced::keyboard::Modifiers;
 use iced::widget::scrollable::{Direction, Scrollbar};
-use iced::widget::{column, container, scrollable};
-use iced::{Color, Element, Length};
+use iced::widget::{Space, checkbox, column, container, scrollable};
+use iced::{Border, Color, Element, Font, Length};
 
 use crate::colors::*;
 import { Msg } from "./Panel.rsc";
 import { TableColumn, Largeur } from "./TableColumn.rsc";
 import { TableCell, Contenu } from "./TableCell.rsc";
-import { Table, MARGE, HAUTEUR_LIGNE, ZEBRE, FOND_GROUPE, FOND_TOTAL, FOND_UNI, FOND_GROUPE_UNI, FOND_TOTAL_UNI } from "./Table.rsc";
 import { GridRow } from "./GridRow.rsc";
 import { LigneGrille } from "./LigneGrille.rsc";
 import { TexteCoupe } from "./TexteCoupe.rsc";
 import { LargeurPartagee } from "./LargeurPartagee.rsc";
+
+/// Hauteur d'une ligne, en pixels.
+pub(crate) const HAUTEUR_LIGNE: f32 = 24.0;
+/// Marge de chaque cote d'une cellule.
+pub(crate) const MARGE: f32 = 6.0;
+/// La place laissee a droite de chaque ligne pour la barre de defilement
+/// verticale, qui passe par-dessus : l'en-tete l'a aussi, les colonnes restent
+/// alignees.
+pub(crate) const BARRE: f32 = 10.0;
+/// La marge par defaut d'un panneau en colonne (`Panel::into_element`), de chaque cote.
+pub(crate) const MARGE_PANNEAU: u16 = 10;
+/// La taille du texte par defaut.
+const TAILLE: u16 = 12;
+
+const ZEBRE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.03);
+const FOND_GROUPE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.09);
+const FOND_TOTAL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
+/// `plain_rows` : les lignes sur le fond du panneau (elles s'y fondent) ; les
+/// titres et, plus clairs encore, les totaux ressortent.
+const FOND_UNI: Color = PANEL_BG;
+const FOND_GROUPE_UNI: Color = Color::from_rgb(0.2, 0.2, 0.215);
+const FOND_TOTAL_UNI: Color = Color::from_rgb(0.29, 0.29, 0.31);
+
+/// Le style du texte d'une cellule, une fois la cellule et sa ligne lues.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct StyleCase {
+    pub(crate) encre: Color,
+    pub(crate) fond: Option<Color>,
+    pub(crate) gras: bool,
+    pub(crate) italique: bool,
+    pub(crate) souligne: bool,
+    pub(crate) barre: bool,
+    pub(crate) taille: u16,
+}
+
+impl StyleCase {
+    /// Le style de la cellule `c` de la ligne `l` : ce que la cellule regle
+    /// l'emporte ; le reste vient de la ligne (un titre ou un total est en
+    /// gras), puis des valeurs par defaut.
+    pub(crate) fn de<K>(c: &TableCell, l: &GridRow<K>) -> StyleCase {
+        StyleCase {
+            encre: c.couleur.or(l.encre).unwrap_or(TEXT),
+            fond: c.fond,
+            gras: c.gras.unwrap_or(l.gras || l.style != RowStyle::Normal),
+            italique: c.italique.unwrap_or(l.italique),
+            souligne: c.souligne.unwrap_or(l.souligne),
+            barre: c.barre.unwrap_or(l.barre),
+            taille: c.taille.or(l.taille).unwrap_or(TAILLE),
+        }
+    }
+}
 
 /// Le bouton d'un clic dans une grille.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,15 +148,73 @@ pub class Grid<K> {
     }
 
     /// La largeur, en pixels, sous laquelle une grille de ces colonnes defile
-    /// de cote (la meme que `Table::min_width`).
+    /// de cote : les colonnes fixes, assez de place pour que chaque colonne a
+    /// parts ait son minimum, et la place de la barre de defilement verticale.
     pub fn min_width(columns: &[TableColumn]) -> f32 {
-        Table::min_width(columns)
+        let mut fixe = BARRE;
+        let mut parts = 0u32;
+        for c in columns {
+            match c.largeur {
+                Largeur::Fixe(px) => fixe += px,
+                Largeur::Part { part, .. } => parts += u32::from(part),
+            }
+        }
+        let reste = columns
+            .iter()
+            .filter_map(|c| match c.largeur {
+                Largeur::Part { part, min } => Some(min * parts as f32 / f32::from(part)),
+                Largeur::Fixe(_) => None,
+            })
+            .fold(0.0, f32::max);
+        fixe + reste
     }
 
-    /// La largeur minimale d'un panneau qui ne contient que cette grille (la
-    /// meme que `Table::min_panel_width`).
+    /// La largeur minimale d'un panneau qui ne contient que cette grille :
+    /// `min_width` et la marge du panneau de chaque cote, `padding` s'il a
+    /// `Panel::set_padding(padding)`, sinon (`None`) sa marge par defaut
+    /// (10 px). Pour un panneau en colonne qui ne defile pas (la grille
+    /// defile elle-meme).
     pub fn min_panel_width(columns: &[TableColumn], padding: Option<u16>) -> f32 {
-        Table::min_panel_width(columns, padding)
+        Self::min_width(columns) + 2.0 * f32::from(padding.unwrap_or(MARGE_PANNEAU))
+    }
+
+    /// Une case : le contenu de `c`, aligne, dans le style `s`, sur toute sa
+    /// place, a la hauteur d'une ligne.
+    pub(crate) fn case<'a>(c: &TableCell, align: Horizontal, s: StyleCase) -> Element<'a, Msg> {
+        let dedans: Element<'a, Msg> = match &c.contenu {
+            Contenu::Texte(t) => {
+                let police = (s.gras || s.italique).then_some(Font {
+                    weight: if s.gras { iced::font::Weight::Bold } else { iced::font::Weight::Normal },
+                    style: if s.italique { iced::font::Style::Italic } else { iced::font::Style::Normal },
+                    ..Font::DEFAULT
+                });
+                TexteCoupe::new(t, s.taille, s.encre, police, None, Rc::default()).align(align).decor(s.souligne, s.barre).into()
+            }
+            Contenu::Pastille(couleur) => {
+                let couleur = *couleur;
+                container(Space::new().width(12).height(12))
+                    .style(move |_| container::Style {
+                        background: Some(couleur.into()),
+                        border: Border { color: Color::from_rgba(1.0, 1.0, 1.0, 0.3), width: 1.0, radius: 6.0.into() },
+                        ..Default::default()
+                    })
+                    .into()
+            }
+            Contenu::Case(oui) => {
+                let oui = *oui;
+                checkbox(oui).size(13).style(move |theme, _| checkbox::primary(theme, checkbox::Status::Active { is_checked: oui })).into()
+            }
+            Contenu::Vide => Space::new().into(),
+        };
+        let fond = s.fond;
+        container(dedans)
+            .width(Length::Fill)
+            .height(HAUTEUR_LIGNE)
+            .padding([0.0, MARGE])
+            .align_x(align)
+            .align_y(Vertical::Center)
+            .style(move |_| container::Style { background: fond.map(Into::into), ..Default::default() })
+            .into()
     }
 
     /// Les cles des lignes, dans l'ordre : ce que l'action du clic relit.
@@ -175,8 +283,6 @@ pub class Grid<K> {
                     (RowStyle::Total, false) => FOND_TOTAL,
                 };
                 let fond = if choisie { SELECTION } else { l.fond.unwrap_or(fond_du_style) };
-                let gras = l.gras || l.style != RowStyle::Normal;
-                let encre = l.encre.unwrap_or(TEXT);
                 let vide = TableCell::new(Contenu::Vide);
                 let mut cellules = vec![];
                 let mut places = vec![];
@@ -184,7 +290,7 @@ pub class Grid<K> {
                     let c = c.unwrap_or(&vide);
                     // Une cellule fusionnee : a gauche, sauf alignement a elle.
                     let align = c.align.unwrap_or(if couvre > 1 { Horizontal::Left } else { colonnes[debut].align });
-                    cellules.push(Table::case(c, align, gras, encre, Length::Fill));
+                    cellules.push(Self::case(c, align, StyleCase::de(c, &l)));
                     places.push((debut, couvre));
                 }
                 LigneGrille::new(cellules, places, largeurs.clone(), fond, l.cle.is_some().then_some((action, rang))).into()
@@ -193,7 +299,7 @@ pub class Grid<K> {
         let lignes = scrollable(column(lignes).width(Length::Fill)).direction(Direction::Vertical(Scrollbar::new())).width(Length::Fill).height(Length::Fill);
         let grille = column![Element::from(entete), lignes].width(Length::Fill).height(Length::Fill);
         let largeur = Rc::new(Cell::new(0.0));
-        let de_cote = scrollable(LargeurPartagee::au_moins(grille, largeur.clone(), Table::min_width(colonnes)))
+        let de_cote = scrollable(LargeurPartagee::au_moins(grille, largeur.clone(), Self::min_width(colonnes)))
             .direction(Direction::Horizontal(Scrollbar::new().spacing(2)))
             .width(Length::Fill)
             .height(Length::Fill);
@@ -421,6 +527,92 @@ mod tests {
         }
     }
 
+    /// Le style : la cellule l'emporte sur sa ligne, la ligne sur les valeurs
+    /// par defaut ; un titre ou un total est en gras, sauf `regular`.
+    #[test]
+    fn la_cellule_l_emporte_sur_sa_ligne() {
+        let mut l: GridRow<u32> = GridRow::new();
+        l.color(ORANGE).italic().underline().size(14);
+        l.text("de la ligne");
+        l.text("a soi").color(SELECTION).bold().background(Color::BLACK).size(9);
+        let (a, b) = (StyleCase::de(&l.cellules[0], &l), StyleCase::de(&l.cellules[1], &l));
+        assert_eq!((a.encre, a.italique, a.souligne, a.barre, a.gras, a.taille, a.fond), (ORANGE, true, true, false, false, 14, None));
+        assert_eq!((b.encre, b.gras, b.italique, b.taille, b.fond), (SELECTION, true, true, 9, Some(Color::BLACK)));
+        let mut t: GridRow<u32> = GridRow::new();
+        t.style(RowStyle::Total).strikethrough();
+        t.text("total");
+        t.text("ordinaire").regular();
+        let (a, b) = (StyleCase::de(&t.cellules[0], &t), StyleCase::de(&t.cellules[1], &t));
+        assert!(a.gras && a.barre && a.taille == 12 && a.encre == TEXT);
+        assert!(!b.gras && !b.barre && !b.italique && !b.souligne, "regular : rien de la ligne");
+        // Les tailles sont tenues dans la ligne.
+        let mut r: GridRow<u32> = GridRow::new();
+        r.size(40);
+        r.text("x").size(2);
+        assert_eq!((r.taille, r.cellules[0].taille), (Some(16), Some(8)));
+    }
+
+    /// A l'image : le fond d'une cellule (meme sur la ligne choisie), le trait
+    /// du souligne et du barre, l'italique qui change le dessin.
+    #[test]
+    fn styles_a_l_image() {
+        let rendre = |fill: &dyn Fn(&mut GridRow<Cle>)| {
+            let mut g = Grid::new();
+            g.plain_rows();
+            g.row(|r| {
+                r.key(Cle::Piece(1));
+                fill(r);
+            });
+            g.select(Cle::Piece(1));
+            let mut e: Element<'_, Msg> = container(g.view(&colonnes(), 0)).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
+            crate::testing::capture::rendre(&mut e, 700, 60)
+        };
+        let px = |i: &tiny_skia::Pixmap, x: u32, y: u32| {
+            let p = i.pixel(x, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        // Ligne de donnees : 24 a 48 ; colonne Piece : 50 a 240.
+        let fond = rendre(&|r| {
+            r.text("1");
+            r.text("rouge").background(Color::from_rgb(0.6, 0.0, 0.0));
+        });
+        assert_eq!(px(&fond, 230, 30), [153, 0, 0], "le fond de la cellule, sur la ligne choisie");
+        assert_ne!(px(&fond, 30, 30), [153, 0, 0], "pas sur sa voisine");
+        // Un texte blanc, long, souligne puis barre : une rangee de pixels clairs sous et a travers le texte.
+        let rangee_claire = |i: &tiny_skia::Pixmap| (24..48).filter(|&y| (60..200).all(|x| px(i, x, y)[1] > 200)).collect::<Vec<u32>>();
+        let texte = "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMM";
+        let simple = rendre(&|r| {
+            r.empty();
+            r.text(texte).color(Color::WHITE);
+        });
+        let souligne = rendre(&|r| {
+            r.empty();
+            r.text(texte).color(Color::WHITE).underline();
+        });
+        let barre = rendre(&|r| {
+            r.empty();
+            r.text(texte).color(Color::WHITE).strikethrough();
+        });
+        assert!(rangee_claire(&simple).is_empty(), "{:?}", rangee_claire(&simple));
+        let (s, b) = (rangee_claire(&souligne), rangee_claire(&barre));
+        assert_eq!((s.len(), b.len()), (1, 1), "un trait d'un pixel : {s:?} {b:?}");
+        assert!(s[0] > b[0], "le souligne sous le barre : {s:?} {b:?}");
+        // L'italique et la taille changent le dessin.
+        let droit = rendre(&|r| {
+            r.empty();
+            r.text("Abc def").color(Color::WHITE);
+        });
+        for (nom, autre) in [("italique", rendre(&|r| {
+            r.empty();
+            r.text("Abc def").color(Color::WHITE).italic();
+        })), ("taille", rendre(&|r| {
+            r.empty();
+            r.text("Abc def").color(Color::WHITE).size(16);
+        }))] {
+            assert_ne!(droit.data(), autre.data(), "{nom}");
+        }
+    }
+
     /// RUSTUI_CAPTURE=dossier : la grille en PNG, zebree et unie.
     #[test]
     fn capture_de_la_grille() {
@@ -435,6 +627,15 @@ mod tests {
                 let mut e: Element<'_, Msg> = container(g.view(&colonnes(), 0)).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
                 crate::testing::capture_png(&mut e, 520, 170, &std::path::PathBuf::from(&dossier).join(if uni { "grille_unie.png" } else { "grille.png" }));
             }
+            // Les styles : italique, souligne, barre, taille, fonds de cellule.
+            let mut g: Grid<Cle> = Grid::new();
+            g.plain_rows();
+            g.row(|r| { r.style(RowStyle::Title); r.text("Titre en gras").span(2); r.text("italique").italic(); r.text("16 px").size(16); });
+            g.row(|r| { r.key(Cle::Piece(1)).italic(); r.text("1"); r.text("ligne en italique"); r.text("souligne").underline(); r.text("x").background(Color::from_rgb(0.5, 0.1, 0.1)); });
+            g.row(|r| { r.key(Cle::Piece(2)).strikethrough().color(TEXT_MUTED); r.text("2"); r.text("piece retiree, barree"); r.text("droit").regular(); r.empty(); });
+            g.row(|r| { r.style(RowStyle::Total); r.text("3"); r.text("total, une cellule ordinaire :"); r.text("ordinaire").regular().color(ORANGE); r.check(true); });
+            let mut e: Element<'_, Msg> = container(g.view(&colonnes(), 0)).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
+            crate::testing::capture_png(&mut e, 520, 130, &std::path::PathBuf::from(&dossier).join("grille_styles.png"));
         }
     }
 }
