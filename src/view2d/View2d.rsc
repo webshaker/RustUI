@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "view2d")]
 use super::Camera2d;
 
+/// L'image d'un rendu hors fenetre (`View2d::render`) : la meme que celle de la `View3d`.
+#[cfg(feature = "view2d")]
+pub use crate::view3d::Image;
+
 /// Ce qui est a l'interieur d'une forme a plusieurs contours.
 #[cfg(feature = "view2d")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -257,6 +261,10 @@ pub class View2d {
     pub(crate) reprise_cles: u64,
     pub(crate) curseur: Cursor,
     pub(crate) tolerance: f32,
+    /// La derniere taille de la vue a l'ecran (pixels logiques, les bits de
+    /// deux f32 ; 0 : jamais affichee), notee par le dessin, partagee par les
+    /// copies : `render` en garde le centre et l'etendue verticale.
+    pub(crate) taille_ecran: Arc<AtomicU64>,
 
     pub fn new() -> Self {
         View2d {
@@ -278,6 +286,7 @@ pub class View2d {
             reprise_cles: 0,
             curseur: Cursor::Default,
             tolerance: 3.0,
+            taille_ecran: Arc::default(),
         }
     }
 
@@ -428,6 +437,60 @@ pub class View2d {
         }
     }
 
+    /// La derniere taille de la vue a l'ecran, en pixels logiques ; `None`
+    /// tant qu'elle n'a pas ete affichee.
+    pub fn last_screen_size(&self) -> Option<(f32, f32)> {
+        let v = self.taille_ecran.load(Ordering::Relaxed);
+        (v != 0).then(|| (f32::from_bits((v >> 32) as u32), f32::from_bits(v as u32)))
+    }
+
+    /// Note la taille de la vue a l'ecran (le dessin du widget).
+    pub(crate) fn noter_taille(&self, width: f32, height: f32) {
+        if width > 0.0 && height > 0.0 {
+            self.taille_ecran.store(((width.to_bits() as u64) << 32) | height.to_bits() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// La camera d'une image de `width` x `height` : celle de la vue a
+    /// l'ecran (cadrage en attente compris), meme centre et meme etendue
+    /// verticale, recalee sur ce format. Jamais affichee : la camera telle
+    /// quelle (ou le cadrage en attente, a ce format).
+    pub(crate) fn camera_rendu(&self, width: f32, height: f32) -> Camera2d {
+        match self.last_screen_size() {
+            Some((l, h)) => {
+                let c = self.camera_pour(l, h);
+                Camera2d { center: c.center, scale: c.scale * height as f64 / h as f64 }
+            }
+            None => self.camera_pour(width, height),
+        }
+    }
+
+    /// La zone du plan, en mm (coin bas gauche, coin haut droit), que montre
+    /// une image de `width` x `height` pixels par `render` : a la taille de
+    /// la vue a l'ecran (`last_screen_size`), ce que l'utilisateur voit.
+    pub fn visible_area(&self, width: f32, height: f32) -> ([f64; 2], [f64; 2]) {
+        let c = self.camera_rendu(width, height);
+        (c.to_world(0.0, height, width, height), c.to_world(width, 0.0, width, height))
+    }
+
+    /// La vue dessinee hors fenetre, en `width` x `height` pixels, comme a
+    /// l'ecran : fond, grille, axes, formes, traits et arcs par-dessus,
+    /// reperes, echelle graphique. Meme centre et meme etendue verticale que
+    /// la vue a l'ecran (la largeur montre plus ou moins de plan selon le
+    /// format) ; jamais affichee, sa camera telle quelle, ou le cadrage en
+    /// attente fait a ce format. Par le moteur logiciel d'iced : sans GPU.
+    pub fn render(&self, width: u32, height: u32) -> Result<Image, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("taille d'image nulle : {width} x {height}"));
+        }
+        let mut vue = self.clone();
+        vue.camera = self.camera_rendu(width as f32, height as f32);
+        vue.cadrage = None;
+        // La copie ne note pas sa taille dans celle de la vue a l'ecran.
+        vue.taille_ecran = Arc::default();
+        Ok(rendre_hors_fenetre(&vue, width, height))
+    }
+
     /// Le point du plan sous le pixel (`x`, `y`) d'une vue `width` x `height`.
     pub fn to_world(&self, x: f32, y: f32, width: f32, height: f32) -> [f64; 2] {
         self.camera_pour(width, height).to_world(x, y, width, height)
@@ -516,4 +579,115 @@ fn distance_segment(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let l2 = dx * dx + dy * dy;
     let t = if l2 > 0.0 { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) } else { 0.0 };
     (p[0] - a[0] - t * dx).hypot(p[1] - a[1] - t * dy)
+}
+
+/// Dessine `vue` en `largeur` x `hauteur` pixels par le moteur logiciel
+/// d'iced (tiny-skia), comme le widget a l'ecran : le meme programme de canvas.
+#[cfg(feature = "view2d")]
+fn rendre_hors_fenetre(vue: &View2d, largeur: u32, hauteur: u32) -> Image {
+    use iced::advanced::layout::{self, Layout};
+    use iced::advanced::renderer::Style;
+    use iced::advanced::widget::Tree;
+    use iced::{Color, Font, Pixels, Rectangle, Renderer, Size, Theme, mouse};
+
+    let mut renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT, Pixels(16.0)));
+    let mut element = super::Programme2d::element(vue);
+    let mut arbre = Tree::new(&element);
+    let taille = Size::new(largeur as f32, hauteur as f32);
+    let racine = element.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+    let zone = Rectangle::with_size(taille);
+    element.as_widget().draw(&arbre, &mut renderer, &Theme::Dark, &Style { text_color: Color::WHITE }, Layout::new(&racine), mouse::Cursor::Unavailable, &zone);
+    let mut pixels = tiny_skia::Pixmap::new(largeur, hauteur).expect("taille non nulle");
+    let mut masque = tiny_skia::Mask::new(largeur, hauteur).expect("taille non nulle");
+    if let Renderer::Secondary(r) = &mut renderer {
+        let f = vue.fond;
+        let fond = Color::from_rgba(f[0], f[1], f[2], f[3]);
+        r.draw(&mut pixels.as_mut(), &mut masque, &iced_graphics::Viewport::with_physical_size(Size::new(largeur, hauteur), 1.0), &[zone], fond);
+    }
+    // Le moteur logiciel produit du BGRA (pour softbuffer) ; l'image est en RGBA.
+    let mut rgba = pixels.take();
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Image { width: largeur, height: hauteur, rgba }
+}
+
+#[cfg(all(test, feature = "view2d", feature = "testing"))]
+mod tests {
+    use super::*;
+
+    fn plan() -> View2d {
+        let mut vue = View2d::new();
+        let carre = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+        let trou = vec![[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0]];
+        vue.set_shapes(vec![Shape { id: 1, contours: vec![carre, trou], fill: [1.0, 0.0, 0.0, 1.0], stroke_width: 0.0, ..Default::default() }]);
+        vue.set_overlay_lines(vec![OverlayLine::segment([-10.0, 25.0], [30.0, 25.0], [0.0, 1.0, 0.0, 1.0])]);
+        vue.set_markers(vec![Marker { position: [20.0, 20.0], size_px: 10.0, color: [0.0, 0.0, 1.0, 1.0], ..Default::default() }]);
+        vue
+    }
+
+    fn rouge(p: [u8; 4]) -> bool {
+        p[0] > 200 && p[1] < 60 && p[2] < 60
+    }
+
+    /// A la taille de la vue a l'ecran, l'image est celle de l'ecran, au pixel pres.
+    #[test]
+    fn le_rendu_est_l_ecran() {
+        let mut vue = plan();
+        vue.set_camera(Camera2d { center: [10.0, 10.0], scale: 6.0 });
+        assert_eq!(vue.last_screen_size(), None);
+        let ecran = crate::testing::capture::rendre(&mut super::super::Programme2d::element(&vue), 400, 300);
+        assert_eq!(vue.last_screen_size(), Some((400.0, 300.0)), "notee par le dessin");
+        let image = vue.render(400, 300).unwrap();
+        assert_eq!((image.width, image.height), (400, 300));
+        assert!(image.rgba == ecran.data(), "meme image qu'a l'ecran");
+        // Le carre rouge, le trou, le trait vert, le repere bleu.
+        assert!(rouge(image.pixel(200 - 45, 150)), "{:?}", image.pixel(155, 150));
+        assert!(!rouge(image.pixel(200, 150)), "le trou");
+        let [x, y] = vue.to_screen([0.0, 25.0], 400.0, 300.0);
+        let vert = image.pixel(x as u32, y as u32);
+        assert!(vert[1] > 200 && vert[0] < 60, "{vert:?}");
+        let [x, y] = vue.to_screen([20.0, 20.0], 400.0, 300.0);
+        let bleu = image.pixel(x as u32, y as u32);
+        assert!(bleu[2] > 200 && bleu[0] < 60, "{bleu:?}");
+        // L'enregistrement en PNG.
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view2d-tests");
+        image.save_png(dossier.join("rendu_400x300.png")).unwrap();
+        assert!(dossier.join("rendu_400x300.png").exists());
+    }
+
+    /// Dans un autre format : meme centre, meme etendue verticale ; la zone
+    /// visible le dit.
+    #[test]
+    fn un_autre_format_garde_centre_et_hauteur() {
+        let mut vue = plan();
+        vue.set_camera(Camera2d { center: [10.0, 10.0], scale: 6.0 });
+        vue.noter_taille(400.0, 300.0);
+        let (a, b) = vue.visible_area(400.0, 300.0);
+        assert!((a[1] - (10.0 - 25.0)).abs() < 1e-9 && (b[1] - 35.0).abs() < 1e-9, "300 px a 6 px/mm : 50 mm de haut");
+        assert!((a[0] - (10.0 - 400.0 / 12.0)).abs() < 1e-9 && (b[0] - (10.0 + 400.0 / 12.0)).abs() < 1e-9);
+        // 1920 x 1080 : la meme hauteur de plan, plus de largeur, meme centre.
+        let (c, d) = vue.visible_area(1920.0, 1080.0);
+        assert!((c[1] - a[1]).abs() < 1e-9 && (d[1] - b[1]).abs() < 1e-9, "{c:?} {d:?}");
+        assert!(((c[0] + d[0]) / 2.0 - 10.0).abs() < 1e-9);
+        assert!((d[0] - c[0] - 50.0 * 1920.0 / 1080.0).abs() < 1e-9);
+        let image = vue.render(1920, 1080).unwrap();
+        // Le bord gauche du carre (x = 0) est a 10 mm du centre, a 1080 / 50 px par mm.
+        let x = 960.0 - 10.0 * 1080.0 / 50.0;
+        assert!(rouge(image.pixel((x + 3.0) as u32, 540)) && !rouge(image.pixel((x - 3.0) as u32, 540)), "le bord du carre a x = {x}");
+        assert_eq!(vue.last_screen_size(), Some((400.0, 300.0)), "le rendu ne change pas la taille a l'ecran");
+    }
+
+    /// Jamais affichee : le cadrage en attente, fait au format de l'image.
+    #[test]
+    fn jamais_affichee_le_cadrage_au_format() {
+        let mut vue = plan();
+        vue.fit_all();
+        let (a, b) = vue.visible_area(300.0, 200.0);
+        assert!(a[0] <= 0.0 && a[1] <= 0.0 && b[0] >= 20.0 && b[1] >= 20.0, "{a:?} {b:?}");
+        let image = vue.render(300, 200).unwrap();
+        let [x, y] = vue.to_screen([2.5, 10.0], 300.0, 200.0);
+        assert!(rouge(image.pixel(x as u32, y as u32)));
+        assert!(vue.render(0, 10).is_err());
+    }
 }

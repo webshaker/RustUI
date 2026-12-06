@@ -1,13 +1,14 @@
-//! Une image RGBA (rendu hors fenetre d'une `View3d`), et son ecriture en PNG.
+//! Une image RGBA (rendu hors fenetre d'une `View3d` ou d'une `View2d`), et
+//! son ecriture en PNG.
 //! Les legendes des planches (`render_sheet`) sont ecrites avec une petite
 //! police 5 x 7 integree ; celle de `set_caption`, avec la police de
 //! l'interface, par le moteur de texte d'iced (`iced_graphics`, deja la).
 
-#[cfg(feature = "view3d")]
+#[cfg(any(feature = "view3d", feature = "view2d"))]
 use std::path::Path;
 
 /// Pixels RGBA, 4 octets par pixel, ligne par ligne depuis le haut.
-#[cfg(feature = "view3d")]
+#[cfg(any(feature = "view3d", feature = "view2d"))]
 #[derive(Debug, Clone, PartialEq)]
 pub class Image {
     pub width: u32,
@@ -37,7 +38,12 @@ pub class Image {
         let mut ecrivain = encodeur.write_header().map_err(|e| e.to_string())?;
         ecrivain.write_image_data(&self.rgba).map_err(|e| e.to_string())
     }
+}
 
+/// Le dessin dans l'image, pour les rendus de la `View3d` (legendes,
+/// etiquettes, banniere).
+#[cfg(feature = "view3d")]
+impl Image {
     /// Une couleur sRGB (0 a 1) en octets.
     pub(crate) fn octets(c: [f32; 4]) -> [u8; 4] {
         c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)

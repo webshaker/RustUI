@@ -308,6 +308,8 @@ pub(crate) class Programme2d {
 
         fn draw(&self, etat: &Etat2d, renderer: &Renderer, _theme: &Theme, bounds: Rectangle, _cursor: mouse::Cursor) -> Vec<canvas::Geometry> {
             let (l, h) = (bounds.width, bounds.height);
+            // Pour `render` : meme centre et meme etendue verticale qu'ici.
+            self.vue.noter_taille(l, h);
             let camera = self.vue.camera_pour(l, h);
             let cle = Cle { camera, taille: (l, h), version: self.vue.version, grille: self.vue.grille, axes: self.vue.axes, fond: self.vue.fond };
             let fond_cle = Cle { version: 0, ..cle };
