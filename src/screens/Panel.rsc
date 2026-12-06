@@ -27,6 +27,8 @@ import { Tabs, TabsPosition } from "./Tabs.rsc";
 import { Table, MARGE_PANNEAU } from "./Table.rsc";
 import { TableColumn } from "./TableColumn.rsc";
 import { TableClicks } from "./TableClicks.rsc";
+import { Grid, GridClick } from "./Grid.rsc";
+import { ClicGrille } from "./LigneGrille.rsc";
 
 /// Ce qu'un element de l'ecran peut demander au moteur.
 #[derive(Debug, Clone)]
@@ -401,6 +403,48 @@ pub class Panel<'a, D> {
             Some(Item::Tabs(t)) => t,
             _ => unreachable!(),
         }
+    }
+
+    /// Une grille en lecture, facon tableur, dans toute la place qui reste :
+    /// `columns` le titre, la largeur et l'alignement de chaque colonne ;
+    /// `fill` ajoute les lignes de haut en bas (`Grid::row`). Une seule sorte
+    /// de ligne : un titre ou un total est une ligne avec un style
+    /// (`RowStyle`) et des cellules fusionnees (`TableCell::span`,
+    /// `span_rest`). Une ligne avec une cle (`GridRow::key`) est cliquable :
+    /// un clic gauche ou droit appelle `on_click` avec un `GridClick` (la cle,
+    /// la colonne, le bouton, double clic, les touches), par
+    /// `Window::around_actions`. En-tete fixe, les lignes defilent dessous, le
+    /// tout defile de cote quand les colonnes ne tiennent pas
+    /// (`Grid::min_width`).
+    ///
+    /// ```ignore
+    /// p.add_grid(&colonnes, |d: &mut Doc, c: GridClick<Cle>| match (c.key, c.button) {
+    ///     (Cle::Piece(k), GridButton::Left) => d.choisir_piece(k, c.modifiers.control()),
+    ///     (cle, GridButton::Right) => d.ouvrir_reglages(cle),
+    ///     _ => {}
+    /// }, |g| {
+    ///     g.plain_rows();
+    ///     g.row(|r| { r.style(RowStyle::Title).key(Cle::Matiere(0)); r.text("ASA Jaune — 2 plateaux").span_rest(); });
+    ///     g.row(|r| { r.key(Cle::Piece(12)); r.text("1"); r.text("support"); r.swatch(jaune); });
+    ///     g.row(|r| { r.style(RowStyle::Total).key(Cle::Plateau(0)); r.text("1"); r.text("plateau 1, buse 0,6 mm, ≈ 1,68 kg").span_rest(); });
+    ///     g.select(Cle::Piece(12));
+    /// });
+    /// ```
+    pub fn add_grid<K: Clone + PartialEq + 'static>(&mut self, columns: &[TableColumn], on_click: impl Fn(&mut D, GridClick<K>) + 'static, fill: impl FnOnce(&mut Grid<K>)) {
+        let mut g = Grid::new();
+        fill(&mut g);
+        let cles = g.cles();
+        let i = enregistrer(
+            self.actions,
+            Action::Event(Box::new(move |d, p: &Payload| {
+                if let Some(&(ligne, column, button, double, modifiers)) = p.0.downcast_ref::<ClicGrille>()
+                    && let Some(Some(key)) = cles.get(ligne)
+                {
+                    on_click(d, GridClick { key: key.clone(), column, button, double, modifiers });
+                }
+            })),
+        );
+        self.items.push(Item::Element(g.view(columns, i)));
     }
 
     /// Un tableau en lecture, dans toute la place qui reste : `columns` le

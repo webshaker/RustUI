@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use iced::alignment::Vertical;
+use iced::alignment::{Horizontal, Vertical};
 use iced::widget::scrollable::{Direction, Scrollbar};
 use iced::widget::{Space, checkbox, column, container, row, scrollable};
 use iced::{Border, Color, Element, Font, Length};
@@ -24,17 +24,17 @@ import { LargeurPartagee } from "./LargeurPartagee.rsc";
 /// Hauteur d'une ligne, en pixels.
 pub(crate) const HAUTEUR_LIGNE: f32 = 24.0;
 /// Marge de chaque cote d'une cellule.
-const MARGE: f32 = 6.0;
+pub(crate) const MARGE: f32 = 6.0;
 /// La place laissee a droite de chaque ligne pour la barre de defilement
 /// verticale, qui passe par-dessus : l'en-tete l'a aussi, les colonnes restent
 /// alignees.
-const BARRE: f32 = 10.0;
+pub(crate) const BARRE: f32 = 10.0;
 /// La marge par defaut d'un panneau en colonne (`Panel::into_element`), de chaque cote.
 pub(crate) const MARGE_PANNEAU: u16 = 10;
 
-const ZEBRE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.03);
-const FOND_GROUPE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.09);
-const FOND_TOTAL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
+pub(crate) const ZEBRE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.03);
+pub(crate) const FOND_GROUPE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.09);
+pub(crate) const FOND_TOTAL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
 /// `plain_rows` : les lignes de donnees sur le fond du panneau (elles s'y
 /// fondent) ; les groupes et, plus clairs encore, les totaux ressortent.
 pub(crate) const FOND_UNI: Color = PANEL_BG;
@@ -143,15 +143,22 @@ pub class Table {
         }
     }
 
-    fn police(gras: bool) -> Option<Font> {
+    pub(crate) fn police(gras: bool) -> Option<Font> {
         gras.then_some(Font { weight: iced::font::Weight::Bold, ..Font::DEFAULT })
     }
 
     fn cellule<'a>(c: Option<&TableCell>, col: &TableColumn, gras: bool) -> Element<'a, Msg> {
         let vide = TableCell::new(Contenu::Vide);
         let c = c.unwrap_or(&vide);
+        Self::case(c, c.align.unwrap_or(col.align), gras, TEXT, Self::longueur(col))
+    }
+
+    /// Une case : le contenu de `c`, aligne, en gras si `gras` ou si la
+    /// cellule l'est, dans sa couleur ou `encre`, de cette largeur, a la
+    /// hauteur d'une ligne.
+    pub(crate) fn case<'a>(c: &TableCell, align: Horizontal, gras: bool, encre: Color, largeur: Length) -> Element<'a, Msg> {
         let dedans: Element<'a, Msg> = match &c.contenu {
-            Contenu::Texte(t) => TexteCoupe::new(t, 12, c.couleur.unwrap_or(TEXT), Self::police(gras || c.gras), None, Rc::default()).align(col.align).into(),
+            Contenu::Texte(t) => TexteCoupe::new(t, 12, c.couleur.unwrap_or(encre), Self::police(gras || c.gras), None, Rc::default()).align(align).into(),
             Contenu::Pastille(couleur) => {
                 let couleur = *couleur;
                 container(Space::new().width(12).height(12))
@@ -169,10 +176,10 @@ pub class Table {
             Contenu::Vide => Space::new().into(),
         };
         container(dedans)
-            .width(Self::longueur(col))
+            .width(largeur)
             .height(HAUTEUR_LIGNE)
             .padding([0.0, MARGE])
-            .align_x(col.align)
+            .align_x(align)
             .align_y(Vertical::Center)
             .into()
     }
