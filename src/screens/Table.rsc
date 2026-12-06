@@ -35,6 +35,11 @@ pub(crate) const MARGE_PANNEAU: u16 = 10;
 const ZEBRE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.03);
 const FOND_GROUPE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.09);
 const FOND_TOTAL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.05);
+/// `plain_rows` : les lignes de donnees unies, tres sombres ; les totaux sur
+/// un gris net, les groupes entre les deux.
+const FOND_UNI: Color = Color::from_rgb(0.055, 0.055, 0.06);
+const FOND_TOTAL_UNI: Color = Color::from_rgb(0.25, 0.25, 0.27);
+const FOND_GROUPE_UNI: Color = Color::from_rgb(0.16, 0.16, 0.175);
 
 /// Une ligne du tableau.
 #[derive(Debug, Clone)]
@@ -48,6 +53,8 @@ pub(crate) enum Ligne {
 #[derive(Debug, Clone, Default)]
 pub class Table {
     pub(crate) lignes: Vec<Ligne>,
+    /// `plain_rows` : lignes de donnees unies (sans zebrure), totaux contrastes.
+    pub(crate) uni: bool,
 
     /// Une ligne de donnees : `fill` y met les cellules. Les lignes de
     /// donnees sont numerotees dans l'ordre (0, 1, ...), sans compter les
@@ -62,7 +69,19 @@ pub class Table {
         }
     }
 
+    /// Les lignes de donnees toutes sur le meme fond tres sombre (sans
+    /// zebrure), les totaux sur un gris net, les groupes entre les deux : un
+    /// total ressort de ses lignes. La ligne choisie et le survol restent
+    /// visibles. Sans cet appel, le tableau est zebre.
+    pub fn plain_rows(&mut self) -> &mut Self {
+        self.uni = true;
+        self
+    }
+
     /// Une ligne de groupe : un texte en gras sur toute la largeur.
+    /// Les groupes sont numerotes dans l'ordre (0, 1, ...) parmi les groupes
+    /// seuls : c'est ce rang que recoivent `on_group_click` et
+    /// `on_group_right_click`.
     pub fn group(&mut self, title: impl Into<String>) {
         self.lignes.push(Ligne::Groupe(title.into()));
     }
@@ -172,11 +191,21 @@ pub class Table {
         });
         let entete = LigneTableau::new(Self::rangee(titres.collect()), MENU_BG);
 
-        let (mut rang, mut total) = (0, 0);
+        let (mut rang, mut total, mut groupe) = (0, 0, 0);
+        let uni = self.uni;
+        let (fond_total, fond_groupe) = if uni { (FOND_TOTAL_UNI, FOND_GROUPE_UNI) } else { (FOND_TOTAL, FOND_GROUPE) };
         let lignes = self.lignes.into_iter().map(|l| -> Element<'a, Msg> {
             match l {
                 Ligne::Donnee(r) => {
-                    let fond = if r.choisie { SELECTION } else if rang % 2 == 1 { ZEBRE } else { Color::TRANSPARENT };
+                    let fond = if r.choisie {
+                        SELECTION
+                    } else if uni {
+                        FOND_UNI
+                    } else if rang % 2 == 1 {
+                        ZEBRE
+                    } else {
+                        Color::TRANSPARENT
+                    };
                     let cellules = colonnes.iter().enumerate().map(|(i, col)| Self::cellule(r.cellules.get(i), col, false)).collect();
                     let e = LigneTableau::new(Self::rangee(cellules), fond).clics(rang, &clics.donnees).into();
                     rang += 1;
@@ -184,14 +213,16 @@ pub class Table {
                 }
                 Ligne::Total(r) => {
                     let cellules = colonnes.iter().enumerate().map(|(i, col)| Self::cellule(r.cellules.get(i), col, true)).collect();
-                    let e = LigneTableau::new(Self::rangee(cellules), FOND_TOTAL).clics(total, &clics.totaux).into();
+                    let e = LigneTableau::new(Self::rangee(cellules), fond_total).clics(total, &clics.totaux).into();
                     total += 1;
                     e
                 }
                 Ligne::Groupe(t) => {
                     let texte: Element<'a, Msg> = TexteCoupe::new(&t, 12, TEXT, Self::police(true), None, Rc::default()).into();
                     let ligne = container(texte).width(Length::Fill).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_y(Vertical::Center);
-                    LigneTableau::new(Self::rangee(vec![ligne.into()]), FOND_GROUPE).into()
+                    let e = LigneTableau::new(Self::rangee(vec![ligne.into()]), fond_groupe).clics(groupe, &clics.groupes).into();
+                    groupe += 1;
+                    e
                 }
             }
         });
@@ -397,6 +428,17 @@ mod tests {
             }
         }
         assert_eq!(d, [("total", 1, false), ("total droit", 0, false)]);
+        // Les groupes : leur propre rang.
+        assert_eq!(clics.lignes.groupes.clone().map(|c| c.get()), [None, None], "groupes inertes par defaut");
+        clics.on_group_click(|d, k, m| d.push(("groupe", k, m.control()))).on_group_right_click(|d, k, m| d.push(("groupe droit", k, m.control())));
+        let [gauche, droit] = clics.lignes.groupes.clone().map(|c| c.get().expect("posee"));
+        let mut d = vec![];
+        for (a, k) in [(gauche, 0usize), (droit, 1)] {
+            if let Action::Event(f) = &actions.borrow()[a] {
+                f(&mut d, &Payload(std::sync::Arc::new((k, Modifiers::SHIFT))));
+            }
+        }
+        assert_eq!(d, [("groupe", 0, false), ("groupe droit", 1, false)]);
 
         // De vrais clics : en-tete 0-24, groupe 24-48, a 48-72, b 72-96,
         // total 1 96-120, groupe 120-144, c 144-168, total 2 168-192.
@@ -432,6 +474,12 @@ mod tests {
         lignes.totaux[1].set(Some(6));
         assert_eq!(cliquer(mouse::Button::Right, 108.0), (vec![(6, 0)], true));
         assert_eq!(cliquer(mouse::Button::Left, 132.0), (vec![], false), "groupe : rien");
+        lignes.groupes[1].set(Some(8));
+        assert_eq!(cliquer(mouse::Button::Right, 132.0), (vec![(8, 1)], true), "le second groupe, clic droit");
+        assert_eq!(cliquer(mouse::Button::Left, 36.0), (vec![], false), "pas de clic gauche sur les groupes");
+        lignes.groupes[0].set(Some(4));
+        assert_eq!(cliquer(mouse::Button::Left, 36.0), (vec![(4, 0)], true), "le premier groupe");
+        assert_eq!(cliquer(mouse::Button::Left, 156.0), (vec![(3, 2)], true), "les donnees gardent leur rang");
     }
 
     /// La largeur minimale, publique : a `min_panel_width`, un panneau qui ne
@@ -464,12 +512,55 @@ mod tests {
         }
     }
 
+    /// `plain_rows` : les lignes de donnees unies et tres sombres, le total
+    /// sur un gris net, la ligne choisie visible ; sans lui, la zebrure.
+    #[test]
+    fn lignes_unies_et_totaux_contrastes() {
+        let plateaux = |uni: bool| {
+            let mut t = Table::default();
+            if uni {
+                t.plain_rows();
+            }
+            t.group("ASA");
+            for k in 0..4 {
+                t.row(|r| {
+                    r.text(format!("piece {k}"));
+                })
+                .selected(k == 2);
+            }
+            t.total(|r| {
+                r.text("plateau 1");
+            });
+            t
+        };
+        // En-tete 0-24, groupe 24-48, lignes 48-72, 72-96, 96-120 (choisie), 120-144, total 144-168.
+        let fond = |uni: bool, y: u32| {
+            let mut e: Element<'_, Msg> = container(plateaux(uni).view(&colonnes(), &ActionsDesLignes::default())).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
+            let image = crate::testing::capture::rendre(&mut e, 500, 300);
+            let p = image.pixel(480, y).unwrap();
+            [p.red(), p.green(), p.blue()]
+        };
+        let octet = |c: Color| [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
+        let proche = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| (*x as i32 - y as i32).abs() <= 2);
+        // Unies : les deux premieres lignes au meme fond tres sombre.
+        assert!(proche(fond(true, 60), octet(FOND_UNI)) && proche(fond(true, 84), octet(FOND_UNI)), "{:?} {:?}", fond(true, 60), fond(true, 84));
+        assert!(proche(fond(true, 156), octet(FOND_TOTAL_UNI)), "le total : {:?}", fond(true, 156));
+        assert!(fond(true, 156)[0] >= fond(true, 60)[0] + 40, "le total ressort");
+        assert!(proche(fond(true, 108), octet(SELECTION)), "la ligne choisie : {:?}", fond(true, 108));
+        // Zebre (par defaut) : deux lignes voisines different.
+        assert_ne!(fond(false, 60), fond(false, 84), "zebrure");
+    }
+
     /// RUSTUI_CAPTURE=dossier : le tableau en PNG, pour le regarder.
     #[test]
     fn capture_du_tableau() {
         if let Some(dossier) = std::env::var_os("RUSTUI_CAPTURE") {
             let mut e: Element<'_, Msg> = container(tableau().view(&colonnes(), &ActionsDesLignes::default())).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
-            crate::testing::capture_png(&mut e, 500, 300, &std::path::PathBuf::from(dossier).join("tableau.png"));
+            crate::testing::capture_png(&mut e, 500, 300, &std::path::PathBuf::from(&dossier).join("tableau.png"));
+            let mut uni = tableau();
+            uni.plain_rows();
+            let mut e: Element<'_, Msg> = container(uni.view(&colonnes(), &ActionsDesLignes::default())).style(|_| container::Style { background: Some(PANEL_BG.into()), ..Default::default() }).into();
+            crate::testing::capture_png(&mut e, 500, 300, &std::path::PathBuf::from(&dossier).join("tableau_uni.png"));
         }
     }
 }

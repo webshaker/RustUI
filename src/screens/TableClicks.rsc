@@ -1,7 +1,8 @@
 //! `TableClicks` : ce que rend `Panel::add_table`, pour regler les clics
 //! autres que le clic gauche sur une ligne de donnees : le clic droit
-//! (`on_right_click`) et les clics sur les totaux (`on_total_click`,
-//! `on_total_right_click`).
+//! (`on_right_click`), les clics sur les totaux (`on_total_click`,
+//! `on_total_right_click`) et sur les groupes (`on_group_click`,
+//! `on_group_right_click`).
 
 use iced::keyboard::Modifiers;
 
@@ -38,6 +39,20 @@ pub class TableClicks<'a, D> {
     /// Un clic droit sur une ligne de total : comme `on_total_click`.
     pub fn on_total_right_click(&self, action: impl Fn(&mut D, usize, Modifiers) + 'static) -> &Self {
         self.poser(&self.lignes.totaux[1], action)
+    }
+
+    /// Un clic gauche sur une ligne de groupe (`Table::group`) appelle
+    /// `action` avec son rang parmi les groupes seuls (0 pour le premier) et
+    /// les touches tenues, par `Window::around_actions`. Les groupes ont alors
+    /// un survol ; sans `on_group_click` ni `on_group_right_click`, ils
+    /// restent inertes.
+    pub fn on_group_click(&self, action: impl Fn(&mut D, usize, Modifiers) + 'static) -> &Self {
+        self.poser(&self.lignes.groupes[0], action)
+    }
+
+    /// Un clic droit sur une ligne de groupe : comme `on_group_click`.
+    pub fn on_group_right_click(&self, action: impl Fn(&mut D, usize, Modifiers) + 'static) -> &Self {
+        self.poser(&self.lignes.groupes[1], action)
     }
 
     /// Enregistre `action` (rang et touches) et la donne a lire dans `case`.

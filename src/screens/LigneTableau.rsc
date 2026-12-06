@@ -25,11 +25,12 @@ const SURVOL: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.07);
 pub(crate) type ActionLue = Rc<Cell<Option<usize>>>;
 
 /// Les actions des lignes d'un tableau : [gauche, droit] pour les lignes de
-/// donnees et pour les totaux.
+/// donnees, les totaux et les groupes.
 #[derive(Clone, Default)]
 pub(crate) struct ActionsDesLignes {
     pub(crate) donnees: [ActionLue; 2],
     pub(crate) totaux: [ActionLue; 2],
+    pub(crate) groupes: [ActionLue; 2],
 }
 
 #[derive(Default)]
