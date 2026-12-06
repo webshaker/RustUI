@@ -24,7 +24,7 @@ use crate::tree::{Expanded, Node};
 import { Button, CheckBox, Input, Text } from "./items.rsc";
 import { Mesure } from "./Mesure.rsc";
 import { Tabs, TabsPosition } from "./Tabs.rsc";
-import { Table } from "./Table.rsc";
+import { Table, MARGE_PANNEAU } from "./Table.rsc";
 import { TableColumn } from "./TableColumn.rsc";
 import { TableClicks } from "./TableClicks.rsc";
 
@@ -843,7 +843,7 @@ pub class Panel<'a, D> {
         let marge = match self.marge {
             Some(m) => [m, m],
             None if horizontal => [4, 8],
-            None => [10, 10],
+            None => [MARGE_PANNEAU, MARGE_PANNEAU],
         };
         let fond = self.fond.unwrap_or(background);
         let (defile, centre, largeur, hauteur, mesure) = (self.defile, self.centre, self.largeur, self.hauteur, self.mesure);

@@ -29,6 +29,8 @@ const MARGE: f32 = 6.0;
 /// verticale, qui passe par-dessus : l'en-tete l'a aussi, les colonnes restent
 /// alignees.
 const BARRE: f32 = 10.0;
+/// La marge par defaut d'un panneau en colonne (`Panel::into_element`), de chaque cote.
+pub(crate) const MARGE_PANNEAU: u16 = 10;
 
 const ZEBRE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.03);
 const FOND_GROUPE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.09);
@@ -75,6 +77,23 @@ pub class Table {
     /// Le nombre de lignes de donnees.
     pub fn row_count(&self) -> usize {
         self.lignes.iter().filter(|l| matches!(l, Ligne::Donnee(_))).count()
+    }
+
+    /// La largeur, en pixels, sous laquelle un tableau de ces colonnes defile
+    /// de cote (`Panel::add_table`) : les colonnes fixes, assez de place pour
+    /// que chaque colonne a parts ait son minimum, et la place de la barre de
+    /// defilement verticale. A partir d'elle, tout tient.
+    pub fn min_width(columns: &[TableColumn]) -> f32 {
+        Self::largeur_min(columns)
+    }
+
+    /// La largeur minimale d'un panneau qui ne contient que ce tableau :
+    /// `min_width` et la marge du panneau de chaque cote, `padding` s'il a
+    /// `Panel::set_padding(padding)`, sinon (`None`) sa marge par defaut
+    /// (10 px). Pour un panneau en colonne qui ne defile pas, le cas d'un
+    /// tableau (il defile lui-meme).
+    pub fn min_panel_width(columns: &[TableColumn], padding: Option<u16>) -> f32 {
+        Self::largeur_min(columns) + 2.0 * f32::from(padding.unwrap_or(MARGE_PANNEAU))
     }
 
     /// La largeur sous laquelle les colonnes ne tiennent plus : les fixes, et
@@ -413,6 +432,36 @@ mod tests {
         lignes.totaux[1].set(Some(6));
         assert_eq!(cliquer(mouse::Button::Right, 108.0), (vec![(6, 0)], true));
         assert_eq!(cliquer(mouse::Button::Left, 132.0), (vec![], false), "groupe : rien");
+    }
+
+    /// La largeur minimale, publique : a `min_panel_width`, un panneau qui ne
+    /// contient que le tableau le montre sans defilement de cote ; un pixel de
+    /// moins, il defile. Avec la marge par defaut et avec `set_padding`.
+    #[test]
+    fn largeur_minimale_d_un_panneau() {
+        assert_eq!(Table::min_width(&colonnes()), 430.0);
+        assert_eq!(Table::min_panel_width(&colonnes(), None), 450.0);
+        assert_eq!(Table::min_panel_width(&colonnes(), Some(4)), 438.0);
+        let renderer = crate::testing::capture::moteur();
+        for padding in [None, Some(4u16), Some(0)] {
+            let l = Table::min_panel_width(&colonnes(), padding);
+            for (largeur, defile) in [(l, false), (l - 1.0, true)] {
+                let actions = RefCell::new(vec![]);
+                let mut p: Panel<'_, ()> = Panel::new(&actions, false);
+                if let Some(m) = padding {
+                    p.set_padding(m);
+                }
+                p.add_table(&colonnes(), |_, _, _| {}, |t| *t = tableau());
+                let mut e = p.into_element(PANEL_BG);
+                let (_, racine) = crate::testing::capture::disposer(&mut e, &renderer, largeur as u32, 400);
+                // Panneau -> colonne -> tableau -> defilement de cote -> son contenu.
+                let tableau = Layout::new(&racine).children().next().unwrap().children().next().unwrap();
+                let de_cote = tableau.children().next().unwrap();
+                let contenu = de_cote.children().next().unwrap();
+                let (vu, tout) = (de_cote.bounds().width, contenu.bounds().width);
+                assert_eq!(tout > vu + 0.5, defile, "{padding:?} a {largeur} px : {tout} dans {vu}");
+            }
+        }
     }
 
     /// RUSTUI_CAPTURE=dossier : le tableau en PNG, pour le regarder.
