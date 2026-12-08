@@ -18,7 +18,9 @@ struct Frame {
     section: vec4<f32>,
     // Couleur des coupes ; a < 0 : la couleur du maillage assombrie.
     cap: vec4<f32>,
-    // x : coupe active ; y : cible sRGB ; z : orthographique ; w : recul des traits (ortho).
+    // x : coupe active ; y : cible sRGB ; z : orthographique ; w : recul des
+    // reperes (ortho ; les traits ne sont plus decales : les faces reculent
+    // selon leur pente, RECUL_FACES de Gpu.rsc).
     flags: vec4<f32>,
     // xy : la place en pixels physiques ; z : pixels physiques par pixel logique.
     size: vec4<f32>,
@@ -105,19 +107,12 @@ fn vs_face(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @locatio
     return face(pos, normal, color, inst);
 }
 
-// Faces translucides (Ghost) : un peu vers l'oeil, pour gagner contre la face
-// opaque sur laquelle elles sont posees (moins que les traits, qui restent devant).
+// Faces translucides (Ghost) : a leur place. Elles gagnent contre la face
+// opaque sur laquelle elles sont posees et perdent contre leurs traits par le
+// biais de profondeur de leur pipeline (RECUL_TRANSLUCIDES, moitie de RECUL_FACES).
 @vertex
 fn vs_face_translucide(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>, inst: Instance) -> FaceOut {
-    var o = face(pos, normal, color, inst);
-    var w = o.world;
-    if frame.flags.z > 0.5 {
-        w = w - frame.forward.xyz * frame.flags.w * 0.5;
-    } else {
-        w = w + (frame.eye.xyz - w) * 0.001;
-    }
-    o.clip = frame.view_proj * vec4<f32>(w, 1.0);
-    return o;
+    return face(pos, normal, color, inst);
 }
 
 @fragment
@@ -309,15 +304,11 @@ const FOND: f32 = 0.000001;
 fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: Instance) -> TraitOut {
     let m = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
     let monde = (m * vec4<f32>(pos, 1.0)).xyz;
-    // Avance un peu le trait vers l'oeil : il passe devant sa face (pas de z-fighting).
-    var w = monde;
-    if frame.flags.z > 0.5 {
-        w = w - frame.forward.xyz * frame.flags.w;
-    } else {
-        w = w + (frame.eye.xyz - w) * 0.002;
-    }
+    // A sa place exacte : il passe devant sa face parce que les faces reculent
+    // selon leur pente (RECUL_FACES de Gpu.rsc), et se cache sous une face
+    // devant lui, meme de tres pres.
     var o: TraitOut;
-    o.clip = frame.view_proj * vec4<f32>(w, 1.0);
+    o.clip = frame.view_proj * vec4<f32>(monde, 1.0);
     if inst.params.w > 1.5 {
         o.clip.z = o.clip.w;
     } else if inst.params.w > 0.5 {
@@ -372,7 +363,8 @@ struct RepereOut {
 
 @vertex
 fn vs_repere(@location(0) centre: vec3<f32>, @location(1) coin: vec2<f32>, @location(2) color: vec4<f32>, @location(3) params: vec4<f32>) -> RepereOut {
-    // Comme les traits : un peu vers l'oeil, pour passer devant la face qui le porte.
+    // Un peu vers l'oeil, pour passer devant la face qui le porte sur toute sa
+    // taille a l'ecran, meme penchee (les traits, eux, restent a leur place).
     var w = centre;
     if frame.flags.z > 0.5 {
         w = w - frame.forward.xyz * frame.flags.w;
@@ -426,13 +418,8 @@ fn vs_dessus(@location(0) pos: vec3<f32>, @location(1) autre: vec3<f32>, @locati
 }
 
 fn dessus_sommet(pos: vec3<f32>, autre: vec3<f32>, color: vec4<f32>, params: vec4<f32>) -> DessusOut {
-    var w = pos;
-    if frame.flags.z > 0.5 {
-        w = w - frame.forward.xyz * frame.flags.w;
-    } else {
-        w = w + (frame.eye.xyz - w) * 0.002;
-    }
-    let c = frame.view_proj * vec4<f32>(w, 1.0);
+    // A sa place, comme les traits (les faces reculent selon leur pente).
+    let c = frame.view_proj * vec4<f32>(pos, 1.0);
     let k = frame.view_proj * vec4<f32>(autre, 1.0);
     var dir = vec2<f32>(1.0, 0.0);
     if c.w > 0.0 && k.w > 0.0 {

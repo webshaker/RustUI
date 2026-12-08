@@ -2459,6 +2459,140 @@ mod tests {
         assert!((3..=5).contains(&n), "HiddenDashed devant le cube : {n}");
     }
 
+    /// Une boite de `mn` a `mx` (le cube de test mis a l'echelle).
+    fn boite_de(mn: [f32; 3], mx: [f32; 3]) -> MeshData {
+        let mut m = cube();
+        for p in &mut m.positions {
+            *p = [0, 1, 2].map(|k| mn[k] + (p[k] + 1.0) * 0.5 * (mx[k] - mn[k]));
+        }
+        m
+    }
+
+    /// Un pixel d'arete : sombre et gris (les aretes sont presque noires ; les
+    /// faces de ces tests sont rouges, meme a l'ombre, et le fond bleu).
+    fn pixel_d_arete(p: [u8; 4]) -> bool {
+        let (mx, mn) = (p[0].max(p[1]).max(p[2]), p[0].min(p[1]).min(p[2]));
+        mx < 90 && mx - mn < 25
+    }
+
+    /// Les faces reculent selon leur pente au lieu que les traits avancent :
+    /// une arete 1 mm sous une face vue de face, camera a 2 m, est cachee (en
+    /// perspective et en ortho, rendus Shaded et Shadowed), et une arete 2 mm
+    /// devant se voit. Images : target/view3d-tests/arete_sous_face_*.png.
+    #[test]
+    fn arete_un_millimetre_sous_une_face_cachee() {
+        let rouge = [0.85, 0.12, 0.1, 1.0];
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let (l, h) = (200u32, 200u32);
+        // Front regarde vers +Y : la plaque, face avant a y = 0 ; la nervure derriere.
+        for (nom, nervure_y, cachee) in [("derriere", [1.0, 5.0], true), ("devant", [-2.0, 3.0], false)] {
+            for ortho in [false, true] {
+                for style in [RenderStyle::Shaded, RenderStyle::Shadowed] {
+                    let mut v = View3d::new();
+                    let plaque = v.add_mesh(boite_de([-500.0, 0.0, -500.0], [500.0, 10.0, 500.0]));
+                    v.set_instance(plaque, Instance { color: rouge, edges: false, ..Default::default() });
+                    let nervure = v.add_mesh(boite_de([-200.0, nervure_y[0], -200.0], [200.0, nervure_y[1], 200.0]));
+                    v.set_instance(nervure, Instance { color: rouge, edges: true, ..Default::default() });
+                    v.set_background([0.25, 0.45, 0.85, 1.0]);
+                    v.set_render_style(style);
+                    v.camera = Camera { target: [0.0; 3], distance: 2000.0, yaw: -90.0, pitch: 0.0, ortho, ..Camera::new() };
+                    let image = match v.render(l, h, None) {
+                        Ok(i) => i,
+                        Err(e) if e.contains("adaptateur") => {
+                            eprintln!("pas de GPU, test du rendu saute : {e}");
+                            return;
+                        }
+                        Err(e) => panic!("{e}"),
+                    };
+                    let fichier = format!("arete_sous_face_{nom}_{}_{style:?}.png", if ortho { "ortho" } else { "perspective" });
+                    image.save_png(dossier.join(&fichier)).unwrap();
+                    // Le carre de la plaque (x et z de -400 a 400), ou passent les aretes de la nervure (a +-200).
+                    let (c, r) = v.sphere();
+                    let m = v.camera.projection(l as f32 / h as f32, c, r) * v.camera.vue();
+                    let px = |p: Vec3| {
+                        let q = m.project_point3(p);
+                        (((q.x + 1.0) * 0.5 * l as f32) as u32, ((1.0 - q.y) * 0.5 * h as f32) as u32)
+                    };
+                    let (x0, y0) = px(Vec3::new(-400.0, 0.0, 400.0));
+                    let (x1, y1) = px(Vec3::new(400.0, 0.0, -400.0));
+                    let aretes = (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| pixel_d_arete(image.pixel(x, y))).count();
+                    if cachee {
+                        assert_eq!(aretes, 0, "{fichier} : les aretes 1 mm sous la face se voient ({aretes} pixels)");
+                    } else {
+                        assert!(aretes > 100, "{fichier} : les aretes 2 mm devant la face ne se voient pas ({aretes} pixels)");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Les aretes d'un cube restent continues vues de face, de biais et
+    /// presque en rasant (une face a 2 degres), en perspective et en ortho :
+    /// chaque arete d'une face tournee vers l'oeil est dessinee en entier.
+    /// Images : target/view3d-tests/aretes_continues_*.png.
+    #[test]
+    fn aretes_continues_de_face_de_biais_et_en_rasant() {
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let (l, h) = (240u32, 200u32);
+        let mut v = View3d::new();
+        let id = v.add_mesh(boite_de([-50.0; 3], [50.0; 3]));
+        v.set_instance(id, Instance { color: [0.85, 0.12, 0.1, 1.0], edges: true, ..Default::default() });
+        v.set_background([0.25, 0.45, 0.85, 1.0]);
+        for ortho in [false, true] {
+            for (yaw, pitch) in [(-90.0, 20.0), (-60.0, 25.0), (-88.0, 2.0), (-30.0, 88.0)] {
+                v.camera = Camera { target: [0.0; 3], distance: 420.0, yaw, pitch, ortho, ..Camera::new() };
+                let image = match v.render(l, h, None) {
+                    Ok(i) => i,
+                    Err(e) if e.contains("adaptateur") => {
+                        eprintln!("pas de GPU, test du rendu saute : {e}");
+                        return;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                let fichier = format!("aretes_continues_{}_{yaw}_{pitch}.png", if ortho { "ortho" } else { "perspective" });
+                image.save_png(dossier.join(&fichier)).unwrap();
+                let (c, r) = v.sphere();
+                let m = v.camera.projection(l as f32 / h as f32, c, r) * v.camera.vue();
+                let px = |p: Vec3| {
+                    let q = m.project_point3(p);
+                    Vec3::new((q.x + 1.0) * 0.5 * l as f32, (1.0 - q.y) * 0.5 * h as f32, 0.0)
+                };
+                let oeil = v.camera.oeil();
+                // Une face (normale n, de centre 50 n) tournee vers l'oeil.
+                let vers_l_oeil = |n: Vec3| if ortho { n.dot(-v.camera.avant()) > 0.0 } else { n.dot(oeil - n * 50.0) > 0.0 };
+                let mut trous = vec![];
+                for axe in 0..3 {
+                    // Les quatre aretes paralleles a `axe` ; leurs deux faces, normales aux deux autres axes.
+                    let (u, w) = ((axe + 1) % 3, (axe + 2) % 3);
+                    for (su, sw) in [(-1.0f32, -1.0f32), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                        let mut nu = Vec3::ZERO;
+                        nu[u] = su;
+                        let mut nw = Vec3::ZERO;
+                        nw[w] = sw;
+                        if !vers_l_oeil(nu) && !vers_l_oeil(nw) {
+                            continue;
+                        }
+                        let (mut a, mut b) = ((nu + nw) * 50.0, (nu + nw) * 50.0);
+                        a[axe] = -50.0;
+                        b[axe] = 50.0;
+                        let (pa, pb) = (px(a), px(b));
+                        let n = ((pb - pa).length() as usize).max(2);
+                        for k in 0..=n {
+                            let t = 0.08 + 0.84 * k as f32 / n as f32;
+                            let p = pa + (pb - pa) * t;
+                            let (x, y) = (p.x as i32, p.y as i32);
+                            let trouve = (-1..=1).any(|dy| (-1..=1).any(|dx| pixel_d_arete(image.pixel((x + dx).clamp(0, l as i32 - 1) as u32, (y + dy).clamp(0, h as i32 - 1) as u32))));
+                            if !trouve {
+                                trous.push((axe, su, sw, x, y));
+                            }
+                        }
+                    }
+                }
+                assert!(trous.is_empty(), "{fichier} : aretes interrompues en {trous:?}");
+            }
+        }
+    }
+
     #[test]
     fn un_fantome_pose_sur_un_solide_ne_se_bat_pas_avec_lui() {
         let mut v = View3d::new();

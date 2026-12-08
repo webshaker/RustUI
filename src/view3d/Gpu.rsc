@@ -34,6 +34,23 @@ use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MarkerShape, MeshId, 
 #[cfg(feature = "view3d")]
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// Les faces opaques reculent selon leur pente (la technique des lignes
+/// cachees) : une face vue de face presque pas (`constant`, quelques ulp du
+/// flottant), une face rasante davantage, juste assez pour que ses propres
+/// aretes, dessinees sans decalage, passent devant elle sans clignoter (un
+/// pixel d'une ligne est a au plus un demi-pixel du trait). Une arete sous une
+/// face est cachee des qu'elle est plus loin que ce recul : bien moins d'un
+/// millimetre a 2 m vue de face, 1,5 pixel de pente de biais. Negatif : Z
+/// inverse (1 tout pres). Les traits (aretes, couche libre, traits par-dessus)
+/// ne sont plus avances vers l'oeil.
+#[cfg(feature = "view3d")]
+const RECUL_FACES: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -16, slope_scale: -1.5, clamp: 0.0 };
+
+/// Les faces translucides (Ghost) reculent moitie moins : devant l'opaque sur
+/// lequel elles sont posees, derriere leurs propres aretes.
+#[cfg(feature = "view3d")]
+const RECUL_TRANSLUCIDES: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -8, slope_scale: -0.75, clamp: 0.0 };
+
 /// Taille maximale d'un tampon (la limite courante est 256 Mo).
 #[cfg(feature = "view3d")]
 const LIMITE: usize = 128 << 20;
@@ -352,12 +369,10 @@ pub(crate) class Gpu {
             })
         };
         let sans_biais = wgpu::DepthBiasState::default();
-        let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true, wgpu::CompareFunction::GreaterEqual, sans_biais);
-        // Les translucides (Ghost) gagnent contre l'opaque sur lequel ils sont poses :
-        // avances vers l'oeil (vs_face_translucide), plus un biais selon la pente
-        // (angles rasants ; positif : Z inverse).
-        let devant = wgpu::DepthBiasState { constant: 0, slope_scale: 1.0, clamp: 0.0 };
-        let translucides = pipeline("view3d translucides", "vs_face_translucide", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, devant);
+        let faces = pipeline("view3d faces", "vs_face", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, true, wgpu::CompareFunction::GreaterEqual, RECUL_FACES);
+        // Les translucides (Ghost) gagnent contre l'opaque sur lequel ils sont
+        // poses et perdent contre les traits : ils reculent moitie moins que lui.
+        let translucides = pipeline("view3d translucides", "vs_face_translucide", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, RECUL_TRANSLUCIDES);
         let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true, wgpu::CompareFunction::GreaterEqual, sans_biais);
         let reperes_tampons = [tampon(std::mem::size_of::<SommetRepere>(), wgpu::VertexStepMode::Vertex, &REPERE)];
         let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, sans_biais);
@@ -386,7 +401,7 @@ pub(crate) class Gpu {
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::GreaterEqual,
                 stencil: Default::default(),
-                bias: sans_biais,
+                bias: RECUL_FACES,
             }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
@@ -411,7 +426,7 @@ pub(crate) class Gpu {
                 depth_write_enabled: true,
                 depth_compare: wgpu::CompareFunction::GreaterEqual,
                 stencil: Default::default(),
-                bias: sans_biais,
+                bias: RECUL_FACES,
             }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
@@ -463,7 +478,7 @@ pub(crate) class Gpu {
             layout: Some(&agencement_contours),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_face_translucide"), compilation_options: Default::default(), buffers: &faces_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: RECUL_TRANSLUCIDES }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -586,7 +601,7 @@ pub(crate) class Gpu {
             layout: Some(&agencement_ombres),
             vertex: wgpu::VertexState { module: &module, entry_point: Some("vs_face"), compilation_options: Default::default(), buffers: &faces_tampons },
             primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Ccw, cull_mode: None, ..Default::default() },
-            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: sans_biais }),
+            depth_stencil: Some(wgpu::DepthStencilState { format: DEPTH_FORMAT, depth_write_enabled: true, depth_compare: wgpu::CompareFunction::GreaterEqual, stencil: Default::default(), bias: RECUL_FACES }),
             multisample: wgpu::MultisampleState::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &module,
