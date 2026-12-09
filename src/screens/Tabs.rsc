@@ -66,8 +66,9 @@ pub class Tabs<'a> {
     }
 
     /// Marque l'onglet `tab` modifie (document non enregistre). Avec
-    /// `closable` : un point a la place de la croix, qui revient au survol de
-    /// l'onglet ; sinon « * » apres le titre. Un rang hors des titres ne
+    /// `closable` : le titre en rouge (`RED`, plus clair au survol), et un
+    /// point a la place de la croix, qui revient au survol de l'onglet ;
+    /// sinon « * » apres le titre. Un rang hors des titres ne
     /// change rien.
     pub fn modified(&mut self, tab: usize, modified: bool) -> &mut Self {
         if let Some(m) = self.modifies.get_mut(tab) {

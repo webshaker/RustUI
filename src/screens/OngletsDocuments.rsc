@@ -67,6 +67,12 @@ const APRES: f32 = 6.0;
 /// Le titre en dessous de cette place n'est plus montre.
 const TITRE_MIN: f32 = 10.0;
 const TAILLE_TITRE: f32 = 13.0;
+/// Le titre d'un document modifie (`Tabs::modified`) : le rouge de la
+/// palette, lisible sur la feuille comme sur le dos des onglets ; plus clair
+/// au survol ; sombre pour un onglet grise.
+const MODIFIE: Color = crate::colors::RED;
+const MODIFIE_SURVOL: Color = Color::from_rgb(1.0, 0.52, 0.52);
+const MODIFIE_GRISE: Color = Color::from_rgb(0.55, 0.28, 0.28);
 const LIGNE: f32 = 17.0;
 
 /// Les largeurs des onglets, en pixels entiers : chacun `naturelles[k]`
@@ -358,7 +364,15 @@ pub(crate) class OngletsDocuments {
                     let encre = if o.actif { Color::WHITE } else if !actif { TEXT_MUTED } else if survole { TEXT } else { TEXT_SECONDARY };
                     if let (Some(r), Some(Some((_, p)))) = (place.titre, etat.titres.get(k)) {
                         let r = decale(r);
-                        renderer.fill_paragraph(p, r.position(), encre, r);
+                        // Un document modifie : le titre en rouge (plus clair au
+                        // survol, attenue s'il est grise).
+                        let titre = match (o.modifie, actif, survole) {
+                            (false, _, _) => encre,
+                            (true, false, _) => MODIFIE_GRISE,
+                            (true, true, true) => MODIFIE_SURVOL,
+                            (true, true, false) => MODIFIE,
+                        };
+                        renderer.fill_paragraph(p, r.position(), titre, r);
                     }
                     let Some(croix) = place.croix.map(decale) else { continue };
                     let (cx, cy) = (croix.center_x(), croix.center_y());
@@ -637,6 +651,31 @@ mod tests {
         assert!(!clair(&sur_l_onglet, coin), "entre ses branches, le fond");
     }
 
+
+    /// Le titre d'un onglet modifie est rouge, actif ou non, survole ou non ;
+    /// les autres restent gris ou blancs.
+    #[test]
+    fn titre_rouge_si_modifie() {
+        let mut b = Barre::new(vec![onglet("piece", 0, true, true), onglet("support", 1, false, true), onglet("axe", 2, false, false)], 500.0);
+        let pl = b.places();
+        // Le pixel le plus rouge du titre (r - g).
+        let rouge = |image: &tiny_skia::Pixmap, k: usize| {
+            let r = pl[k].titre.unwrap();
+            let mut m = 0i32;
+            for y in r.y as u32..(r.y + r.height) as u32 {
+                for x in r.x as u32..(r.x + r.width) as u32 {
+                    let p = image.pixel(x, y).unwrap();
+                    m = m.max(p.red() as i32 - p.green() as i32);
+                }
+            }
+            m
+        };
+        let ailleurs = b.rendre(Point::new(495.0, 5.0));
+        assert!(rouge(&ailleurs, 0) > 80 && rouge(&ailleurs, 1) > 80, "actif et inactif modifies");
+        assert!(rouge(&ailleurs, 2) < 20, "non modifie");
+        let survol = b.rendre(pl[1].titre.unwrap().center());
+        assert!(rouge(&survol, 1) > 60, "au survol");
+    }
     /// Les images (avec `RUSTUI_CAPTURE=dossier`) : larges, serres, au
     /// minimum, avec le survol d'une croix.
     #[test]
