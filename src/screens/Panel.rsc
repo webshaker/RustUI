@@ -361,7 +361,11 @@ pub class Panel<'a, D> {
     /// la feuille, raccorde sans trait ; les autres plus sombres et plus
     /// courts, derriere le bord de la feuille, eclaircis au survol. Chaque
     /// onglet a la largeur de son titre, alignes a gauche. `.enabled(k, false)`
-    /// grise l'onglet `k` (texte attenue).
+    /// grise l'onglet `k` (texte attenue) ; `.tooltip(k, texte)` lui donne une
+    /// bulle ; `.modified(k, true)` le marque modifie. `.closable(on_close)`
+    /// en fait des onglets de documents, facon navigateur (une croix par
+    /// onglet, largeurs bornees qui retrecissent quand la barre est pleine :
+    /// voir `Tabs::closable`).
     ///
     /// ```ignore
     /// p.add_tabs(TabsPosition::Bottom, &["Arbre", "Simulation"], doc.onglet, |d: &mut Doc, k| d.onglet = k, |p, k| match k {
@@ -369,6 +373,14 @@ pub class Panel<'a, D> {
     ///     _ => { p.add_scroll(|p| axes(p, doc)); }
     /// })
     /// .enabled(1, !doc.axes.is_empty());
+    ///
+    /// // Des documents :
+    /// let titres: Vec<&str> = doc.fichiers.iter().map(|f| f.nom.as_str()).collect();
+    /// let t = p.add_tabs(TabsPosition::Top, &titres, doc.actif, |d: &mut Doc, k| d.actif = k, |p, k| vue(p, &doc.fichiers[k]));
+    /// t.closable(|d: &mut Doc, k| d.fermer(k));
+    /// for (k, f) in doc.fichiers.iter().enumerate() {
+    ///     t.modified(k, f.modifie).tooltip(k, f.chemin.display().to_string());
+    /// }
     /// ```
     pub fn add_tabs(
         &mut self,
@@ -396,7 +408,8 @@ pub class Panel<'a, D> {
             .collect();
         let mut p = Panel::new(self.actions, false);
         fill(&mut p, active);
-        self.items.push(Item::Tabs(Tabs { position, onglets, contenu: p.contenu(true) }));
+        let modifies = vec![false; titles.len()];
+        self.items.push(Item::Tabs(Tabs { position, onglets, contenu: p.contenu(true), fermer: None, fermetures: None, modifies }));
         match self.items.last_mut() {
             Some(Item::Tabs(t)) => t,
             _ => unreachable!(),
@@ -801,6 +814,12 @@ pub class Panel<'a, D> {
                 Item::Input(mut t) => {
                     if let Some(f) = t.soumettre.take() {
                         t.sur_entree = Some(enregistrer(actions, Action::Brute(f)));
+                    }
+                    t.view()
+                }
+                Item::Tabs(mut t) => {
+                    if let Some(f) = t.fermer.take() {
+                        t.fermetures = Some((0..t.onglets.len()).map(|k| Some(Msg::Action(enregistrer(actions, Action::Brute(f(k)))))).collect());
                     }
                     t.view()
                 }

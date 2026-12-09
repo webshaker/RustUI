@@ -117,7 +117,7 @@ impl Text {
 }
 
 /// La bulle d'un texte : 500 px au plus, a la ligne aux mots.
-fn bulle_style<'a>(t: String) -> Element<'a, Msg> {
+pub(crate) fn bulle_style<'a>(t: String) -> Element<'a, Msg> {
     container(text(t).size(12).width(500).wrapping(iced::advanced::text::Wrapping::WordOrGlyph))
         .padding(8)
         .style(|_| container::Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() })

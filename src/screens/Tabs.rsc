@@ -3,14 +3,18 @@
 //! hauteur restante. L'onglet actif est lu dans les donnees ; un clic sur un
 //! autre onglet appelle l'action de l'application.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use iced::border::Radius;
-use iced::widget::{button, column, container, row, text, Space};
+use iced::widget::{button, column, container, row, text, tooltip, Space};
 use iced::{Alignment, Border, Color, Element, Length, Padding};
 
 use crate::colors::{TEXT, TEXT_MUTED, TEXT_SECONDARY};
 
 import { Msg } from "./Panel.rsc";
-import { Button } from "./items.rsc";
+import { Button, bulle_style } from "./items.rsc";
+import { OngletsDocuments, BulleOnglet, Onglet, Partage } from "./OngletsDocuments.rsc";
 
 /// Ou se trouve la barre d'onglets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,11 +25,66 @@ pub enum TabsPosition {
     Bottom,
 }
 
-/// Des onglets, a regler ensuite (`enabled`).
+/// Pour un rang d'onglet, une action sur les donnees (`Box<dyn Fn(&mut D)>` en `Any`).
+pub(crate) type ActionParOnglet = Box<dyn Fn(usize) -> Box<dyn std::any::Any>>;
+
+/// Des onglets, a regler ensuite (`enabled`, `closable`, `modified`, `tooltip`).
 pub class Tabs<'a> {
     pub(crate) position: TabsPosition,
     pub(crate) onglets: Vec<Button>,
     pub(crate) contenu: Element<'a, Msg>,
+    /// `closable` : pour l'onglet `k`, l'action de sa croix, un
+    /// `Box<dyn Fn(&mut D)>` en `Any` (le type des donnees n'est connu que du
+    /// panneau, qui l'enregistre a l'affichage : `fermetures`, le message de
+    /// chaque croix ; le moteur le reconnait a l'appel, comme `Input::on_submit`).
+    pub(crate) fermer: Option<ActionParOnglet>,
+    pub(crate) fermetures: Option<Vec<Option<Msg>>>,
+    pub(crate) modifies: Vec<bool>,
+
+    /// Des onglets de documents, facon navigateur : une croix par onglet ; un
+    /// clic sur elle (ou un clic du milieu sur l'onglet) appelle
+    /// `on_close(d, k)` (par `Window::around_actions`) sans choisir l'onglet :
+    /// l'application ferme le document, ou demande d'abord s'il faut
+    /// l'enregistrer. Chaque onglet a la largeur de son titre, 200 px au plus ;
+    /// quand ils ne tiennent pas dans la barre, les plus larges retrecissent
+    /// d'abord, jusqu'a une meme largeur pour tous, le titre coupe par « … »
+    /// (son titre entier en bulle au survol). Jamais sous 40 px (au-dela, la
+    /// barre est coupee a droite) ; sous 60 px, seul l'onglet actif garde sa
+    /// croix. Un onglet se choisit a l'appui du bouton, comme dans un
+    /// navigateur. Un onglet grise (`enabled`) n'a pas de croix. Sans cet
+    /// appel, les onglets restent ceux d'avant (largeur du titre, pas de
+    /// croix). `D` est le type des donnees de la fenetre : l'ecrire dans la
+    /// fermeture (`|d: &mut Doc, k| ...`).
+    pub fn closable<D: 'static>(&mut self, on_close: impl Fn(&mut D, usize) + 'static) -> &mut Self {
+        let f = Rc::new(on_close);
+        self.fermer = Some(Box::new(move |k| {
+            let f = f.clone();
+            let action: Box<dyn Fn(&mut D)> = Box::new(move |d| f(d, k));
+            Box::new(action) as Box<dyn std::any::Any>
+        }));
+        self
+    }
+
+    /// Marque l'onglet `tab` modifie (document non enregistre). Avec
+    /// `closable` : un point a la place de la croix, qui revient au survol de
+    /// l'onglet ; sinon « * » apres le titre. Un rang hors des titres ne
+    /// change rien.
+    pub fn modified(&mut self, tab: usize, modified: bool) -> &mut Self {
+        if let Some(m) = self.modifies.get_mut(tab) {
+            *m = modified;
+        }
+        self
+    }
+
+    /// Une bulle au survol de l'onglet `tab` (le chemin du fichier). Avec
+    /// `closable`, elle suit la souris et remplace celle du titre coupe. Un
+    /// rang hors des titres ne change rien.
+    pub fn tooltip(&mut self, tab: usize, text: impl Into<String>) -> &mut Self {
+        if let Some(b) = self.onglets.get_mut(tab) {
+            b.tooltip(text);
+        }
+        self
+    }
 
     /// Faux : l'onglet `tab` (rang dans les titres) est grise et ne se
     /// choisit pas. Un rang hors des titres ne change rien.
@@ -77,35 +136,70 @@ pub class Tabs<'a> {
             .height(Length::Fill)
             .style(move |_| container::Style { background: Some(FEUILLE.into()), border: Border { radius: coins(false, 3.0), ..Default::default() }, ..Default::default() });
         let feuille = container(cadre(interieur.into(), (!haut, haut), coins(false, 4.0))).width(Length::Fill).height(Length::Fill);
-        let mut barre = row![].width(Length::Fill).align_y(if haut { Alignment::End } else { Alignment::Start });
-        let mut premier = true;
-        for b in self.onglets {
-            // Avant chaque onglet, un bout du bord de la feuille.
-            barre = barre.push(trait_(Length::Fixed(if premier { 8.0 } else { 3.0 })));
-            premier = false;
-            if b.selected {
-                let titre = container(text(b.label).size(13).line_height(HAUTEUR_TITRE).color(Color::WHITE))
-                    .padding([6, 16])
-                    .style(move |_| container::Style { background: Some(FEUILLE.into()), border: Border { radius: coins(true, 3.0), ..Default::default() }, ..Default::default() });
-                barre = barre.push(cadre(titre.into(), (haut, !haut), coins(true, 4.0)));
-                continue;
+        let barre: Element<'a, Msg> = match self.fermetures {
+            // Des documents (`closable`) : la barre facon navigateur.
+            Some(fermetures) => {
+                let partage = Rc::new(RefCell::new(Partage::default()));
+                let mut bulles = vec![];
+                let onglets = self
+                    .onglets
+                    .into_iter()
+                    .zip(self.modifies)
+                    .zip(fermetures)
+                    .map(|((b, modifie), fermer)| {
+                        bulles.push(match b.tooltip {
+                            Some(t) => (bulle_style(t), true),
+                            None => (bulle_style(b.label.clone()), false),
+                        });
+                        Onglet { fermer: fermer.filter(|_| b.msg.is_some()), titre: b.label, choisir: b.msg, actif: b.selected, modifie }
+                    })
+                    .collect();
+                let barre = OngletsDocuments::new(onglets, haut, partage.clone());
+                tooltip(barre, BulleOnglet::new(bulles, partage), tooltip::Position::FollowCursor).delay(std::time::Duration::from_millis(500)).into()
             }
-            let actif = b.msg.is_some();
-            let mut bouton = button(text(b.label).size(13).line_height(HAUTEUR_TITRE)).padding([4, 14]).style(move |_, statut| {
-                let survol = actif && matches!(statut, button::Status::Hovered | button::Status::Pressed);
-                button::Style {
-                    background: Some(if survol { DOS_SURVOL } else { DOS }.into()),
-                    text_color: if !actif { TEXT_MUTED } else if survol { TEXT } else { TEXT_SECONDARY },
-                    border: Border { radius: coins(true, 3.0), ..Default::default() },
-                    ..Default::default()
+            None => {
+                let mut barre = row![].width(Length::Fill).align_y(if haut { Alignment::End } else { Alignment::Start });
+                let mut premier = true;
+                for (mut b, modifie) in self.onglets.into_iter().zip(self.modifies) {
+                    // Avant chaque onglet, un bout du bord de la feuille.
+                    barre = barre.push(trait_(Length::Fixed(if premier { 8.0 } else { 3.0 })));
+                    premier = false;
+                    if modifie {
+                        b.label.push_str(" *");
+                    }
+                    // Avec une bulle (`Tabs::tooltip`) sous l'onglet.
+                    let bulle = b.tooltip.take();
+                    let avec_bulle = move |e: Element<'a, Msg>| -> Element<'a, Msg> {
+                        match bulle {
+                            Some(t) => tooltip(e, bulle_style(t), tooltip::Position::Bottom).into(),
+                            None => e,
+                        }
+                    };
+                    if b.selected {
+                        let titre = container(text(b.label).size(13).line_height(HAUTEUR_TITRE).color(Color::WHITE))
+                            .padding([6, 16])
+                            .style(move |_| container::Style { background: Some(FEUILLE.into()), border: Border { radius: coins(true, 3.0), ..Default::default() }, ..Default::default() });
+                        barre = barre.push(avec_bulle(cadre(titre.into(), (haut, !haut), coins(true, 4.0))));
+                        continue;
+                    }
+                    let actif = b.msg.is_some();
+                    let mut bouton = button(text(b.label).size(13).line_height(HAUTEUR_TITRE)).padding([4, 14]).style(move |_, statut| {
+                        let survol = actif && matches!(statut, button::Status::Hovered | button::Status::Pressed);
+                        button::Style {
+                            background: Some(if survol { DOS_SURVOL } else { DOS }.into()),
+                            text_color: if !actif { TEXT_MUTED } else if survol { TEXT } else { TEXT_SECONDARY },
+                            border: Border { radius: coins(true, 3.0), ..Default::default() },
+                            ..Default::default()
+                        }
+                    });
+                    if let Some(m) = b.msg {
+                        bouton = bouton.on_press(m);
+                    }
+                    barre = barre.push(avec_bulle(cadre(bouton.into(), (true, true), coins(true, 4.0))));
                 }
-            });
-            if let Some(m) = b.msg {
-                bouton = bouton.on_press(m);
+                barre.push(trait_(Length::Fill)).into()
             }
-            barre = barre.push(cadre(bouton.into(), (true, true), coins(true, 4.0)));
-        }
-        barre = barre.push(trait_(Length::Fill));
+        };
         let tout = match self.position {
             TabsPosition::Top => column![barre, feuille],
             TabsPosition::Bottom => column![feuille, barre],
@@ -118,12 +212,12 @@ pub class Tabs<'a> {
 /// sur des pixels entiers (sinon ils sont flous, a cheval sur deux).
 const HAUTEUR_TITRE: text::LineHeight = text::LineHeight::Absolute(iced::Pixels(17.0));
 /// La feuille et l'onglet actif.
-const FEUILLE: Color = Color::from_rgb(0.165, 0.165, 0.175);
+pub(crate) const FEUILLE: Color = Color::from_rgb(0.165, 0.165, 0.175);
 /// Les onglets ranges derriere (et au survol).
-const DOS: Color = Color::from_rgb(0.095, 0.095, 0.105);
-const DOS_SURVOL: Color = Color::from_rgb(0.13, 0.13, 0.145);
+pub(crate) const DOS: Color = Color::from_rgb(0.095, 0.095, 0.105);
+pub(crate) const DOS_SURVOL: Color = Color::from_rgb(0.13, 0.13, 0.145);
 /// Le bord de la feuille et des onglets.
-const TRAIT: Color = Color::from_rgb(0.30, 0.30, 0.34);
+pub(crate) const TRAIT: Color = Color::from_rgb(0.30, 0.30, 0.34);
 
 #[cfg(all(test, feature = "testing"))]
 mod tests {
