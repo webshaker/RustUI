@@ -407,7 +407,10 @@ pub class View2d {
     /// `Key` pour les touches enfoncees et relachees, curseur sur la vue,
     /// sans Ctrl, Alt ni Logo (ceux-la restent aux raccourcis de la fenetre),
     /// tant qu'il n'y a pas eu de clic ailleurs depuis le dernier clic dans la
-    /// vue. Elles sont capturees. Non par defaut.
+    /// vue. Elles sont capturees, sauf un raccourci declare
+    /// (`Window::add_shortcut`, celui de l'ecran affiche) : comme un
+    /// accelerateur de menu, il passe avant, la fenetre l'execute une fois et
+    /// la vue ne publie rien pour lui. Non par defaut.
     pub fn set_key_events(&mut self, on: bool) {
         self.cles_application = on;
     }

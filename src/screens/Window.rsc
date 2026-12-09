@@ -127,6 +127,53 @@ impl Raccourci {
     }
 }
 
+thread_local! {
+    /// Les touches que la fenetre prend en ce moment, relevees a chaque
+    /// affichage (`Moteur::vue`) : les raccourcis de l'ecran affiche et de la
+    /// fenetre ; avec une modale, seulement Echap ; Echap aussi quand un menu
+    /// ou un menu contextuel est ouvert (il le ferme).
+    static TOUCHES_DE_LA_FENETRE: RefCell<Vec<Raccourci>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Vrai si la fenetre prend cet appui (un raccourci declare, comme un
+/// accelerateur de menu) : une vue qui garde les touches pour l'application
+/// (`View3d::set_key_events`, `View2d`) le laisse passer sans le capturer,
+/// et la fenetre execute le raccourci, une seule fois.
+#[cfg_attr(not(any(feature = "view3d", feature = "view2d")), allow(dead_code))]
+pub(crate) fn touche_de_la_fenetre(touche: &Key, m: Modifiers) -> bool {
+    TOUCHES_DE_LA_FENETRE.with(|t| t.borrow().iter().any(|r| r.correspond(touche, m)))
+}
+
+/// Pour une vue qui prend les touches : vrai si cet appui (`appui`) ou ce
+/// relache est a laisser a la fenetre. Un appui laisse est retenu dans
+/// `laissees`, pour laisser aussi son relache (meme si les raccourcis ont
+/// change entre-temps : une modale ouverte par le raccourci).
+#[cfg_attr(not(any(feature = "view3d", feature = "view2d")), allow(dead_code))]
+pub(crate) fn laisser_a_la_fenetre(laissees: &mut Vec<Key>, touche: &Key, m: Modifiers, appui: bool) -> bool {
+    // Maj relachee avant la lettre : « A » puis « a ».
+    let meme = |a: &Key| match (a.as_ref(), touche.as_ref()) {
+        (Key::Character(a), Key::Character(b)) => a.to_lowercase() == b.to_lowercase(),
+        _ => a == touche,
+    };
+    if appui {
+        let prise = touche_de_la_fenetre(touche, m);
+        if prise && !laissees.iter().any(meme) {
+            laissees.push(touche.clone());
+        }
+        prise
+    } else if let Some(k) = laissees.iter().position(meme) {
+        laissees.remove(k);
+        true
+    } else {
+        false
+    }
+}
+
+/// Remplace les touches que la fenetre prend (a l'affichage, et pour les tests).
+pub(crate) fn prendre_les_touches(touches: Vec<Raccourci>) {
+    TOUCHES_DE_LA_FENETRE.with(|t| *t.borrow_mut() = touches);
+}
+
 type TitreSelon<D> = Box<dyn Fn(&D) -> String>;
 pub(crate) type Raccourcis<D> = Vec<(Raccourci, Box<dyn Fn(&mut D)>)>;
 type Condition<D> = Box<dyn Fn(&D) -> bool>;
@@ -406,6 +453,19 @@ impl<D: 'static> Moteur<D> {
         self.fenetre.modales.iter().any(|(quand, _, _)| quand(&self.doc))
     }
 
+    /// Les touches que `Msg::Key` traiterait maintenant (voir
+    /// `touche_de_la_fenetre`) : les raccourcis de l'ecran (`ecran`) et de la
+    /// fenetre, Echap seul avec une modale, Echap pour fermer un menu.
+    fn touches_prises(&self, ecran: &Raccourcis<D>) -> Vec<Raccourci> {
+        let modale = self.modale();
+        let echap = |r: &Raccourci| r.touche == Touche::Nommee(Named::Escape);
+        let mut t: Vec<Raccourci> = ecran.iter().chain(&self.fenetre.raccourcis).map(|(r, _)| r).filter(|r| !modale || echap(r)).cloned().collect();
+        if self.menu_ouvert.is_some() || self.fenetre.contextes.iter().any(|(quand, _, _)| quand(&self.doc)) {
+            t.push(Raccourci { ctrl: false, shift: false, alt: false, touche: Touche::Nommee(Named::Escape) });
+        }
+        t
+    }
+
     pub(crate) fn mise_a_jour(&mut self, m: Msg) -> Task<Msg> {
         let tache = self.traiter(m);
         // Un menu contextuel qui vient de s'ouvrir retient la souris.
@@ -597,6 +657,7 @@ impl<D: 'static> Moteur<D> {
         self.decoupages.borrow_mut().clear();
         let (id, ecran) = &self.fenetre.ecrans[self.ecran()];
         let (id, ecran): (&str, _) = (id, ecran.borrow());
+        prendre_les_touches(self.touches_prises(&ecran.raccourcis));
         let (mut menus, mut boutons) = (vec![], vec![]);
         if let Some(f) = &ecran.menu {
             let mut barre = MenuBar::new(&self.actions);
@@ -903,6 +964,39 @@ mod tests {
         assert_eq!(m.doc.compteur, 11, "la modale garde le clavier");
         let _ = m.mise_a_jour(Msg::Key(Key::Named(Named::Escape), Modifiers::empty()));
         assert!(m.doc.titre.is_empty(), "sauf Escape");
+    }
+
+    /// L'affichage publie les touches que la fenetre prend (pour les vues qui
+    /// gardent les touches) : les raccourcis de l'ecran et de la fenetre ;
+    /// avec une modale, Echap seul. Une vue laisse l'appui et son relache.
+    #[test]
+    fn les_touches_que_la_fenetre_prend() {
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let a = w.add_screen("a");
+        a.add_shortcut("R", |d: &mut Doc| d.compteur += 10);
+        w.add_shortcut("F1", |d: &mut Doc| d.compteur += 1);
+        w.add_shortcut("Escape", |d: &mut Doc| d.titre.clear());
+        w.add_modal(|d: &Doc| !d.titre.is_empty(), 300.0, |_, _, _| {});
+        let mut m = Moteur::new(w, Doc::default());
+        let rien = Modifiers::empty();
+        let (f1, r, echap, l) = (Key::Named(Named::F1), Key::Character("r".into()), Key::Named(Named::Escape), Key::Character("m".into()));
+        drop(m.vue());
+        assert!(touche_de_la_fenetre(&f1, rien) && touche_de_la_fenetre(&r, rien) && touche_de_la_fenetre(&echap, rien));
+        assert!(!touche_de_la_fenetre(&l, rien), "pas un raccourci");
+        assert!(!touche_de_la_fenetre(&f1, Modifiers::SHIFT), "Maj+F1 n'est pas F1");
+        m.doc.titre = "modale".into();
+        drop(m.vue());
+        assert!(!touche_de_la_fenetre(&f1, rien) && !touche_de_la_fenetre(&r, rien), "la modale garde le clavier");
+        assert!(touche_de_la_fenetre(&echap, rien), "sauf Echap");
+
+        // L'appui laisse, puis son relache ; « R » relache apres Maj : « r ».
+        prendre_les_touches(vec![Raccourci::lire("Shift+R").unwrap()]);
+        let mut laissees = vec![];
+        assert!(laisser_a_la_fenetre(&mut laissees, &Key::Character("R".into()), Modifiers::SHIFT, true));
+        assert!(!laisser_a_la_fenetre(&mut laissees, &l, rien, false), "une autre touche");
+        prendre_les_touches(vec![]);
+        assert!(laisser_a_la_fenetre(&mut laissees, &r, rien, false), "le relache, meme si les raccourcis ont change");
+        assert!(!laisser_a_la_fenetre(&mut laissees, &r, rien, false), "une seule fois");
     }
 
     /// Un panneau cache laisse sa place ; un widget a evenements les rend a son action.

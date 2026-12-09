@@ -81,6 +81,9 @@ pub(crate) struct Etat3d {
     /// Le dernier clic a eu lieu hors de la vue (dans l'editeur...) : les
     /// touches ne sont plus pour elle jusqu'au prochain clic dedans.
     ailleurs: bool,
+    /// Les touches dont l'appui a ete laisse a la fenetre (un raccourci) :
+    /// leur relache aussi.
+    laissees: Vec<keyboard::Key>,
     /// Le dernier `View3d::claim_keys` vu.
     reprise_cles: u64,
     /// La derniere `View3d::signature_preparation` vue a un dessin.
@@ -900,11 +903,19 @@ pub(crate) class Programme {
                     }
                     return (event::Status::Captured, Some(s));
                 }
+                // Un raccourci de la fenetre passe avant l'application, comme
+                // un accelerateur de menu : non capture, la fenetre l'execute.
+                if self.vue.cles_application && ici && crate::screens::laisser_a_la_fenetre(&mut etat.laissees, &key, modifiers, true) {
+                    return (event::Status::Ignored, None);
+                }
                 if let Some(s) = self.touche_application(ici, key, modifiers, true) {
                     return (event::Status::Captured, Some(s));
                 }
             }
             iced::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
+                if crate::screens::laisser_a_la_fenetre(&mut etat.laissees, &key, modifiers, false) {
+                    return (event::Status::Ignored, None);
+                }
                 let ici = cursor.is_over(bounds) && !etat.ailleurs;
                 if let Some(s) = self.touche_application(ici, key, modifiers, false) {
                     return (event::Status::Captured, Some(s));
@@ -1274,6 +1285,41 @@ mod tests {
         let (o1, o2) = (vue.camera.oeil(), centre.oeil());
         assert!((o2 - o1).dot(vue.camera.avant()).abs() < 1e-4, "l'oeil glisse dans son plan");
 
+    }
+
+    /// Un raccourci de la fenetre (F1) passe avant l'application : l'appui et
+    /// son relache ne sont pas captures (la fenetre les voit) et la vue ne
+    /// publie rien ; une autre touche (« m ») reste a l'application.
+    #[test]
+    fn les_raccourcis_passent_avant_l_application() {
+        use keyboard::key::Named;
+        let mut vue = scene(Navigation::Default);
+        vue.set_key_events(true);
+        let mut etat = Etat3d::default();
+        crate::screens::prendre_les_touches(vec![crate::screens::Raccourci::lire("F1").unwrap()]);
+        let c = Point::new(200.0, 150.0);
+        let evenement = |key: keyboard::Key, appui: bool| {
+            let (physical_key, location, modifiers) = (keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), keyboard::Location::Standard, keyboard::Modifiers::empty());
+            iced::Event::Keyboard(if appui {
+                keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key, location, repeat: false, modifiers, text: None }
+            } else {
+                keyboard::Event::KeyReleased { key: key.clone(), modified_key: key, physical_key, location, modifiers }
+            })
+        };
+        let reagir = |etat: &mut Etat3d, key: keyboard::Key, appui: bool| {
+            let (mut publies, mut redessin) = (vec![], false);
+            let (statut, sortie) = Programme { vue: vue.clone() }.reagir(etat, evenement(key, appui), B, mouse::Cursor::Available(c), &mut publies, &mut redessin);
+            publies.extend(sortie);
+            (statut, publies.iter().any(|s| matches!(s, Sortie::Event(View3dEvent::Key { .. }))))
+        };
+        let f1 = keyboard::Key::Named(Named::F1);
+        assert_eq!(reagir(&mut etat, f1.clone(), true), (event::Status::Ignored, false), "F1 a la fenetre");
+        assert_eq!(reagir(&mut etat, f1, false), (event::Status::Ignored, false), "son relache aussi");
+        let m = keyboard::Key::Character("m".into());
+        assert_eq!(reagir(&mut etat, m.clone(), true), (event::Status::Captured, true), "m a l'application");
+        assert_eq!(reagir(&mut etat, m, false), (event::Status::Captured, true));
+        crate::screens::prendre_les_touches(vec![]);
+        assert_eq!(reagir(&mut etat, keyboard::Key::Named(Named::F1), true), (event::Status::Captured, true), "sans raccourci F1, a l'application");
     }
 
     #[test]

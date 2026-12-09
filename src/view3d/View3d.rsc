@@ -1268,8 +1268,12 @@ pub class View3d {
     /// Envoyer les touches a l'application (`View3dEvent::Key`, non par
     /// defaut) : celles que la vue ne prend pas, sans Ctrl, Alt ni Logo, quand
     /// le curseur est sur la vue et que le dernier clic n'a pas eu lieu
-    /// ailleurs. Elles sont alors capturees : les raccourcis de la fenetre ne
-    /// les voient pas. (Un autre widget qui a le focus, l'editeur, les recoit
+    /// ailleurs. Elles sont alors capturees, sauf un raccourci declare
+    /// (`Window::add_shortcut`, celui de l'ecran affiche ; Echap seul sous une
+    /// modale) : comme un accelerateur de menu, il passe avant, la fenetre
+    /// l'execute une fois et la vue ne publie rien pour son appui ni son
+    /// relache. Les touches de navigation SketchUp passent encore avant lui.
+    /// (Un autre widget qui a le focus, l'editeur, les recoit
     /// quand meme : c'est pourquoi un clic ailleurs les rend.)
     pub fn set_key_events(&mut self, on: bool) {
         self.cles_application = on;

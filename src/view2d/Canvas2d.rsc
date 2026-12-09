@@ -67,6 +67,9 @@ pub(crate) struct Etat2d {
     /// Le dernier clic a eu lieu hors de la vue : les touches ne sont plus
     /// pour elle jusqu'au prochain clic dedans (ou `claim_keys`).
     ailleurs: bool,
+    /// Les touches dont l'appui a ete laisse a la fenetre (un raccourci) :
+    /// leur relache aussi.
+    laissees: Vec<keyboard::Key>,
     reprise_cles: u64,
     fond: canvas::Cache,
     contenu: canvas::Cache,
@@ -84,6 +87,7 @@ impl Default for Etat2d {
             dernier_clic: None,
             ailleurs: false,
             reprise_cles: 0,
+            laissees: Vec::new(),
             fond: canvas::Cache::new(),
             contenu: canvas::Cache::new(),
             cle_fond: Cell::new(None),
@@ -182,10 +186,18 @@ pub(crate) class Programme2d {
                     return capture(None);
                 }
                 if self.vue.cles_application {
+                    // Un raccourci de la fenetre passe avant l'application, comme
+                    // un accelerateur de menu : non capture, la fenetre l'execute.
+                    if crate::screens::laisser_a_la_fenetre(&mut etat.laissees, &key, modifiers, true) {
+                        return (event::Status::Ignored, None);
+                    }
                     return capture(self.sortie(camera, None, Some(View2dEvent::Key { key, modifiers, pressed: true })));
                 }
             }
             canvas::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
+                if crate::screens::laisser_a_la_fenetre(&mut etat.laissees, &key, modifiers, false) {
+                    return (event::Status::Ignored, None);
+                }
                 let ici = cursor.is_over(bounds) && !etat.ailleurs;
                 if self.vue.cles_application && ici && !modifiers.control() && !modifiers.alt() && !modifiers.logo() {
                     return capture(self.sortie(camera, None, Some(View2dEvent::Key { key, modifiers, pressed: false })));
@@ -788,6 +800,35 @@ mod tests {
         assert_eq!(s[0].camera, Some(c));
         vue.set_camera(c);
         assert!(vue.cadrage.is_none());
+    }
+
+    /// Un raccourci de la fenetre (F1) passe avant l'application : appui et
+    /// relache non captures, rien de publie ; « m » reste a l'application.
+    #[test]
+    fn les_raccourcis_passent_avant_l_application() {
+        use keyboard::key::Named;
+        let mut vue = plan();
+        vue.set_key_events(true);
+        let mut etat = Etat2d::default();
+        crate::screens::prendre_les_touches(vec![crate::screens::Raccourci::lire("F1").unwrap()]);
+        let c = Point::new(200.0, 150.0);
+        let reagir = |etat: &mut Etat2d, key: keyboard::Key, appui: bool| {
+            let (physical_key, location, modifiers) = (keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified), keyboard::Location::Standard, keyboard::Modifiers::empty());
+            let ev = if appui {
+                keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key, location, repeat: false, modifiers, text: None }
+            } else {
+                keyboard::Event::KeyReleased { key: key.clone(), modified_key: key, physical_key, location, modifiers }
+            };
+            let (statut, s) = Programme2d { vue: vue.clone() }.reagir(etat, canvas::Event::Keyboard(ev), B, mouse::Cursor::Available(c));
+            (statut, matches!(s.and_then(|s| s.event), Some(View2dEvent::Key { .. })))
+        };
+        let f1 = keyboard::Key::Named(Named::F1);
+        assert_eq!(reagir(&mut etat, f1.clone(), true), (event::Status::Ignored, false), "F1 a la fenetre");
+        assert_eq!(reagir(&mut etat, f1, false), (event::Status::Ignored, false), "son relache aussi");
+        let m = keyboard::Key::Character("m".into());
+        assert_eq!(reagir(&mut etat, m.clone(), true), (event::Status::Captured, true), "m a l'application");
+        assert_eq!(reagir(&mut etat, m, false), (event::Status::Captured, true));
+        crate::screens::prendre_les_touches(vec![]);
     }
 
     #[test]
