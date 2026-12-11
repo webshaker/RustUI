@@ -16,6 +16,7 @@
 use std::path::PathBuf;
 
 import { Action, Actions, Msg, enregistrer } from "./Panel.rsc";
+import { nommer_cible } from "./chrono.rsc";
 
 /// Une entree : son icone, son libelle, son message.
 #[cfg_attr(not(feature = "image"), allow(dead_code))]
@@ -48,7 +49,7 @@ pub class ImageMenu<'a, D> {
     pub fn entry(&mut self, icon: impl Into<PathBuf>, label: impl Into<String>, action: impl Fn(&mut D) + 'static) -> &mut Self {
         let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
         let libelle: String = label.into();
-        super::chrono::nommer(i, || format!("menu « {libelle} »"));
+        nommer_cible(i, || format!("menu « {libelle} »"));
         self.entrees.push(ElementImage::Entree(EntreeImage { icone: icon.into(), libelle, message: Msg::Action(i) }));
         self
     }

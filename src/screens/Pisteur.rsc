@@ -11,6 +11,8 @@ use iced::advanced::{Clipboard, Shell, Widget, overlay, renderer};
 use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
 
 import { Msg } from "./Panel.rsc";
+import { chrono_actif, chrono_debut_dessin, chrono_entree, chrono_etape, chrono_fin_dessin } from "./chrono.rsc";
+import { Stage } from "./Timing.rsc";
 
 pub(crate) class Pisteur<'a, Theme, Renderer> {
     contenu: Element<'a, Msg, Theme, Renderer>,
@@ -42,11 +44,11 @@ pub(crate) class Pisteur<'a, Theme, Renderer> {
         }
 
         fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-            let debut = super::chrono::actif().then(std::time::Instant::now);
+            let debut = chrono_actif().then(std::time::Instant::now);
             let noeud = self.contenu.as_widget_mut().layout(&mut tree.children[0], renderer, limits);
             self.taille.set(noeud.size());
             if let Some(d) = debut {
-                super::chrono::etape(d, super::Stage::Layout);
+                chrono_etape(d, Stage::Layout);
             }
             noeud
         }
@@ -69,15 +71,15 @@ pub(crate) class Pisteur<'a, Theme, Renderer> {
             if let Event::Mouse(mouse::Event::CursorMoved { position }) = event {
                 self.souris.set(*position);
             }
-            super::chrono::entree(event);
+            chrono_entree(event);
             self.contenu.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
         }
 
         fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
-            let debut = super::chrono::debut_dessin();
+            let debut = chrono_debut_dessin();
             self.contenu.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
             if let Some(d) = debut {
-                super::chrono::fin_dessin(d);
+                chrono_fin_dessin(d);
             }
         }
 

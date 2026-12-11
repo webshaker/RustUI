@@ -21,6 +21,7 @@ use iced::{Border, Color, Element, Length, Point, Size};
 
 use crate::colors::*;
 import { Action, Actions, Msg, enregistrer } from "./Panel.rsc";
+import { nommer_cible } from "./chrono.rsc";
 
 /// Hauteur d'une entree : padding 7 + texte 13 + padding 7, plus l'espacement.
 const HAUTEUR_ITEM: f32 = 31.0;
@@ -52,7 +53,7 @@ pub class ContextMenu<'a, D> {
     fn ajouter(&mut self, label: impl Into<Cow<'static, str>>, coche: Option<bool>, action: impl Fn(&mut D) + 'static) -> &mut Self {
         let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
         let label = label.into();
-        super::chrono::nommer(i, || format!("menu contextuel « {label} »"));
+        nommer_cible(i, || format!("menu contextuel « {label} »"));
         self.entrees.push(Entree::Item { label, message: Some(Msg::ContextItem(self.menu, i)), coche });
         self
     }

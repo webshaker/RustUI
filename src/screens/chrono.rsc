@@ -20,165 +20,10 @@ use std::time::{Duration, Instant};
 
 use iced::{Event, Point, keyboard, mouse};
 
-/// Ce qui a lance la mesure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TimingKind {
-    /// Une entree ponctuelle (clic, touche) ou un message sans entree
-    /// (minuterie, dialogue de fichier) : jusqu'a la premiere image qui suit
-    /// son action.
-    Event,
-    /// Un mouvement continu : glisser (bouton tenu), suite de crans de
-    /// molette (moins de 300 ms entre deux). Un seul rapport pour tout le
-    /// geste, a sa fin.
-    Gesture,
-    /// Une image sans entree ni message : redessin demande par un widget
-    /// (survol, lancer de rayons qui s'accumule, pieces preparees qui
-    /// arrivent).
-    Frame,
-}
+import { Stage, Timing, TimingKind } from "./Timing.rsc";
+import { View3dTiming } from "./View3dTiming.rsc";
 
-/// Une etape du traitement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Stage {
-    /// Les actions de l'application (les closures appelees, `around_actions` compris).
-    Update,
-    /// La construction de la vue (les remplissages des panneaux).
-    View,
-    /// La mise en page de l'arbre des widgets.
-    Layout,
-    /// Le dessin de l'arbre des widgets (enregistrement des primitives).
-    Draw,
-    /// La preparation des View3d (envoi des maillages et des matrices, lancer de rayons).
-    Prepare3d,
-    /// L'encodage des passes des View3d.
-    Render3d,
-    /// Le reste : attente de la carte graphique et de la presentation,
-    /// systeme, temps entre deux evenements pendant un geste.
-    Other,
-}
-
-impl fmt::Display for Stage {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Stage::Update => "action",
-            Stage::View => "vue",
-            Stage::Layout => "mise en page",
-            Stage::Draw => "dessin",
-            Stage::Prepare3d => "preparation 3D",
-            Stage::Render3d => "encodage 3D",
-            Stage::Other => "reste (GPU, presentation, attente)",
-        })
-    }
-}
-
-/// Une View3d dessinee pendant la mesure (temps additionnes sur les images).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct View3dTiming {
-    /// Son style de rendu a la derniere image (`Shaded`, `RayTraced`...).
-    pub style: String,
-    /// Temps CPU de preparation (`prepare` : maillages, matrices, lancer de
-    /// rayons), sur toutes les images.
-    pub prepare: Duration,
-    /// Temps CPU d'encodage de ses passes, sur toutes les images.
-    pub render: Duration,
-    /// Triangles dessines a la derniere image (ombres comprises).
-    pub triangles: u64,
-    /// Les preparations de pieces en cours hors du fil de l'interface, au plus.
-    pub pending_preparations: u32,
-    /// Lancer de rayons : echantillons par pixel accumules a la derniere image.
-    pub raytrace_samples: u32,
-}
-
-/// Le rapport de temps d'une entree, d'un geste ou d'une image
-/// (`Window::on_timing`). Les temps d'etape sont additionnes sur toutes les
-/// images de la mesure.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Timing {
-    pub kind: TimingKind,
-    /// L'entree : « clic gauche », « touche F5 », « glisser milieu »,
-    /// « molette » ; sans entree : « minuterie », « fichier », « message »,
-    /// « redessin ».
-    pub input: String,
-    /// Ce que l'action visait, si connu : « bouton « Ouvrir » », « menu
-    /// « Enregistrer » », « onglet « a.bool3d » », « vue 3D »...
-    pub target: Option<String>,
-    /// De la premiere entree (ou du debut du travail) a la derniere image.
-    pub duration: Duration,
-    /// De l'entree qui a lance l'action (ou de la premiere entree) a la
-    /// premiere image qui suit ; `None` sans entree ou sans image.
-    pub latency: Option<Duration>,
-    /// Les images dessinees.
-    pub frames: u32,
-    /// `duration / frames`.
-    pub mean_frame: Duration,
-    /// Le plus long intervalle entre deux images (la premiere : depuis le debut).
-    pub worst_frame: Duration,
-    pub update: Duration,
-    pub view: Duration,
-    pub layout: Duration,
-    pub draw: Duration,
-    /// Chaque View3d dessinee, dans l'ordre de son premier dessin.
-    pub views3d: Vec<View3dTiming>,
-}
-
-impl Timing {
-    /// Le temps d'une etape (`Other` : `duration` moins les etapes mesurees).
-    pub fn stage(&self, s: Stage) -> Duration {
-        let somme = |f: fn(&View3dTiming) -> Duration| self.views3d.iter().map(f).sum::<Duration>();
-        match s {
-            Stage::Update => self.update,
-            Stage::View => self.view,
-            Stage::Layout => self.layout,
-            Stage::Draw => self.draw,
-            Stage::Prepare3d => somme(|v| v.prepare),
-            Stage::Render3d => somme(|v| v.render),
-            Stage::Other => {
-                let mesure: Duration = [Stage::Update, Stage::View, Stage::Layout, Stage::Draw, Stage::Prepare3d, Stage::Render3d].iter().map(|s| self.stage(*s)).sum();
-                self.duration.saturating_sub(mesure)
-            }
-        }
-    }
-
-    /// L'etape la plus longue.
-    pub fn dominant(&self) -> Stage {
-        const TOUTES: [Stage; 7] = [Stage::Update, Stage::View, Stage::Layout, Stage::Draw, Stage::Prepare3d, Stage::Render3d, Stage::Other];
-        TOUTES.into_iter().max_by_key(|s| self.stage(*s)).unwrap_or(Stage::Other)
-    }
-}
-
-/// Une ligne de journal : « clic gauche sur bouton « Ouvrir » : 182.0 ms,
-/// latence 35.2 ms, 2 images (moy. 91.0, pire 120.3 ms) ; action 20.1,
-/// vue 5.0, ... ; domine : preparation 3D ».
-impl fmt::Display for Timing {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
-        write!(f, "{}", self.input)?;
-        if let Some(c) = &self.target {
-            write!(f, " sur {c}")?;
-        }
-        write!(f, " : {:.1} ms", ms(self.duration))?;
-        if let Some(l) = self.latency {
-            write!(f, ", latence {:.1} ms", ms(l))?;
-        }
-        write!(f, ", {} image{}", self.frames, if self.frames > 1 { "s" } else { "" })?;
-        if self.frames > 1 {
-            write!(f, " (moy. {:.1}, pire {:.1} ms)", ms(self.mean_frame), ms(self.worst_frame))?;
-        }
-        write!(f, " ; action {:.1}, vue {:.1}, mise en page {:.1}, dessin {:.1}", ms(self.update), ms(self.view), ms(self.layout), ms(self.draw))?;
-        for v in &self.views3d {
-            write!(f, " ; 3D {} : preparation {:.1}, encodage {:.1}, {} triangles", v.style, ms(v.prepare), ms(v.render), v.triangles)?;
-            if v.pending_preparations > 0 {
-                write!(f, ", {} preparations en cours", v.pending_preparations)?;
-            }
-            if v.raytrace_samples > 0 {
-                write!(f, ", {} echantillons", v.raytrace_samples)?;
-            }
-        }
-        write!(f, " ; reste {:.1} ; domine : {}", ms(self.stage(Stage::Other)), self.dominant())
-    }
-}
-
-pub(crate) type Rappel = Rc<dyn Fn(&Timing)>;
+pub(crate) type RappelChrono = Rc<dyn Fn(&Timing)>;
 
 /// Un deplacement de moins que cela, bouton tenu, reste un clic.
 const SEUIL_GLISSER: f32 = 3.0;
@@ -256,7 +101,7 @@ impl Cycle {
 
 #[derive(Default)]
 struct Etat {
-    rappel: Option<Rappel>,
+    rappel: Option<RappelChrono>,
     cycle: Option<Cycle>,
     /// Le dernier evenement d'entree (le declencheur d'une action).
     derniere_entree: Option<Instant>,
@@ -278,19 +123,19 @@ thread_local! {
 /// Une mesure est demandee (`Window::on_timing`) : la seule lecture faite
 /// sans rappel.
 #[inline]
-pub(crate) fn actif() -> bool {
+pub(crate) fn chrono_actif() -> bool {
     ACTIF.with(Cell::get)
 }
 
 /// Le rappel de la fenetre de ce fil (`None` : plus de mesure).
-pub(crate) fn installer(rappel: Option<Rappel>) {
+pub(crate) fn installer_chrono(rappel: Option<RappelChrono>) {
     ACTIF.with(|a| a.set(rappel.is_some()));
     ETAT.with(|e| *e.borrow_mut() = Etat { rappel, ..Etat::default() });
 }
 
 /// Rend les rapports termines au rappel, hors de l'emprunt de l'etat (le
 /// rappel peut lire `actif`, voire en reinstaller un).
-fn remettre(rapports: Vec<Timing>, rappel: Option<Rappel>) {
+fn remettre(rapports: Vec<Timing>, rappel: Option<RappelChrono>) {
     if let Some(r) = rappel {
         for t in &rapports {
             r(t);
@@ -387,8 +232,8 @@ fn nom_touche(k: &keyboard::Key, m: keyboard::Modifiers) -> String {
 }
 
 /// `Pisteur::update`, avant les widgets : les entrees.
-pub(crate) fn entree(evenement: &Event) {
-    if !actif() {
+pub(crate) fn chrono_entree(evenement: &Event) {
+    if !chrono_actif() {
         return;
     }
     let t = Instant::now();
@@ -472,8 +317,8 @@ thread_local! {
 
 /// `Moteur::mise_a_jour` : une action (`rang` : celui de l'action, pour
 /// nommer sa cible ; `cause` : l'entree d'une mesure sans entree).
-pub(crate) fn action(debut: Instant, rang: Option<usize>, cause: &'static str) {
-    if !actif() {
+pub(crate) fn chrono_action(debut: Instant, rang: Option<usize>, cause: &'static str) {
+    if !chrono_actif() {
         return;
     }
     let fin = Instant::now();
@@ -496,24 +341,24 @@ pub(crate) fn action(debut: Instant, rang: Option<usize>, cause: &'static str) {
 }
 
 /// `Moteur::vue` commence : les noms de l'affichage precedent ne servent plus.
-pub(crate) fn debut_vue() {
-    if actif() {
+pub(crate) fn chrono_debut_vue() {
+    if chrono_actif() {
         ETAT.with(|e| e.borrow_mut().noms.clear());
     }
 }
 
 /// La cible de l'action `rang` de l'affichage en cours (calculee seulement
 /// pendant une mesure).
-pub(crate) fn nommer(rang: usize, nom: impl FnOnce() -> String) {
-    if actif() {
+pub(crate) fn nommer_cible(rang: usize, nom: impl FnOnce() -> String) {
+    if chrono_actif() {
         let nom = nom();
         ETAT.with(|e| e.borrow_mut().noms.insert(rang, nom));
     }
 }
 
 /// Le temps d'une etape de l'interface (`Moteur::vue`, `Pisteur::layout`).
-pub(crate) fn etape(debut: Instant, s: Stage) {
-    if !actif() {
+pub(crate) fn chrono_etape(debut: Instant, s: Stage) {
+    if !chrono_actif() {
         return;
     }
     let fin = Instant::now();
@@ -530,8 +375,8 @@ pub(crate) fn etape(debut: Instant, s: Stage) {
 }
 
 /// `Pisteur::draw` commence : une image en suspens est prete.
-pub(crate) fn debut_dessin() -> Option<Instant> {
-    if !actif() {
+pub(crate) fn chrono_debut_dessin() -> Option<Instant> {
+    if !chrono_actif() {
         return None;
     }
     avec(|e, rapports| e.terminer_image_en_suspens(rapports));
@@ -539,7 +384,7 @@ pub(crate) fn debut_dessin() -> Option<Instant> {
 }
 
 /// `Pisteur::draw` fini : sans View3d dessinee, l'image est prete.
-pub(crate) fn fin_dessin(debut: Instant) {
+pub(crate) fn chrono_fin_dessin(debut: Instant) {
     let fin = Instant::now();
     avec(|e, rapports| {
         let c = e.cycle(debut);
@@ -555,8 +400,8 @@ pub(crate) fn fin_dessin(debut: Instant) {
 
 /// Une View3d est dessinee (sa primitive sera preparee puis encodee).
 #[cfg_attr(not(feature = "view3d"), allow(dead_code))]
-pub(crate) fn vue3d_dessinee() {
-    if actif() {
+pub(crate) fn chrono_vue3d_dessinee() {
+    if chrono_actif() {
         ETAT.with(|e| {
             let mut e = e.borrow_mut();
             *e.attendues.get_or_insert(0) += 1;
@@ -567,7 +412,7 @@ pub(crate) fn vue3d_dessinee() {
 /// La preparation d'une View3d (`id`) : son temps, son style, ses
 /// preparations en cours, ses echantillons accumules.
 #[cfg_attr(not(feature = "view3d"), allow(dead_code))]
-pub(crate) fn vue3d_preparee(debut: Instant, id: u64, style: &dyn fmt::Debug, preparations: u32, echantillons: u32) {
+pub(crate) fn chrono_vue3d_preparee(debut: Instant, id: u64, style: &dyn fmt::Debug, preparations: u32, echantillons: u32) {
     let fin = Instant::now();
     avec(|e, _| {
         let c = e.cycle(debut);
@@ -584,7 +429,7 @@ pub(crate) fn vue3d_preparee(debut: Instant, id: u64, style: &dyn fmt::Debug, pr
 /// L'encodage d'une View3d (`triangles` dessines) ; la derniere attendue
 /// rend l'image prete.
 #[cfg_attr(not(feature = "view3d"), allow(dead_code))]
-pub(crate) fn vue3d_encodee(debut: Instant, id: u64, triangles: u64) {
+pub(crate) fn chrono_vue3d_encodee(debut: Instant, id: u64, triangles: u64) {
     let fin = Instant::now();
     avec(|e, rapports| {
         let c = e.cycle(debut);
@@ -621,7 +466,7 @@ mod tests {
     fn ecouter() -> Rc<RefCell<Vec<Timing>>> {
         let recus = Rc::new(RefCell::new(vec![]));
         let r = recus.clone();
-        installer(Some(Rc::new(move |t: &Timing| r.borrow_mut().push(t.clone()))));
+        installer_chrono(Some(Rc::new(move |t: &Timing| r.borrow_mut().push(t.clone()))));
         recus
     }
 
@@ -639,32 +484,32 @@ mod tests {
 
     /// Une image sans View3d.
     fn image() {
-        let d = debut_dessin().unwrap();
-        fin_dessin(d);
+        let d = chrono_debut_dessin().unwrap();
+        chrono_fin_dessin(d);
     }
 
     #[test]
     fn sans_rappel_rien() {
-        installer(None);
-        assert!(!actif());
-        entree(&appui(mouse::Button::Left));
-        assert!(debut_dessin().is_none());
+        installer_chrono(None);
+        assert!(!chrono_actif());
+        chrono_entree(&appui(mouse::Button::Left));
+        assert!(chrono_debut_dessin().is_none());
         ETAT.with(|e| assert!(e.borrow().cycle.is_none()));
     }
 
     #[test]
     fn un_clic_sur_un_bouton() {
         let recus = ecouter();
-        debut_vue();
-        nommer(3, || "bouton « Ouvrir »".into());
-        entree(&souris(10.0, 10.0));
-        entree(&appui(mouse::Button::Left));
+        chrono_debut_vue();
+        nommer_cible(3, || "bouton « Ouvrir »".into());
+        chrono_entree(&souris(10.0, 10.0));
+        chrono_entree(&appui(mouse::Button::Left));
         image(); // le bouton enfonce
         assert!(recus.borrow().is_empty(), "rien avant le relache");
-        entree(&relache(mouse::Button::Left));
+        chrono_entree(&relache(mouse::Button::Left));
         let t = Instant::now();
-        action(t, Some(3), "message");
-        etape(Instant::now(), Stage::View);
+        chrono_action(t, Some(3), "message");
+        chrono_etape(Instant::now(), Stage::View);
         image();
         let r = recus.borrow();
         assert_eq!(r.len(), 1);
@@ -673,38 +518,38 @@ mod tests {
         assert_eq!(t.frames, 2);
         assert!(t.latency.is_some_and(|l| l <= t.duration), "latence depuis le relache, dans la duree");
         assert!(t.to_string().starts_with("clic gauche sur bouton « Ouvrir » : "), "{t}");
-        installer(None);
+        installer_chrono(None);
     }
 
     #[test]
     fn un_glisser_est_un_geste() {
         let recus = ecouter();
-        entree(&souris(100.0, 100.0));
-        entree(&appui(mouse::Button::Middle));
+        chrono_entree(&souris(100.0, 100.0));
+        chrono_entree(&appui(mouse::Button::Middle));
         for k in 1..=5 {
-            entree(&souris(100.0 + 4.0 * k as f32, 100.0));
+            chrono_entree(&souris(100.0 + 4.0 * k as f32, 100.0));
             image();
         }
         assert!(recus.borrow().is_empty(), "un seul rapport, a la fin");
-        entree(&relache(mouse::Button::Middle));
+        chrono_entree(&relache(mouse::Button::Middle));
         image();
         let r = recus.borrow();
         assert_eq!(r.len(), 1);
         assert_eq!((r[0].kind, r[0].input.as_str(), r[0].frames), (TimingKind::Gesture, "glisser milieu", 6));
         assert!(r[0].worst_frame >= r[0].mean_frame || r[0].frames == 0);
-        installer(None);
+        installer_chrono(None);
     }
 
     #[test]
     fn molette_par_geste_et_redessin_sans_entree() {
         let recus = ecouter();
         for _ in 0..3 {
-            entree(&Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 } }));
+            chrono_entree(&Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 } }));
             image();
         }
         assert!(recus.borrow().is_empty(), "le geste dure tant que la molette tourne");
         // Une touche : la molette est finie, la touche fait son rapport a son image.
-        entree(&Event::Keyboard(keyboard::Event::KeyPressed {
+        chrono_entree(&Event::Keyboard(keyboard::Event::KeyPressed {
             key: keyboard::Key::Named(keyboard::key::Named::F5),
             modified_key: keyboard::Key::Named(keyboard::key::Named::F5),
             physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
@@ -719,55 +564,43 @@ mod tests {
         let r = recus.borrow();
         let vus: Vec<_> = r.iter().map(|t| (t.kind, t.input.as_str(), t.frames)).collect();
         assert_eq!(vus, [(TimingKind::Gesture, "molette", 3), (TimingKind::Event, "touche Ctrl+F5", 1), (TimingKind::Frame, "redessin", 1)]);
-        installer(None);
+        installer_chrono(None);
     }
 
     #[test]
     fn image_prete_apres_l_encodage_des_vues_3d() {
         let recus = ecouter();
-        entree(&appui(mouse::Button::Left));
-        entree(&relache(mouse::Button::Left));
-        let d = debut_dessin().unwrap();
-        vue3d_dessinee();
-        vue3d_dessinee();
-        fin_dessin(d);
+        chrono_entree(&appui(mouse::Button::Left));
+        chrono_entree(&relache(mouse::Button::Left));
+        let d = chrono_debut_dessin().unwrap();
+        chrono_vue3d_dessinee();
+        chrono_vue3d_dessinee();
+        chrono_fin_dessin(d);
         for id in [7, 8] {
-            vue3d_preparee(Instant::now(), id, &"Shaded", 2, 0);
+            chrono_vue3d_preparee(Instant::now(), id, &"Shaded", 2, 0);
         }
-        vue3d_encodee(Instant::now(), 7, 100);
+        chrono_vue3d_encodee(Instant::now(), 7, 100);
         assert!(recus.borrow().is_empty(), "une vue reste a encoder");
-        vue3d_encodee(Instant::now(), 8, 4_600_000);
+        chrono_vue3d_encodee(Instant::now(), 8, 4_600_000);
         let r = recus.borrow();
         assert_eq!(r.len(), 1);
         let v: Vec<_> = r[0].views3d.iter().map(|v| (v.style.as_str(), v.triangles, v.pending_preparations)).collect();
         assert_eq!(v, [("\"Shaded\"", 100, 2), ("\"Shaded\"", 4_600_000, 2)]);
-        installer(None);
+        installer_chrono(None);
     }
 
     #[test]
     fn encodage_jamais_vu_l_image_est_prete_au_prochain_evenement() {
         let recus = ecouter();
-        entree(&appui(mouse::Button::Left));
-        entree(&relache(mouse::Button::Left));
-        let d = debut_dessin().unwrap();
-        vue3d_dessinee();
-        fin_dessin(d);
+        chrono_entree(&appui(mouse::Button::Left));
+        chrono_entree(&relache(mouse::Button::Left));
+        let d = chrono_debut_dessin().unwrap();
+        chrono_vue3d_dessinee();
+        chrono_fin_dessin(d);
         assert!(recus.borrow().is_empty());
-        entree(&souris(1.0, 1.0));
+        chrono_entree(&souris(1.0, 1.0));
         assert_eq!(recus.borrow().len(), 1);
         assert_eq!(recus.borrow()[0].frames, 1);
-        installer(None);
-    }
-
-    #[test]
-    fn etape_dominante() {
-        let mut t = Timing {
-            kind: TimingKind::Event, input: "x".into(), target: None, duration: Duration::from_millis(100), latency: None, frames: 1,
-            mean_frame: Duration::ZERO, worst_frame: Duration::ZERO, update: Duration::from_millis(10), view: Duration::from_millis(5),
-            layout: Duration::ZERO, draw: Duration::ZERO, views3d: vec![View3dTiming { prepare: Duration::from_millis(60), ..Default::default() }],
-        };
-        assert_eq!((t.dominant(), t.stage(Stage::Other)), (Stage::Prepare3d, Duration::from_millis(25)));
-        t.views3d.clear();
-        assert_eq!(t.dominant(), Stage::Other);
+        installer_chrono(None);
     }
 }

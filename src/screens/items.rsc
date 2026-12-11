@@ -19,6 +19,7 @@ import { TexteCoupe } from "./TexteCoupe.rsc";
 import { BulleSiCoupe } from "./BulleSiCoupe.rsc";
 #[cfg(feature = "image")]
 import { EntreeImage } from "./ImageMenu.rsc";
+import { nommer_cible } from "./chrono.rsc";
 
 /// Un texte.
 pub struct Text {
@@ -268,7 +269,7 @@ impl Button {
 
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
         if let Some(Msg::Action(i)) = &self.msg {
-            super::chrono::nommer(*i, || {
+            nommer_cible(*i, || {
                 // L'infobulle (une icone de barre d'outils), le libelle, sinon l'image.
                 let nom = match (&self.tooltip, &self.image) {
                     (Some(t), _) => t.clone(),

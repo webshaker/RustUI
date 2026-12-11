@@ -26,6 +26,7 @@ import { Mesure } from "./Mesure.rsc";
 import { Tabs, TabsPosition } from "./Tabs.rsc";
 import { TableColumn } from "./TableColumn.rsc";
 import { Grid, GridClick, MARGE_PANNEAU } from "./Grid.rsc";
+import { nommer_cible } from "./chrono.rsc";
 import { ClicGrille } from "./LigneGrille.rsc";
 
 /// Ce qu'un element de l'ecran peut demander au moteur.
@@ -306,7 +307,7 @@ pub class Panel<'a, D> {
     /// Un champ de saisie ; `on_change` recoit le texte a chaque frappe.
     pub fn add_input(&mut self, placeholder: &str, value: &str, on_change: impl Fn(&mut D, String) + 'static) -> &mut Input {
         let i = enregistrer(self.actions, Action::Text(Box::new(on_change)));
-        super::chrono::nommer(i, || format!("champ « {placeholder} »"));
+        nommer_cible(i, || format!("champ « {placeholder} »"));
         self.items.push(Item::Input(Input { placeholder: placeholder.into(), value: value.into(), action: i, width: None, size: 13, soumettre: None, sur_entree: None, nom: None, actif: true }));
         match self.items.last_mut() {
             Some(Item::Input(t)) => t,
@@ -318,7 +319,7 @@ pub class Panel<'a, D> {
     pub fn add_checkbox(&mut self, label: impl Into<String>, checked: bool, on_toggle: impl Fn(&mut D, bool) + 'static) -> &mut CheckBox {
         let i = enregistrer(self.actions, Action::Toggle(Box::new(on_toggle)));
         let label: String = label.into();
-        super::chrono::nommer(i, || format!("case « {label} »"));
+        nommer_cible(i, || format!("case « {label} »"));
         self.items.push(Item::Check(CheckBox { label, checked, action: i, text_size: 13 }));
         match self.items.last_mut() {
             Some(Item::Check(c)) => c,
@@ -453,7 +454,7 @@ pub class Panel<'a, D> {
                 } else {
                     let f = on_select.clone();
                     let i = enregistrer(self.actions, Action::Simple(Box::new(move |d| f(d, k))));
-                    super::chrono::nommer(i, || format!("onglet « {titre} »"));
+                    nommer_cible(i, || format!("onglet « {titre} »"));
                     Msg::Action(i)
                 };
                 let mut b = Button::new((*titre).to_string(), Some(msg));
@@ -660,8 +661,8 @@ pub class Panel<'a, D> {
                 }
             })),
         );
-        super::chrono::nommer(direct, || "vue 3D".into());
-        super::chrono::nommer(action, || "vue 3D".into());
+        nommer_cible(direct, || "vue 3D".into());
+        nommer_cible(action, || "vue 3D".into());
         let element = Programme::element(view).map(move |s| match s {
             // Un clic, la fin d'un glisser : des actions (historique). Le reste : direct.
             Sortie::Event(View3dEvent::Picked { .. } | View3dEvent::Drag { phase: DragPhase::End, .. }) => Msg::Event(action, Payload(Arc::new(s))),
@@ -704,8 +705,8 @@ pub class Panel<'a, D> {
         let (t1, t2) = (traiter.clone(), traiter);
         let direct = enregistrer(self.actions, Action::Direct(Box::new(move |d, p| t1(d, p))));
         let action = enregistrer(self.actions, Action::Event(Box::new(move |d, p| t2(d, p))));
-        super::chrono::nommer(direct, || "vue 2D".into());
-        super::chrono::nommer(action, || "vue 2D".into());
+        nommer_cible(direct, || "vue 2D".into());
+        nommer_cible(action, || "vue 2D".into());
         let element = Programme2d::element(view).map(move |s: Sortie2d| match s.event {
             // Un clic, un double clic, la fin d'un glisser : des actions (historique).
             Some(View2dEvent::Picked { .. } | View2dEvent::DoubleClicked { .. } | View2dEvent::Drag { phase: DragPhase::End, .. }) => Msg::Event(action, Payload(Arc::new(s))),
@@ -882,7 +883,7 @@ pub class Panel<'a, D> {
                             (0..t.onglets.len())
                                 .map(|k| {
                                     let i = enregistrer(actions, Action::Brute(f(k)));
-                                    super::chrono::nommer(i, || format!("croix de l'onglet « {} »", t.onglets[k].label));
+                                    nommer_cible(i, || format!("croix de l'onglet « {} »", t.onglets[k].label));
                                     Some(Msg::Action(i))
                                 })
                                 .collect(),
@@ -1078,7 +1079,7 @@ pub class MenuBuilder<'b, 'a, D> {
     pub fn item(mut self, label: impl Into<std::borrow::Cow<'static, str>>, action: impl Fn(&mut D) + 'static) -> Self {
         let i = enregistrer(self.bar.actions, Action::Simple(Box::new(action)));
         let label = label.into();
-        super::chrono::nommer(i, || format!("menu « {label} »"));
+        nommer_cible(i, || format!("menu « {label} »"));
         self.pousser(crate::MenuItem::new(label, Msg::Action(i)));
         self
     }
@@ -1087,7 +1088,7 @@ pub class MenuBuilder<'b, 'a, D> {
     pub fn item_if(mut self, label: impl Into<std::borrow::Cow<'static, str>>, enabled: bool, action: impl Fn(&mut D) + 'static) -> Self {
         let i = enregistrer(self.bar.actions, Action::Simple(Box::new(action)));
         let label = label.into();
-        super::chrono::nommer(i, || format!("menu « {label} »"));
+        nommer_cible(i, || format!("menu « {label} »"));
         self.pousser(crate::MenuItem::when(label, enabled, Msg::Action(i)));
         self
     }
@@ -1128,7 +1129,7 @@ pub class SubMenu<'a, D> {
     pub fn item(&mut self, label: impl Into<std::borrow::Cow<'static, str>>, action: impl Fn(&mut D) + 'static) {
         let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
         let label = label.into();
-        super::chrono::nommer(i, || format!("menu « {label} »"));
+        nommer_cible(i, || format!("menu « {label} »"));
         self.items.push(crate::MenuItem::new(label, Msg::Action(i)));
     }
 
@@ -1136,7 +1137,7 @@ pub class SubMenu<'a, D> {
     pub fn item_if(&mut self, label: impl Into<std::borrow::Cow<'static, str>>, enabled: bool, action: impl Fn(&mut D) + 'static) {
         let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
         let label = label.into();
-        super::chrono::nommer(i, || format!("menu « {label} »"));
+        nommer_cible(i, || format!("menu « {label} »"));
         self.items.push(crate::MenuItem::when(label, enabled, Msg::Action(i)));
     }
 

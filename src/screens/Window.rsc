@@ -29,6 +29,8 @@ import { Place, Poignees } from "./Poignees.rsc";
 import { ContextMenu } from "./ContextMenu.rsc";
 import { Pisteur } from "./Pisteur.rsc";
 import { Mesure } from "./Mesure.rsc";
+import { chrono_action, chrono_actif, chrono_debut_vue, chrono_etape, installer_chrono, nommer_cible, RappelChrono } from "./chrono.rsc";
+import { Stage, Timing } from "./Timing.rsc";
 
 /// Taille minimale d'une place quand on tire une bordure, sans `Panel::set_min_size`.
 const TAILLE_MIN: f32 = 40.0;
@@ -216,7 +218,7 @@ pub class Window<D> {
     pub(crate) enveloppe: Option<Enveloppe<D>>,
     pub(crate) icone: Option<iced::window::Icon>,
     /// Recoit les rapports de temps (`on_timing`).
-    pub(crate) sur_chrono: Option<super::chrono::Rappel>,
+    pub(crate) sur_chrono: Option<RappelChrono>,
 
     pub fn new(title: impl Into<String>, width: f32, height: f32) -> Self {
         Self {
@@ -284,7 +286,7 @@ pub class Window<D> {
     /// ecrit dans un journal partage (`Rc<RefCell<..>>`, fichier, canal).
     /// Sans `on_timing`, la mesure ne coute qu'une lecture de booleen par
     /// etape.
-    pub fn on_timing(&mut self, report: impl Fn(&super::Timing) + 'static) {
+    pub fn on_timing(&mut self, report: impl Fn(&Timing) + 'static) {
         self.sur_chrono = Some(Rc::new(report));
     }
 
@@ -449,7 +451,7 @@ pub(crate) struct Moteur<D> {
 impl<D: 'static> Moteur<D> {
     pub(crate) fn new(fenetre: Window<D>, doc: D) -> Self {
         let taille = Rc::new(std::cell::Cell::new(iced::Size::new(fenetre.largeur, fenetre.hauteur)));
-        super::chrono::installer(fenetre.sur_chrono.clone());
+        installer_chrono(fenetre.sur_chrono.clone());
         Moteur { fenetre, doc, menu_ouvert: None, sous_menu: None, actions: RefCell::new(vec![]), decoupages: RefCell::new(vec![]), suites: Default::default(), prochaine_suite: 0, souris: Default::default(), taille, ouverts: RefCell::new(vec![]) }
     }
 
@@ -507,7 +509,7 @@ impl<D: 'static> Moteur<D> {
     }
 
     pub(crate) fn mise_a_jour(&mut self, m: Msg) -> Task<Msg> {
-        let chrono = super::chrono::actif().then(|| (std::time::Instant::now(), cause(&m)));
+        let chrono = chrono_actif().then(|| (std::time::Instant::now(), cause(&m)));
         let tache = self.traiter(m);
         // Un menu contextuel qui vient de s'ouvrir retient la souris.
         self.contextes();
@@ -521,7 +523,7 @@ impl<D: 'static> Moteur<D> {
         };
         let taches = Task::batch([tache, self.effets(), suivre]);
         if let Some((debut, (rang, cause))) = chrono {
-            super::chrono::action(debut, rang, cause);
+            chrono_action(debut, rang, cause);
         }
         taches
     }
@@ -697,11 +699,11 @@ impl<D: 'static> Moteur<D> {
     }
 
     pub(crate) fn vue(&self) -> Element<'_, Msg> {
-        let debut = super::chrono::actif().then(std::time::Instant::now);
-        super::chrono::debut_vue();
+        let debut = chrono_actif().then(std::time::Instant::now);
+        chrono_debut_vue();
         let vue = self.vue_sans_chrono();
         if let Some(d) = debut {
-            super::chrono::etape(d, super::Stage::View);
+            chrono_etape(d, Stage::View);
         }
         vue
     }
@@ -720,7 +722,7 @@ impl<D: 'static> Moteur<D> {
             (menus, boutons) = (barre.menus, barre.buttons);
             for b in &boutons {
                 if let Some(Msg::Action(i)) = &b.message {
-                    super::chrono::nommer(*i, || match &b.tooltip {
+                    nommer_cible(*i, || match &b.tooltip {
                         Some(t) => format!("bouton « {t} »"),
                         None => format!("bouton {:?}", b.icon),
                     });
@@ -1950,7 +1952,7 @@ mod tests {
             let r = recus.borrow();
             if !mesurer {
                 assert!(r.is_empty());
-                assert!(!crate::screens::chrono::actif());
+                assert!(!chrono_actif());
                 continue;
             }
             let clic: Vec<_> = r.iter().filter(|t| t.input == "clic gauche").collect();
