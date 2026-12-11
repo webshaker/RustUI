@@ -141,6 +141,31 @@ impl<'a, D> Item<'a, D> {
 
 /// La marge d'un contenu qui defile : la barre de defilement passe par-dessus
 /// son bord droit, qui ne doit donc rien porter.
+/// L'ecart entre deux lignes d'un panneau horizontal (`Panel::add_stacked_row`).
+const ECART_LIGNES: u32 = 3;
+
+/// Les lignes d'un panneau horizontal, l'une sous l'autre : chaque `add_stacked_row`,
+/// et les elements de suite hors d'une ligne, en une rangee a leur place.
+fn lignes<'a>(items: Vec<(bool, Element<'a, Msg>)>, espacement: u16) -> Element<'a, Msg> {
+    let mut pile: Vec<Element<'a, Msg>> = vec![];
+    let mut rangee: Vec<Element<'a, Msg>> = vec![];
+    let ranger = |rangee: &mut Vec<Element<'a, Msg>>, pile: &mut Vec<Element<'a, Msg>>| {
+        if !rangee.is_empty() {
+            pile.push(row(std::mem::take(rangee)).spacing(u32::from(espacement)).align_y(iced::Alignment::Center).width(Length::Fill).into());
+        }
+    };
+    for (ligne, e) in items {
+        if ligne {
+            ranger(&mut rangee, &mut pile);
+            pile.push(e);
+        } else {
+            rangee.push(e);
+        }
+    }
+    ranger(&mut rangee, &mut pile);
+    column(pile).spacing(ECART_LIGNES).width(Length::Fill).into()
+}
+
 fn a_droite([vertical, horizontal]: [u16; 2]) -> iced::Padding {
     iced::Padding { top: vertical as f32, bottom: vertical as f32, left: horizontal as f32, right: horizontal as f32 + 10.0 }
 }
@@ -330,7 +355,7 @@ pub class Panel<'a, D> {
     fn groupe(&mut self, horizontal: bool, defile: bool, fill: impl FnOnce(&mut Panel<'a, D>)) -> &mut Group<'a, D> {
         let mut p = Panel::new(self.actions, horizontal);
         fill(&mut p);
-        self.items.push(Item::Group(Group { panel: p, fond: None, bordure: None, marge: 0, defile, en_bas: false }));
+        self.items.push(Item::Group(Group { panel: p, fond: None, bordure: None, marge: 0, defile, en_bas: false, ligne: false }));
         match self.items.last_mut() {
             Some(Item::Group(g)) => g,
             _ => unreachable!(),
@@ -340,6 +365,31 @@ pub class Panel<'a, D> {
     /// Des elements cote a cote ; `fill` les ajoute.
     pub fn add_row(&mut self, fill: impl FnOnce(&mut Panel<'a, D>)) -> &mut Group<'a, D> {
         self.groupe(true, false, fill)
+    }
+
+    /// Une ligne pleine largeur, ses elements cote a cote (`add_space` pousse
+    /// la suite a droite). Dans un panneau horizontal (la barre d'etat, la
+    /// barre d'outils), les lignes s'empilent l'une sous l'autre ; les
+    /// elements ajoutes hors d'une ligne en forment une, a leur place. Sans
+    /// `add_stacked_row`, rien ne change : tout sur une ligne. Le nombre de lignes
+    /// peut changer d'un affichage a l'autre.
+    ///
+    /// ```ignore
+    /// ecran.add_statusbar(|_, p, d| {
+    ///     if let Some(info) = &d.travail_de_claude {
+    ///         p.add_stacked_row(|l| { l.add_text(info.clone()).truncate(); });
+    ///     }
+    ///     p.add_stacked_row(|l| { l.add_text(d.chemin()); l.add_space(); l.add_text(d.volume()); });
+    /// });
+    /// ```
+    pub fn add_stacked_row(&mut self, fill: impl FnOnce(&mut Panel<'a, D>)) -> &mut Group<'a, D> {
+        let espacement = self.espacement;
+        let g = self.groupe(true, false, |p| {
+            p.espacement = espacement;
+            fill(p)
+        });
+        g.ligne = true;
+        g
     }
 
     /// Des elements l'un sous l'autre, regroupes (un cadre, un espacement a part).
@@ -816,10 +866,10 @@ pub class Panel<'a, D> {
         let espacement = self.espacement.unwrap_or(8);
         let centre = self.centre;
         let actions = self.actions;
-        let items: Vec<Element<'a, Msg>> = self
+        let items: Vec<(bool, Element<'a, Msg>)> = self
             .items
             .into_iter()
-            .map(|item: Item<'a, D>| match item {
+            .map(|item: Item<'a, D>| (matches!(&item, Item::Group(g) if g.ligne), match item {
                 Item::Input(mut t) => {
                     if let Some(f) = t.soumettre.take() {
                         t.sur_entree = Some(enregistrer(actions, Action::Brute(f)));
@@ -841,11 +891,17 @@ pub class Panel<'a, D> {
                     t.view()
                 }
                 item => item.view(),
-            })
+            }))
             .collect();
         if horizontal {
-            row(items).spacing(u32::from(espacement)).align_y(iced::Alignment::Center).into()
-        } else if centre {
+            if items.iter().any(|(ligne, _)| *ligne) {
+                return lignes(items, espacement);
+            }
+            let items: Vec<_> = items.into_iter().map(|(_, e)| e).collect();
+            return row(items).spacing(u32::from(espacement)).align_y(iced::Alignment::Center).into();
+        }
+        let items: Vec<_> = items.into_iter().map(|(_, e)| e).collect();
+        if centre {
             column(items).spacing(u32::from(espacement)).align_x(iced::Alignment::Center).into()
         } else if large {
             column(items).spacing(u32::from(espacement)).width(Length::Fill).into()
@@ -897,6 +953,8 @@ pub class Group<'a, D> {
     pub(crate) marge: u16,
     pub(crate) defile: bool,
     pub(crate) en_bas: bool,
+    /// Une ligne pleine largeur (`Panel::add_stacked_row`).
+    pub(crate) ligne: bool,
 
     pub fn background(&mut self, color: Color) -> &mut Self {
         self.fond = Some(color);
@@ -929,6 +987,10 @@ pub class Group<'a, D> {
 
     pub(crate) fn view(self) -> Element<'a, Msg> {
         let (fond, bordure, marge, defile, en_bas) = (self.fond, self.bordure, self.marge, self.defile, self.en_bas);
+        if self.ligne {
+            let contenu = self.panel.contenu(false);
+            return container(contenu).padding(marge).width(Length::Fill).into();
+        }
         let horizontal = self.panel.horizontal;
         // Un groupe a la taille de son contenu, sauf encadre ou defilant : toute la largeur.
         let large = defile || fond.is_some() || bordure.is_some();
@@ -1081,5 +1143,79 @@ pub class SubMenu<'a, D> {
     /// Un trait fin entre deux groupes d'entrees (inerte).
     pub fn separator(&mut self) {
         self.items.push(crate::MenuItem::separator());
+    }
+}
+
+#[cfg(all(test, feature = "testing"))]
+mod tests {
+    use super::*;
+    use iced::Rectangle;
+    use iced::advanced::Layout;
+
+    /// Les feuilles visibles de la mise en page (les textes), dans l'ordre.
+    fn feuilles(l: Layout<'_>, v: &mut Vec<Rectangle>) {
+        let mut enfants = l.children().peekable();
+        if enfants.peek().is_none() {
+            let b = l.bounds();
+            if b.width > 0.0 && b.height > 0.0 {
+                v.push(b);
+            }
+        }
+        for e in enfants {
+            feuilles(e, v);
+        }
+    }
+
+    /// Une barre horizontale (comme la barre d'etat) de 600 px, remplie par `fill`.
+    fn barre(fill: impl for<'a> FnOnce(&mut Panel<'a, ()>)) -> Vec<Rectangle> {
+        let actions: Actions<()> = RefCell::new(vec![]);
+        let mut p = Panel::new(&actions, true);
+        p.espacement = Some(12);
+        fill(&mut p);
+        let mut e = p.into_element(MENU_BG);
+        let racine = crate::testing::capture::layout_of(&mut e, 600, 200);
+        let mut v = vec![];
+        feuilles(Layout::new(&racine), &mut v);
+        v
+    }
+
+    /// `add_stacked_row` empile ses lignes (et ce qui est hors ligne en fait
+    /// une) ; `add_space` y pousse la suite a droite ; sans elle, deux
+    /// `add_row` restent cote a cote, comme avant.
+    #[test]
+    fn lignes_empilees_de_la_barre() {
+        let v = barre(|p| {
+            p.add_stacked_row(|l| { l.add_text("Claude travaille"); });
+            p.add_stacked_row(|l| {
+                l.add_text("chemin");
+                l.add_space();
+                l.add_text("volume");
+            });
+        });
+        assert_eq!(v.len(), 3, "{v:?}");
+        let (claude, chemin, volume) = (v[0], v[1], v[2]);
+        assert!(chemin.y >= claude.y + claude.height, "la deuxieme ligne sous la premiere : {v:?}");
+        assert!((chemin.x - claude.x).abs() < 0.5, "alignees a gauche : {v:?}");
+        assert!((volume.y - chemin.y).abs() < 0.5 && volume.x + volume.width > 580.0, "poussee a droite : {v:?}");
+
+        // Une seule ligne (Claude absent) : une seule rangee.
+        let une = barre(|p| { p.add_stacked_row(|l| { l.add_text("chemin"); l.add_space(); l.add_text("volume"); }); });
+        assert_eq!(une.len(), 2);
+        assert!((une[0].y - une[1].y).abs() < 0.5);
+
+        // Hors ligne : une rangee a sa place (ici au-dessus).
+        let mixte = barre(|p| {
+            p.add_text("a");
+            p.add_text("b");
+            p.add_stacked_row(|l| { l.add_text("c"); });
+        });
+        assert!((mixte[0].y - mixte[1].y).abs() < 0.5 && mixte[1].x > mixte[0].x && mixte[2].y > mixte[0].y, "{mixte:?}");
+
+        // Comme avant : deux add_row cote a cote.
+        let avant = barre(|p| {
+            p.add_row(|r| { r.add_text("a"); });
+            p.add_row(|r| { r.add_text("b"); });
+        });
+        assert!((avant[0].y - avant[1].y).abs() < 0.5 && avant[1].x > avant[0].x, "{avant:?}");
     }
 }

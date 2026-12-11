@@ -75,7 +75,8 @@ pub class Screen<D> {
         self.def.borrow_mut().toolbar = Some(Rc::new(fill));
     }
 
-    /// La barre d'etat, en bas de l'ecran (une ligne, les elements alignes).
+    /// La barre d'etat, en bas de l'ecran : une ligne, les elements alignes ;
+    /// plusieurs lignes l'une sous l'autre avec `Panel::add_stacked_row`.
     pub fn add_statusbar(&self, fill: impl for<'a> Fn(&str, &mut Panel<'a, D>, &'a D) + 'static) {
         self.def.borrow_mut().statusbar = Some(Rc::new(fill));
     }
