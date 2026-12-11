@@ -267,6 +267,17 @@ impl Button {
     }
 
     pub(crate) fn view<'a>(self) -> Element<'a, Msg> {
+        if let Some(Msg::Action(i)) = &self.msg {
+            super::chrono::nommer(*i, || {
+                // L'infobulle (une icone de barre d'outils), le libelle, sinon l'image.
+                let nom = match (&self.tooltip, &self.image) {
+                    (Some(t), _) => t.clone(),
+                    (None, Some(p)) if self.label.is_empty() => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+                    _ => self.label.clone(),
+                };
+                if self.kind == Kind::Tab { format!("onglet « {nom} »") } else { format!("bouton « {nom} »") }
+            });
+        }
         let kind = self.kind;
         let taille = self.size.unwrap_or(match kind {
             Kind::Small | Kind::Flat | Kind::Link => 12,

@@ -51,7 +51,9 @@ pub class ContextMenu<'a, D> {
 
     fn ajouter(&mut self, label: impl Into<Cow<'static, str>>, coche: Option<bool>, action: impl Fn(&mut D) + 'static) -> &mut Self {
         let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
-        self.entrees.push(Entree::Item { label: label.into(), message: Some(Msg::ContextItem(self.menu, i)), coche });
+        let label = label.into();
+        super::chrono::nommer(i, || format!("menu contextuel « {label} »"));
+        self.entrees.push(Entree::Item { label, message: Some(Msg::ContextItem(self.menu, i)), coche });
         self
     }
 

@@ -215,11 +215,13 @@ pub class Window<D> {
     pub(crate) premiere_tache: Option<Task<Msg>>,
     pub(crate) enveloppe: Option<Enveloppe<D>>,
     pub(crate) icone: Option<iced::window::Icon>,
+    /// Recoit les rapports de temps (`on_timing`).
+    pub(crate) sur_chrono: Option<super::chrono::Rappel>,
 
     pub fn new(title: impl Into<String>, width: f32, height: f32) -> Self {
         Self {
             titre: title.into(), titre_selon: None, largeur: width, hauteur: height, ecrans: vec![], affiche: 0, ecran_selon: None, raccourcis: vec![],
-            modales: vec![], contextes: vec![], minuteries: vec![], sur_fermeture: None, sur_taille: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None,
+            modales: vec![], contextes: vec![], minuteries: vec![], sur_fermeture: None, sur_taille: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None, sur_chrono: None,
         }
     }
 
@@ -259,6 +261,31 @@ pub class Window<D> {
     /// `around_actions`. La taille d'un panneau : `Panel::on_resize`.
     pub fn on_resize(&mut self, action: impl Fn(&mut D, f32, f32) + 'static) {
         self.sur_taille = Some(Rc::new(action));
+    }
+
+    /// Le temps de l'interface : `report` recoit un `Timing` par entree
+    /// (clic, touche), par geste (glisser, suite de crans de molette : un
+    /// seul rapport a la fin) et par image sans entree (redessin), une fois
+    /// l'image prete : l'entree et sa cible (« bouton « Ouvrir » »), les
+    /// temps de l'action, de la vue, de la mise en page, du dessin, de
+    /// chaque View3d (preparation, encodage, triangles, style, preparations
+    /// en cours), la latence de l'entree a l'image, les images (moyenne,
+    /// pire) et l'etape qui domine. `Timing` s'affiche en une ligne de
+    /// journal (`{}`) ; a l'application de filtrer (un seuil, par exemple).
+    ///
+    /// L'image est prete quand la derniere View3d dessinee est encodee
+    /// (ou le dessin fini sans View3d) : le temps de la carte graphique et
+    /// de la presentation n'est pas mesure a part (iced n'ouvre pas les
+    /// requetes d'horodatage) ; pendant un geste, il se lit dans l'intervalle
+    /// entre deux images (`worst_frame`, l'etape `Other`).
+    ///
+    /// `report` est appele pendant l'affichage, sans les donnees (les donner
+    /// demanderait un message, donc une image de plus par rapport) : il
+    /// ecrit dans un journal partage (`Rc<RefCell<..>>`, fichier, canal).
+    /// Sans `on_timing`, la mesure ne coute qu'une lecture de booleen par
+    /// etape.
+    pub fn on_timing(&mut self, report: impl Fn(&super::Timing) + 'static) {
+        self.sur_chrono = Some(Rc::new(report));
     }
 
     /// Appelle `action` toutes les `millis` ms tant que `when` est vrai
@@ -372,6 +399,18 @@ pub class Window<D> {
     }
 }
 
+/// Pour le chronometre : le rang de l'action d'un message (sa cible), et ce
+/// qui l'a lance quand aucune entree ne l'a fait.
+fn cause(m: &Msg) -> (Option<usize>, &'static str) {
+    match m {
+        Msg::Action(i) | Msg::ContextItem(_, i) | Msg::Text(i, _) | Msg::Toggle(i, _) | Msg::Event(i, _) | Msg::Direct(i, _) => (Some(*i), "message"),
+        Msg::Timer(_) => (None, "minuterie"),
+        Msg::Fichier(..) => (None, "fichier"),
+        Msg::Fermeture => (None, "fermeture"),
+        _ => (None, "message"),
+    }
+}
+
 /// Une action, passee par l'enveloppe si la fenetre en a une.
 fn executer<D>(enveloppe: &Option<Enveloppe<D>>, doc: &mut D, action: impl FnOnce(&mut D)) {
     match enveloppe {
@@ -410,6 +449,7 @@ pub(crate) struct Moteur<D> {
 impl<D: 'static> Moteur<D> {
     pub(crate) fn new(fenetre: Window<D>, doc: D) -> Self {
         let taille = Rc::new(std::cell::Cell::new(iced::Size::new(fenetre.largeur, fenetre.hauteur)));
+        super::chrono::installer(fenetre.sur_chrono.clone());
         Moteur { fenetre, doc, menu_ouvert: None, sous_menu: None, actions: RefCell::new(vec![]), decoupages: RefCell::new(vec![]), suites: Default::default(), prochaine_suite: 0, souris: Default::default(), taille, ouverts: RefCell::new(vec![]) }
     }
 
@@ -467,6 +507,7 @@ impl<D: 'static> Moteur<D> {
     }
 
     pub(crate) fn mise_a_jour(&mut self, m: Msg) -> Task<Msg> {
+        let chrono = super::chrono::actif().then(|| (std::time::Instant::now(), cause(&m)));
         let tache = self.traiter(m);
         // Un menu contextuel qui vient de s'ouvrir retient la souris.
         self.contextes();
@@ -478,7 +519,11 @@ impl<D: 'static> Moteur<D> {
         } else {
             Task::none()
         };
-        Task::batch([tache, self.effets(), suivre])
+        let taches = Task::batch([tache, self.effets(), suivre]);
+        if let Some((debut, (rang, cause))) = chrono {
+            super::chrono::action(debut, rang, cause);
+        }
+        taches
     }
 
     fn traiter(&mut self, m: Msg) -> Task<Msg> {
@@ -652,6 +697,16 @@ impl<D: 'static> Moteur<D> {
     }
 
     pub(crate) fn vue(&self) -> Element<'_, Msg> {
+        let debut = super::chrono::actif().then(std::time::Instant::now);
+        super::chrono::debut_vue();
+        let vue = self.vue_sans_chrono();
+        if let Some(d) = debut {
+            super::chrono::etape(d, super::Stage::View);
+        }
+        vue
+    }
+
+    fn vue_sans_chrono(&self) -> Element<'_, Msg> {
         // Les actions de l'affichage precedent ne servent plus.
         self.actions.borrow_mut().clear();
         self.decoupages.borrow_mut().clear();
@@ -663,6 +718,14 @@ impl<D: 'static> Moteur<D> {
             let mut barre = MenuBar::new(&self.actions);
             f(id, &mut barre, &self.doc);
             (menus, boutons) = (barre.menus, barre.buttons);
+            for b in &boutons {
+                if let Some(Msg::Action(i)) = &b.message {
+                    super::chrono::nommer(*i, || match &b.tooltip {
+                        Some(t) => format!("bouton « {t} »"),
+                        None => format!("bouton {:?}", b.icon),
+                    });
+                }
+            }
         }
         let mut page = column![];
         if !menus.is_empty() || !boutons.is_empty() {
@@ -1835,5 +1898,67 @@ mod tests {
             let _ = m.mise_a_jour(msg);
         }
         assert_eq!(m.doc.outil, "clip");
+    }
+
+    /// `on_timing` par le vrai moteur : un clic sur le bouton « + » (son
+    /// infobulle le nomme), son action, la vue, la mise en page et le dessin
+    /// font un rapport, a l'image ; sans `on_timing`, aucun.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn le_temps_d_un_clic_par_le_moteur() {
+        use iced::{Event, Point, Rectangle, mouse};
+        let recus: Rc<RefCell<Vec<crate::Timing>>> = Rc::default();
+        let fenetre = |mesurer: bool| {
+            let mut w = Window::new("Essai", 400.0, 300.0);
+            let a = w.add_screen("a");
+            a.add_panel(|_, p: &mut Panel<Doc>, d| {
+                p.add_text(format!("{}", d.compteur));
+                p.add_button("+", |d: &mut Doc| d.compteur += 1).tooltip("Ajouter");
+            });
+            w.show("a");
+            if mesurer {
+                let r = recus.clone();
+                w.on_timing(move |t| r.borrow_mut().push(t.clone()));
+            }
+            Moteur::new(w, Doc::default())
+        };
+        // Un affichage : vue, mise en page, evenements, dessin (comme iced :
+        // les actions des evenements avant l'image suivante).
+        let afficher = |m: &Moteur<Doc>, evenements: &[mouse::Event], dessiner: bool| -> Vec<Msg> {
+            let renderer = crate::testing::capture::moteur();
+            let mut e = m.vue();
+            let (mut arbre, racine) = crate::testing::capture::disposer(&mut e, &renderer, 400, 300);
+            let mut messages = vec![];
+            for ev in evenements {
+                let mut shell = iced::advanced::Shell::new(&mut messages);
+                let p = Point::new(10.0, 10.0);
+                e.as_widget_mut().update(&mut arbre, &Event::Mouse(*ev), iced::advanced::Layout::new(&racine), mouse::Cursor::Available(p), &renderer, &mut iced::advanced::clipboard::Null, &mut shell, &Rectangle::with_size(racine.size()));
+            }
+            if dessiner {
+                crate::testing::capture::rendre_arbre(&e, &arbre, &racine, renderer, mouse::Cursor::Unavailable);
+            }
+            messages
+        };
+        for mesurer in [true, false] {
+            recus.borrow_mut().clear();
+            let mut m = fenetre(mesurer);
+            afficher(&m, &[mouse::Event::CursorMoved { position: Point::new(10.0, 10.0) }, mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left)], false);
+            // Ce que le bouton enverrait (rang 0, la seule action du panneau).
+            let _ = m.mise_a_jour(Msg::Action(0));
+            afficher(&m, &[], true);
+            assert_eq!(m.doc.compteur, 1);
+            let r = recus.borrow();
+            if !mesurer {
+                assert!(r.is_empty());
+                assert!(!crate::screens::chrono::actif());
+                continue;
+            }
+            let clic: Vec<_> = r.iter().filter(|t| t.input == "clic gauche").collect();
+            assert_eq!(clic.len(), 1, "{r:?}");
+            let t = clic[0];
+            assert_eq!(t.target.as_deref(), Some("bouton « Ajouter »"));
+            assert!(t.frames >= 1 && !t.update.is_zero() && !t.view.is_zero() && !t.layout.is_zero() && !t.draw.is_zero(), "{t:?}");
+            assert!(t.latency.is_some());
+        }
     }
 }

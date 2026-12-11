@@ -47,7 +47,9 @@ pub class ImageMenu<'a, D> {
     /// Une entree : `icon` a gauche, `label` a droite ; `action` modifie les donnees.
     pub fn entry(&mut self, icon: impl Into<PathBuf>, label: impl Into<String>, action: impl Fn(&mut D) + 'static) -> &mut Self {
         let i = enregistrer(self.actions, Action::Simple(Box::new(action)));
-        self.entrees.push(ElementImage::Entree(EntreeImage { icone: icon.into(), libelle: label.into(), message: Msg::Action(i) }));
+        let libelle: String = label.into();
+        super::chrono::nommer(i, || format!("menu « {libelle} »"));
+        self.entrees.push(ElementImage::Entree(EntreeImage { icone: icon.into(), libelle, message: Msg::Action(i) }));
         self
     }
 

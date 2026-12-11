@@ -1063,6 +1063,7 @@ pub(crate) class Programme {
         }
 
         fn draw(&self, _etat: &Etat3d, _cursor: mouse::Cursor, _bounds: Rectangle) -> Primitif {
+            crate::screens::chrono::vue3d_dessinee();
             Primitif { vue: self.vue.clone() }
         }
 
@@ -1106,14 +1107,23 @@ pub(crate) class Primitif {
             if bounds.width < 1.0 || bounds.height < 1.0 {
                 return;
             }
+            let debut = crate::screens::chrono::actif().then(Instant::now);
             let taille = viewport.physical_size();
             gpu.profondeur(device, taille.width, taille.height);
             let s = viewport.scale_factor();
             gpu.preparer(device, queue, &self.vue, self.vue.id, [bounds.x * s, bounds.y * s, bounds.width * s, bounds.height * s], s);
+            if let Some(d) = debut {
+                let preparations = self.vue.preparations.load(std::sync::atomic::Ordering::Relaxed);
+                crate::screens::chrono::vue3d_preparee(d, self.vue.id, &self.vue.style_rendu, preparations, self.vue.raytrace_progress());
+            }
         }
 
         fn render(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, clip_bounds: &Rectangle<u32>) {
+            let debut = crate::screens::chrono::actif().then(Instant::now);
             gpu.passe(encoder, target, self.vue.id, [clip_bounds.x, clip_bounds.y, clip_bounds.width, clip_bounds.height], None);
+            if let Some(d) = debut {
+                crate::screens::chrono::vue3d_encodee(d, self.vue.id, gpu.triangles.load(std::sync::atomic::Ordering::Relaxed));
+            }
         }
     }
 }

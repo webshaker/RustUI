@@ -306,6 +306,9 @@ pub(crate) class Gpu {
     atelier_aretes: super::Atelier<(u64, MeshId), (Vec<SommetTrait>, u32)>,
     /// Le GPU du rendu hors fenetre (son accumulation ne s'affiche pas).
     hors_ecran: bool,
+    /// Les triangles dessines par la derniere `passe` (ombres comprises),
+    /// pour le chronometre de l'interface.
+    pub(crate) triangles: std::sync::atomic::AtomicU64,
     ombre: wgpu::RenderPipeline,
     faces_ombrees: wgpu::RenderPipeline,
     sol: wgpu::RenderPipeline,
@@ -646,6 +649,7 @@ pub(crate) class Gpu {
             atelier_faces: super::Atelier::new(),
             atelier_aretes: super::Atelier::new(),
             hors_ecran: false,
+            triangles: Default::default(),
             srgb: format.is_srgb(),
             format,
             pont: None,
@@ -1199,6 +1203,10 @@ pub(crate) class Gpu {
     /// La passe de rendu de la vue `cle` dans `cible` : couleur chargee (ou
     /// effacee avec `fond`), profondeur effacee, rognee a `rognage`.
     pub(crate) fn passe(&self, encodeur: &mut wgpu::CommandEncoder, cible: &wgpu::TextureView, cle: u64, rognage: [u32; 4], fond: Option<wgpu::Color>) {
+        self.triangles.store(0, std::sync::atomic::Ordering::Relaxed);
+        let compter = |n: u32| {
+            self.triangles.fetch_add(u64::from(n / 3), std::sync::atomic::Ordering::Relaxed);
+        };
         let (Some(c), Some((_, profondeur))) = (self.cibles.get(&cle), &self.profondeur) else { return };
         if rognage[2] == 0 || rognage[3] == 0 || c.viewport[2] < 1.0 || c.viewport[3] < 1.0 {
             return;
@@ -1369,6 +1377,7 @@ pub(crate) class Gpu {
                     passe.set_vertex_buffer(2, instances.slice(..));
                     passe.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
+                    compter(*n);
                 }
             }
         }
@@ -1441,6 +1450,7 @@ pub(crate) class Gpu {
                     passe.set_vertex_buffer(2, instances.slice(..));
                     passe.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                     passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
+                    self.triangles.fetch_add(u64::from(*n / 3), std::sync::atomic::Ordering::Relaxed);
                 }
                 Appel::Sol => {
                     passe.set_pipeline(&self.sol);
