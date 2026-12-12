@@ -16,15 +16,19 @@
 #[cfg(feature = "view3d")]
 use std::collections::BTreeMap;
 #[cfg(feature = "view3d")]
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 #[cfg(feature = "view3d")]
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 #[cfg(feature = "view3d")]
 use glam::{Mat3, Mat4, Vec3};
 
 #[cfg(feature = "view3d")]
 use super::{Camera, Gpu, Image};
+#[cfg(feature = "view3d")]
+import { ArbreRayons } from "./ArbreRayons.rsc";
+#[cfg(feature = "view3d")]
+import { confier } from "./Atelier.rsc";
 
 /// Designe un maillage d'une `View3d`.
 #[cfg(feature = "view3d")]
@@ -604,6 +608,50 @@ pub(crate) struct Geometrie {
     pub(crate) normales: Option<Vec<[f32; 3]>>,
     pub(crate) min: Vec3,
     pub(crate) max: Vec3,
+    /// Pour les rayons du processeur : construit hors du fil de l'interface
+    /// au premier rayon (`demande`), partage par toutes les copies.
+    arbre: OnceLock<ArbreRayons>,
+    demande: AtomicBool,
+}
+
+/// En dessous, un maillage n'a pas d'arbre : tous ses triangles se testent en
+/// quelques microsecondes.
+#[cfg(feature = "view3d")]
+const TRIANGLES_SANS_ARBRE: usize = 1000;
+
+#[cfg(feature = "view3d")]
+impl Geometrie {
+    /// Le triangle le plus proche le long du rayon (coordonnees du maillage),
+    /// a moins de `borne`, et que `garder` retient ; a egalite, le premier.
+    /// Tant que l'arbre n'est pas pret, tous les triangles : meme resultat.
+    fn plus_proche(self: &Arc<Self>, o: Vec3, d: Vec3, borne: f32, garder: impl Fn(f32) -> bool) -> Option<(usize, f32)> {
+        if let Some(arbre) = self.arbre.get() {
+            return arbre.plus_proche(self, o, d, borne, garder);
+        }
+        if self.indices.len() / 3 >= TRIANGLES_SANS_ARBRE && !self.demande.swap(true, Ordering::Relaxed) {
+            // Une geometrie remplacee avant son tour n'est plus a preparer.
+            let g = Arc::downgrade(self);
+            confier(Box::new(move || {
+                if let Some(g) = g.upgrade() {
+                    let _ = g.arbre.set(ArbreRayons::construire(&g));
+                }
+            }));
+        }
+        self.parcourir(o, d, borne, garder)
+    }
+
+    /// `plus_proche` sans arbre.
+    fn parcourir(&self, o: Vec3, d: Vec3, borne: f32, garder: impl Fn(f32) -> bool) -> Option<(usize, f32)> {
+        let mut meilleur: Option<(usize, f32)> = None;
+        for (t, tri) in self.indices.chunks_exact(3).enumerate() {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vec3::from(self.positions[i as usize]));
+            let Some(s) = View3d::touche_triangle(o, d, a, b, c) else { continue };
+            if s < meilleur.map_or(borne, |(_, r)| r) && garder(s) {
+                meilleur = Some((t, s));
+            }
+        }
+        meilleur
+    }
 }
 
 #[cfg(feature = "view3d")]
@@ -1522,7 +1570,7 @@ pub class View3d {
         if n == 0 {
             (min, max) = (Vec3::ZERO, Vec3::ZERO);
         }
-        let g = Geometrie { positions: data.positions, indices: data.indices, normales: data.normals, min, max };
+        let g = Geometrie { positions: data.positions, indices: data.indices, normales: data.normals, min, max, arbre: OnceLock::new(), demande: AtomicBool::new(false) };
         (Arc::new(g), data.colors.map(Arc::new))
     }
 
@@ -1702,23 +1750,13 @@ pub class View3d {
             if !Self::touche_boite(lo, ld, g.min, g.max) {
                 continue;
             }
-            let normales = Mat3::from_mat4(inverse).transpose();
-            for (t, tri) in g.indices.chunks_exact(3).enumerate() {
-                let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| Vec3::from(g.positions[i as usize]));
-                let Some(s) = Self::touche_triangle(lo, ld, a, b, c) else { continue };
-                if meilleur.as_ref().is_some_and(|h| s >= h.distance) {
-                    continue;
-                }
-                let p = o + d * s;
-                if let Some((n, q)) = coupe
-                    && !inst.ignore_section
-                    && n.dot(p - q) > 0.0
-                {
-                    continue;
-                }
-                let normale = (normales * (b - a).cross(c - a)).normalize_or_zero();
-                meilleur = Some(Hit { mesh: *id, tag: m.etiquette, triangle: t, point: p.into(), normal: normale.into(), distance: s, marker: None });
-            }
+            // Le cote retire par la coupe ne se touche pas.
+            let garder = |s: f32| coupe.is_none_or(|(n, q)| inst.ignore_section || n.dot(o + d * s - q) <= 0.0);
+            let borne = meilleur.as_ref().map_or(f32::INFINITY, |h| h.distance);
+            let Some((t, s)) = g.plus_proche(lo, ld, borne, garder) else { continue };
+            let [a, b, c] = ArbreRayons::triangle(g, t);
+            let normale = (Mat3::from_mat4(inverse).transpose() * (b - a).cross(c - a)).normalize_or_zero();
+            meilleur = Some(Hit { mesh: *id, tag: m.etiquette, triangle: t, point: (o + d * s).into(), normal: normale.into(), distance: s, marker: None });
         }
         meilleur
     }
@@ -1742,7 +1780,7 @@ pub class View3d {
     }
 
     /// Moller-Trumbore, des deux cotes ; la distance le long du rayon.
-    fn touche_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    pub(crate) fn touche_triangle(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
         let (e1, e2) = (b - a, c - a);
         let p = d.cross(e2);
         let det = e1.dot(p);
@@ -3559,6 +3597,157 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// L'arbre des rayons de ce maillage, une fois pret.
+    fn attendre_l_arbre(v: &View3d, id: MeshId) {
+        let g = &v.maillages[&id].geometrie;
+        for _ in 0..20_000 {
+            if g.arbre.get().is_some() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("arbre jamais pret");
+    }
+
+    /// Des nombres de -1 a 1, toujours les memes.
+    fn hasard() -> impl FnMut() -> f32 {
+        let mut x = 0x9e37_79b9u32;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as f32 / u32::MAX as f32 * 2.0 - 1.0
+        }
+    }
+
+    /// Avec l'arbre, exactement le meme resultat (triangle, distance, point,
+    /// normale) qu'en testant tous les triangles : surfaces regulieres,
+    /// triangles en vrac (dont des eclats, des doublons, des NaN), pieces
+    /// deplacees, tournees, mises a l'echelle, posees l'une sur l'autre ;
+    /// sans coupe, avec, et `ignore_section`.
+    #[test]
+    fn l_arbre_des_rayons_rend_le_meme_resultat() {
+        let mut h = hasard();
+        let mut vrac = MeshData::default();
+        for k in 0..3000u32 {
+            let p = Vec3::new(h(), h(), h()) * 3.0;
+            let cote = if k % 3 == 0 { 2.0 } else { 0.2 };
+            let (e, f) = (Vec3::new(h(), h(), h()) * cote, Vec3::new(h(), h(), h()) * if k % 5 == 0 { 0.01 } else { cote });
+            vrac.positions.extend([p, p + e, p + f].map(<[f32; 3]>::from));
+            vrac.indices.extend([3 * k, 3 * k + 1, 3 * k + 2]);
+        }
+        vrac.indices.extend_from_within(0..3000); // doublons : le premier gagne
+        vrac.positions[300] = [f32::NAN; 3];
+        let mut v = View3d::new();
+        let pose = |m: Mat4| Instance { transform: m.to_cols_array_2d(), ..Default::default() };
+        let tourne = Mat4::from_translation(Vec3::new(1.0, -2.0, 0.5)) * Mat4::from_rotation_y(0.7) * Mat4::from_scale(Vec3::new(1.5, 0.5, 2.0));
+        let mut ids = vec![];
+        for (m, p) in [(vrac, Mat4::IDENTITY), (tore(60, 30), tourne), (tore(60, 30), tourne), (plaque(40), Mat4::from_scale(Vec3::splat(1.3))), (cube(), Mat4::from_translation(Vec3::new(-3.0, 2.0, 0.0)))] {
+            let id = v.add_mesh(m);
+            v.set_instance(id, pose(p));
+            ids.push(id);
+        }
+        v.set_instance(ids[3], Instance { ignore_section: true, ..v.instance(ids[3]).unwrap() });
+        let mut rayons = vec![];
+        for k in 0..3000 {
+            let o = Vec3::new(h(), h(), h()) * if k % 4 == 0 { 2.0 } else { 30.0 };
+            let d = if k % 7 == 0 { [Vec3::X, Vec3::NEG_Y, Vec3::Z][k % 3] } else { (Vec3::new(h(), h(), h()) * 3.0 - o).normalize() };
+            rayons.push((if k % 7 == 0 { Vec3::new(h(), h(), h()) * 3.0 - d * 20.0 } else { o }, d));
+        }
+        let coupe = Plane { normal: [0.3, 0.2, 1.0], point: [0.0, 0.0, 0.4], cap_color: None };
+        let tirer = |v: &View3d| {
+            let mut w = v.clone();
+            w.set_section(Some(coupe));
+            [v, &w].map(|v| rayons.iter().map(|&(o, d)| v.lancer(o, d).map(|h| (h.mesh, h.triangle, h.distance.to_bits(), h.point, h.normal))).collect::<Vec<_>>())
+        };
+        // Sans arbre : `demande` deja vrai, il ne se construit pas.
+        for id in &ids {
+            v.maillages[id].geometrie.demande.store(true, Ordering::Relaxed);
+        }
+        let attendu = tirer(&v);
+        assert!(ids.iter().all(|i| v.maillages[i].geometrie.arbre.get().is_none()));
+        for id in &ids {
+            let g = &v.maillages[id].geometrie;
+            g.arbre.set(ArbreRayons::construire(g)).unwrap();
+        }
+        let vu = tirer(&v);
+        for c in 0..2 {
+            let touches = attendu[c].iter().flatten().count();
+            assert!(touches > 800 && touches < 3000, "des touches et des manques : {touches}");
+            for (k, (a, b)) in attendu[c].iter().zip(&vu[c]).enumerate() {
+                assert_eq!(a, b, "rayon {k}, coupe {c}");
+            }
+        }
+        assert_ne!(attendu[0], attendu[1], "la coupe compte");
+    }
+
+    /// Construit une fois, au premier rayon, hors du fil ; garde quand la piece
+    /// bouge, change de couleurs ou que la vue est copiee ; refait quand la
+    /// geometrie change. Pas d'arbre pour une petite piece.
+    #[test]
+    fn l_arbre_des_rayons_suit_la_geometrie() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(tore(60, 30));
+        let petit = v.add_mesh(cube());
+        let arbre = |v: &View3d, id: MeshId| v.maillages[&id].geometrie.arbre.get().map(|a| a as *const ArbreRayons);
+        assert!(arbre(&v, id).is_none(), "rien avant le premier rayon");
+        let copie = v.clone();
+        assert!(copie.lancer(Vec3::new(2.0, 0.0, 10.0), Vec3::NEG_Z).is_some(), "touche, arbre pret ou non");
+        attendre_l_arbre(&v, id);
+        let premier = arbre(&v, id);
+        assert_eq!(arbre(&copie, id), premier);
+        v.set_instance(id, Instance { transform: Mat4::from_translation(Vec3::X).to_cols_array_2d(), ..Default::default() });
+        v.update_mesh_colors(id, vec![[1.0; 4]; 61 * 31]);
+        v.lancer(Vec3::new(3.0, 0.0, 10.0), Vec3::NEG_Z);
+        assert_eq!(arbre(&v, id), premier, "deplacee ou recoloree : le meme");
+        v.update_mesh(id, plaque(40));
+        assert!(arbre(&v, id).is_none());
+        v.lancer(Vec3::new(1.0, 0.0, 10.0), Vec3::NEG_Z);
+        attendre_l_arbre(&v, id);
+        assert!(!v.maillages[&petit].geometrie.demande.load(Ordering::Relaxed), "la petite : sans arbre");
+        // Vide, ou rien que des NaN : pas de panique, rien de touche.
+        for n in [0, 1200] {
+            let w = { let mut w = View3d::new(); w.add_mesh(MeshData { positions: vec![[f32::NAN; 3]; 3], indices: [0, 1, 2].repeat(n), ..Default::default() }); w };
+            let g = &w.maillages.values().next().unwrap().geometrie;
+            assert!(ArbreRayons::construire(g).plus_proche(g, Vec3::Z, Vec3::NEG_Z, f32::INFINITY, |_| true).is_none());
+        }
+    }
+
+    /// Mesure (a la main, en release) : un rayon et les lettres des axes sur
+    /// 7,4 millions de triangles, sans puis avec l'arbre ; sa construction.
+    /// `cargo test --release --features "view3d testing" --lib mesure_des_rayons -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_des_rayons() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(tore(2720, 1360));
+        v.show_axes(true);
+        v.set_axes_style(AxesStyle::SketchUp);
+        v.set_view(StdView::Iso);
+        v.cadrer(1.6);
+        v.camera.distance *= 0.2; // de pres : les lettres sont devant la piece
+        let g = v.maillages[&id].geometrie.clone();
+        let mesurer = |nom: &str, n: u32| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                std::hint::black_box(super::super::places_des_lettres(&v, [1600.0, 1000.0], 14.0, 0.0));
+            }
+            let lettres = t.elapsed() / n;
+            let t = std::time::Instant::now();
+            for k in 0..n {
+                std::hint::black_box(v.pick(400.0 + (k % 800) as f32, 500.0, 1600.0, 1000.0));
+            }
+            eprintln!("{nom} : lettres des axes {lettres:.2?} par image, pick {:.2?}", t.elapsed() / n);
+        };
+        g.demande.store(true, Ordering::Relaxed);
+        mesurer("sans arbre", 10);
+        let t = std::time::Instant::now();
+        let a = ArbreRayons::construire(&g);
+        eprintln!("{} triangles, arbre construit en {:.0?}", g.indices.len() / 3, t.elapsed());
+        g.arbre.set(a).unwrap();
+        mesurer("avec arbre", 1000);
     }
 
     /// Un tore de `nu` x `nv` x 2 triangles (rayons 2 et 0,6), pose sur le sol.

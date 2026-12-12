@@ -19,7 +19,7 @@ type Travail = Box<dyn FnOnce() + Send>;
 
 /// Confie `travail` au groupe de fils (lance au premier appel).
 #[cfg(feature = "view3d")]
-fn confier(travail: Travail) {
+pub(crate) fn confier(travail: Travail) {
     static FILE: OnceLock<mpsc::Sender<Travail>> = OnceLock::new();
     let file = FILE.get_or_init(|| {
         let (envoi, reception) = mpsc::channel::<Travail>();
