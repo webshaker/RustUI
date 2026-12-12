@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "view2d")]
 use iced::widget::canvas::{self, Frame, Path, Stroke};
 #[cfg(feature = "view2d")]
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, event, keyboard, mouse};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector, event, keyboard, mouse};
 
 #[cfg(feature = "view2d")]
 use super::{Camera2d, Cursor, DragPhase, FillRule, Hit, MarkerShape, OverlayStyle, View2d, View2dEvent};
@@ -124,6 +124,13 @@ pub(crate) class Programme2d {
     /// Le widget, sur toute la place, rogne a sa place (un canvas deborde sinon).
     pub(crate) fn element<'a>(vue: &View2d) -> Element<'a, Sortie2d> {
         crate::layer(canvas::Canvas::new(Programme2d { vue: vue.clone() }).width(Length::Fill).height(Length::Fill))
+    }
+
+    /// La place prise par la vue dans chaque coin (ordre de `Corner`) :
+    /// l'echelle graphique en bas a gauche (sa marge, sa regle, sa longueur).
+    pub(crate) fn reserves(vue: &View2d) -> [Vector; 4] {
+        let echelle = if vue.barre { 32.0 } else { 0.0 };
+        [Vector::ZERO, Vector::ZERO, Vector::new(0.0, echelle), Vector::ZERO]
     }
 
     /// Ce qui sort : la camera a ranger (celle du cadrage en attente, a

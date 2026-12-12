@@ -19,7 +19,7 @@ use iced::widget::shader;
 #[cfg(feature = "view3d")]
 use iced::wgpu;
 #[cfg(feature = "view3d")]
-use iced::{Element, Length, Point, Rectangle, event, keyboard, mouse};
+use iced::{Element, Length, Point, Rectangle, Vector, event, keyboard, mouse};
 
 #[cfg(feature = "view3d")]
 use super::{Camera, Cursor, DragPhase, Gpu, Hit, MeshId, NavTool, Navigation, View3d, View3dEvent};
@@ -27,6 +27,9 @@ use super::{Camera, Cursor, DragPhase, Gpu, Hit, MeshId, NavTool, Navigation, Vi
 use std::time::{Duration, Instant};
 #[cfg(feature = "view3d")]
 import { chrono_actif, chrono_vue3d_dessinee, chrono_vue3d_encodee, chrono_vue3d_preparee } from "../screens/chrono.rsc";
+
+#[cfg(all(test, feature = "testing", feature = "view3d"))]
+import { Habillage } from "../screens/Habillage.rsc";
 
 /// Ce que le widget envoie : une camera a ranger, ou un evenement.
 #[cfg(feature = "view3d")]
@@ -394,7 +397,7 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Compteur {
         use iced::advanced::text::{self, Renderer as _};
         let Some(contenu) = texte_du_compteur(&self.vue) else { return };
         let b = layout.bounds();
-        let (l, h) = (8.0 + 7.0 * contenu.chars().count() as f32, 18.0);
+        let (l, h) = (8.0 + 7.0 * contenu.chars().count() as f32, COMPTEUR);
         let r = Rectangle { x: b.x + b.width - MARGE_ICONE - l, y: b.y + b.height - MARGE_ICONE - h, width: l, height: h };
         renderer.with_layer(b, |renderer| {
             renderer.fill_quad(
@@ -421,6 +424,9 @@ impl<M> iced::advanced::Widget<M, iced::Theme, iced::Renderer> for Compteur {
 /// le cote d'une pastille de fond.
 #[cfg(feature = "view3d")]
 const ICONE: f32 = 26.0;
+/// La hauteur du compteur du lancer de rayons, en bas a droite.
+#[cfg(feature = "view3d")]
+const COMPTEUR: f32 = 18.0;
 #[cfg(feature = "view3d")]
 const MARGE_ICONE: f32 = 8.0;
 #[cfg(feature = "view3d")]
@@ -729,11 +735,28 @@ impl Coin {
 pub(crate) class Programme {
     vue: View3d,
 
-    /// Le widget, sur toute la place, sur le fond de la vue.
+    /// La vue telle qu'un panneau l'affiche, sans rien de pose dessus.
+    #[cfg(all(test, feature = "testing"))]
     pub(crate) fn element<'a>(vue: &View3d) -> Element<'a, Sortie> {
+        let (dessin, icones) = Self::couches(vue);
+        Habillage::new(dessin, icones, [None, None, None, None], Self::reserves(vue)).into()
+    }
+
+    /// La place prise par la vue dans chaque coin (ordre de `Corner`) : la
+    /// legende, les icones, rien, le compteur.
+    pub(crate) fn reserves(vue: &View3d) -> [Vector; 4] {
+        let legende = vue.legende.as_ref().map_or(0.0, |t| super::taille_legende(t).1 + ECART_ICONES);
+        let icones = f32::from(u8::from(vue.selecteur_fond) + u8::from(vue.selecteur_style)) * (ICONE + ECART_ICONES);
+        let compteur = if vue.style_rendu.trace() { COMPTEUR + ECART_ICONES } else { 0.0 };
+        [Vector::new(0.0, legende), Vector::new(icones, 0.0), Vector::ZERO, Vector::new(0.0, compteur)]
+    }
+
+    /// Le dessin et ses textes, sur toute la place, sur le fond de la vue ;
+    /// et les icones du coin haut droit, a mettre au-dessus de tout.
+    pub(crate) fn couches<'a>(vue: &View3d) -> (Element<'a, Sortie>, Option<Element<'a, Sortie>>) {
         let [r, g, b, a] = vue.fond_effectif();
         let dessin: Element<'a, Sortie> = iced::widget::shader(Programme { vue: vue.clone() }).width(Length::Fill).height(Length::Fill).into();
-        // Par-dessus le dessin : les noms des axes infinis (du texte), puis les icones du coin.
+        // Par-dessus le dessin : les noms des axes infinis et les autres textes.
         let mut calques = vec![dessin];
         if vue.axes && vue.style_axes == super::AxesStyle::SketchUp && vue.lettres_axes {
             calques.push(Element::new(Lettres { vue: vue.clone() }));
@@ -750,15 +773,17 @@ pub(crate) class Programme {
         if vue.style_rendu.trace() {
             calques.push(Element::new(Compteur { vue: vue.clone() }));
         }
-        if vue.selecteur_fond || vue.selecteur_style {
-            calques.push(Element::new(Coin { fond: vue.selecteur_fond.then_some(vue.fond), style: vue.selecteur_style.then_some(vue.style_rendu) }));
-        }
-        let dessin = if calques.len() > 1 { iced::widget::Stack::with_children(calques).into() } else { calques.remove(0) };
-        iced::widget::container(dessin)
+        let icones = (vue.selecteur_fond || vue.selecteur_style).then(|| {
+            Element::new(Coin { fond: vue.selecteur_fond.then_some(vue.fond), style: vue.selecteur_style.then_some(vue.style_rendu) })
+        });
+        // Toujours une pile, meme d'un seul calque : un texte qui apparait ne
+        // fait pas perdre a la vue son etat (un geste en cours).
+        let dessin = iced::widget::container(iced::widget::Stack::with_children(calques))
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| iced::widget::container::Style { background: Some(iced::Color::from_rgba(r, g, b, a).into()), ..Default::default() })
-            .into()
+            .into();
+        (dessin, icones)
     }
 
     fn camera_du_geste(&self, g: &Glisse, p: Point, bounds: Rectangle) -> Camera {

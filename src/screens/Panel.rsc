@@ -28,6 +28,10 @@ import { TableColumn } from "./TableColumn.rsc";
 import { Grid, GridClick, MARGE_PANNEAU } from "./Grid.rsc";
 import { nommer_cible } from "./chrono.rsc";
 import { ClicGrille } from "./LigneGrille.rsc";
+#[cfg(any(feature = "view3d", feature = "view2d"))]
+import { VuePosee } from "./VuePosee.rsc";
+#[cfg(any(feature = "view3d", feature = "view2d"))]
+import { Corner } from "./Corner.rsc";
 
 /// Ce qu'un element de l'ecran peut demander au moteur.
 #[derive(Debug, Clone)]
@@ -117,6 +121,9 @@ pub(crate) enum Item<'a, D> {
     Group(Group<'a, D>),
     Tabs(Tabs<'a>),
     Element(Element<'a, Msg>),
+    /// Une vue 3D ou 2D, et ce que `add_overlay` y pose.
+    #[cfg(any(feature = "view3d", feature = "view2d"))]
+    Vue(Box<VuePosee<'a, D>>),
 }
 
 impl<'a, D> Item<'a, D> {
@@ -136,6 +143,8 @@ impl<'a, D> Item<'a, D> {
             Item::Group(g) => g.view(),
             Item::Tabs(t) => t.view(),
             Item::Element(e) => e,
+            #[cfg(any(feature = "view3d", feature = "view2d"))]
+            Item::Vue(v) => v.view(),
         }
     }
 }
@@ -210,9 +219,14 @@ pub class Panel<'a, D> {
     pub(crate) centre: bool,
     /// L'action qui recoit la taille du panneau (`on_resize`).
     pub(crate) mesure: Option<usize>,
+    /// Pose sur une vue (`add_overlay`) : chaque element garde la souris pour
+    /// lui, entre les elements elle est a la vue.
+    pub(crate) pose: bool,
+    /// Une colonne alignee a droite (un coin droit de la vue).
+    pub(crate) a_droite: bool,
 
     pub(crate) fn new(actions: &'a Actions<D>, horizontal: bool) -> Self {
-        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false, mesure: None }
+        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false, mesure: None, pose: false, a_droite: false }
     }
 
     fn texte(&mut self, t: Text) -> &mut Text {
@@ -355,6 +369,7 @@ pub class Panel<'a, D> {
 
     fn groupe(&mut self, horizontal: bool, defile: bool, fill: impl FnOnce(&mut Panel<'a, D>)) -> &mut Group<'a, D> {
         let mut p = Panel::new(self.actions, horizontal);
+        p.pose = self.pose;
         fill(&mut p);
         self.items.push(Item::Group(Group { panel: p, fond: None, bordure: None, marge: 0, defile, en_bas: false, ligne: false }));
         match self.items.last_mut() {
@@ -663,12 +678,57 @@ pub class Panel<'a, D> {
         );
         nommer_cible(direct, || "vue 3D".into());
         nommer_cible(action, || "vue 3D".into());
-        let element = Programme::element(view).map(move |s| match s {
+        let message = move |s| match s {
             // Un clic, la fin d'un glisser : des actions (historique). Le reste : direct.
             Sortie::Event(View3dEvent::Picked { .. } | View3dEvent::Drag { phase: DragPhase::End, .. }) => Msg::Event(action, Payload(Arc::new(s))),
             _ => Msg::Direct(direct, Payload(Arc::new(s))),
-        });
-        self.items.push(Item::Element(element));
+        };
+        let (vue, icones) = Programme::couches(view);
+        let posee = VuePosee::new(vue.map(message), icones.map(|e| e.map(message)), Programme::reserves(view));
+        self.items.push(Item::Vue(Box::new(posee)));
+    }
+
+    /// Des elements ordinaires (boutons, textes, rangees...) poses par-dessus
+    /// la vue 3D ou 2D ajoutee avant (`add_view3d`, `add_view2d`), dans un de
+    /// ses coins, a 8 px des bords. `fill` remplit un panneau comme les
+    /// autres : en colonne, `add_row` pour mettre cote a cote ; vide, rien ne
+    /// s'affiche. `set_spacing`, `set_padding`, `set_background` et
+    /// `set_width` le reglent. Un second appel pour le meme coin ajoute a la
+    /// suite du premier.
+    ///
+    /// Un clic sur un de ces elements (meme un texte ou un bouton grise) ne va
+    /// pas a la vue ; entre eux et autour, la vue recoit tout comme sans eux.
+    /// Un geste commence dans la vue continue en passant par-dessus. Ce qui
+    /// prend toute la largeur (un champ sans `width`, un curseur `add_slider`)
+    /// la prend dans la vue : le borner par `set_width`.
+    ///
+    /// Les elements se decalent de ce que la vue montre deja dans ce coin :
+    /// voir `Corner`.
+    ///
+    /// ```ignore
+    /// p.add_view3d(&doc.vue, |d: &mut Doc| &mut d.vue, |d, ev| d.vue_3d(ev));
+    /// p.add_overlay(Corner::BottomLeft, |p| {
+    ///     if !doc.choisies.is_empty() {
+    ///         p.add_row(|l| {
+    ///             l.add_button("Impression selective", |d: &mut Doc| d.imprimer_le_choix()).primary();
+    ///             l.add_button("Tout", |d: &mut Doc| d.choisies.clear());
+    ///         });
+    ///     }
+    /// });
+    /// ```
+    ///
+    /// # Panics
+    /// Si aucune vue n'a ete ajoutee avant dans ce panneau.
+    #[cfg(any(feature = "view3d", feature = "view2d"))]
+    pub fn add_overlay(&mut self, corner: Corner, fill: impl FnOnce(&mut Panel<'a, D>)) {
+        let actions = self.actions;
+        let vue = self.items.iter_mut().rev().find_map(|i| if let Item::Vue(v) = i { Some(v) } else { None });
+        let vue = vue.expect("add_overlay : ajouter d'abord la vue (add_view3d ou add_view2d)");
+        fill(vue.coin(corner, || {
+            let mut p = Panel::new(actions, false);
+            p.pose = true;
+            p
+        }));
     }
 
     /// Une vue 2D vectorielle (option `view2d`) sur toute la place, comme
@@ -707,12 +767,12 @@ pub class Panel<'a, D> {
         let action = enregistrer(self.actions, Action::Event(Box::new(move |d, p| t2(d, p))));
         nommer_cible(direct, || "vue 2D".into());
         nommer_cible(action, || "vue 2D".into());
-        let element = Programme2d::element(view).map(move |s: Sortie2d| match s.event {
+        let vue = Programme2d::element(view).map(move |s: Sortie2d| match s.event {
             // Un clic, un double clic, la fin d'un glisser : des actions (historique).
             Some(View2dEvent::Picked { .. } | View2dEvent::DoubleClicked { .. } | View2dEvent::Drag { phase: DragPhase::End, .. }) => Msg::Event(action, Payload(Arc::new(s))),
             _ => Msg::Direct(direct, Payload(Arc::new(s))),
         });
-        self.items.push(Item::Element(element));
+        self.items.push(Item::Vue(Box::new(VuePosee::new(vue, None, Programme2d::reserves(view)))));
     }
 
     /// Une discussion avec une IA (option `ia`) sur toute la place : le fil
@@ -867,10 +927,17 @@ pub class Panel<'a, D> {
         let espacement = self.espacement.unwrap_or(8);
         let centre = self.centre;
         let actions = self.actions;
+        let (pose, a_droite) = (self.pose, self.a_droite);
         let items: Vec<(bool, Element<'a, Msg>)> = self
             .items
             .into_iter()
-            .map(|item: Item<'a, D>| (matches!(&item, Item::Group(g) if g.ligne), match item {
+            .map(|item: Item<'a, D>| {
+                let ligne = matches!(&item, Item::Group(g) if g.ligne);
+                // Pose sur une vue : l'element garde la souris pour lui. Un
+                // groupe sans cadre laisse passer entre ses elements, qui
+                // ont chacun la leur.
+                let garde = pose && !matches!(&item, Item::Group(g) if !g.defile && g.fond.is_none() && g.bordure.is_none());
+                let e = match item {
                 Item::Input(mut t) => {
                     if let Some(f) = t.soumettre.take() {
                         t.sur_entree = Some(enregistrer(actions, Action::Brute(f)));
@@ -892,7 +959,9 @@ pub class Panel<'a, D> {
                     t.view()
                 }
                 item => item.view(),
-            }))
+                };
+                (ligne, if garde { iced::widget::opaque(e) } else { e })
+            })
             .collect();
         if horizontal {
             if items.iter().any(|(ligne, _)| *ligne) {
@@ -904,11 +973,35 @@ pub class Panel<'a, D> {
         let items: Vec<_> = items.into_iter().map(|(_, e)| e).collect();
         if centre {
             column(items).spacing(u32::from(espacement)).align_x(iced::Alignment::Center).into()
+        } else if a_droite {
+            column(items).spacing(u32::from(espacement)).align_x(iced::Alignment::End).into()
         } else if large {
             column(items).spacing(u32::from(espacement)).width(Length::Fill).into()
         } else {
             column(items).spacing(u32::from(espacement)).into()
         }
+    }
+
+    /// Pose sur une vue (`add_overlay`) : a la taille du contenu ; rien s'il est vide.
+    #[cfg(any(feature = "view3d", feature = "view2d"))]
+    pub(crate) fn into_pose(mut self, a_droite: bool) -> Option<Element<'a, Msg>> {
+        if self.items.is_empty() || self.cache {
+            return None;
+        }
+        self.a_droite = a_droite;
+        let (marge, fond, largeur, hauteur) = (self.marge.unwrap_or(0), self.fond, self.largeur, self.hauteur);
+        let mut boite = container(self.contenu(false)).padding(marge);
+        if let Some(l) = largeur {
+            boite = boite.width(l);
+        }
+        if let Some(h) = hauteur {
+            boite = boite.height(h);
+        }
+        Some(match fond {
+            // Un fond se voit : il garde la souris, marges comprises.
+            Some(c) => iced::widget::opaque(boite.style(move |_| container::Style { background: Some(c.into()), border: Border { radius: 4.0.into(), ..Default::default() }, ..Default::default() })),
+            None => boite.into(),
+        })
     }
 
     /// Le contenu seul, sans fond ni marges (pour une modale).

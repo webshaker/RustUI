@@ -246,6 +246,19 @@ pub class Grid<K> {
         places
     }
 
+    /// Les places des titres (premiere colonne, nombre de colonnes) : un titre
+    /// fusionne (`TableColumn::title_span`) couvre les suivantes.
+    pub(crate) fn placer_titres(colonnes: &[TableColumn]) -> Vec<(usize, usize)> {
+        let mut places = vec![];
+        let mut col = 0;
+        while col < colonnes.len() {
+            let couvre = colonnes[col].titre_couvre.clamp(1, colonnes.len() - col);
+            places.push((col, couvre));
+            col += couvre;
+        }
+        places
+    }
+
     /// La grille ; `action` : celle du clic (`Msg::Event`, `ClicGrille`).
     pub(crate) fn view<'a>(self, colonnes: &[TableColumn], action: usize) -> Element<'a, Msg>
     where
@@ -253,14 +266,17 @@ pub class Grid<K> {
     {
         let largeurs: Arc<[Largeur]> = colonnes.iter().map(|c| c.largeur).collect();
         let n = colonnes.len();
-        let titres = colonnes
+        let places = Self::placer_titres(colonnes);
+        let titres = places
             .iter()
-            .map(|c| {
-                let t: Element<'a, Msg> = TexteCoupe::new(&c.titre, 12, TEXT_SECONDARY, None, None, Rc::default()).align(c.align).into();
-                container(t).width(Length::Fill).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_x(c.align).align_y(Vertical::Center).into()
+            .map(|&(k, _)| {
+                let c = &colonnes[k];
+                let align = c.titre_align.unwrap_or(c.align);
+                let t: Element<'a, Msg> = TexteCoupe::new(&c.titre, 12, TEXT_SECONDARY, None, None, Rc::default()).align(align).into();
+                container(t).width(Length::Fill).height(HAUTEUR_LIGNE).padding([0.0, MARGE]).align_x(align).align_y(Vertical::Center).into()
             })
             .collect();
-        let entete = LigneGrille::new(titres, (0..n).map(|k| (k, 1)).collect(), largeurs.clone(), MENU_BG, None);
+        let entete = LigneGrille::new(titres, places, largeurs.clone(), MENU_BG, None);
 
         let uni = self.uni;
         let choisies = self.choisies;
@@ -404,6 +420,51 @@ mod tests {
         assert_eq!(total.len(), 2, "1, puis le texte sur trois colonnes");
         assert!((total[1].x - entete[1].x).abs() < 0.5 && (total[1].width - (entete[1].width + entete[2].width + entete[3].width)).abs() < 0.5, "{total:?}");
         assert!(lignes.iter().all(|l| l.bounds().height == HAUTEUR_LIGNE));
+    }
+
+    /// Un titre sur deux colonnes : un seul titre, aligne a part, sur la
+    /// largeur des deux ; les cellules, la largeur minimale et les colonnes
+    /// des clics ne changent pas.
+    #[test]
+    fn un_titre_sur_deux_colonnes() {
+        let deux = |c: TableColumn| vec![c, TableColumn::new("ignore").width(32.0).right(), TableColumn::new("Pièce")];
+        let (simples, fusion) = (deux(TableColumn::new("Plateau").width(24.0).center()), deux(TableColumn::new("Plateau").width(24.0).center().title_span(2).title_left()));
+        assert_eq!(Grid::<u32>::placer_titres(&simples), [(0, 1), (1, 1), (2, 1)]);
+        assert_eq!(Grid::<u32>::placer_titres(&fusion), [(0, 2), (2, 1)]);
+        assert_eq!(Grid::<u32>::placer_titres(&[TableColumn::new("a").title_span(0), TableColumn::new("b").title_span(9)]), [(0, 1), (1, 1)], "bornes");
+        assert_eq!(Grid::<u32>::min_width(&simples), Grid::<u32>::min_width(&fusion));
+        let renderer = crate::testing::capture::moteur();
+        let vue = Rectangle::with_size(Size::new(300.0, 100.0));
+        let remplir = |g: &mut Grid<Cle>| {
+            g.row(|r| {
+                r.key(Cle::Piece(1));
+                r.check(true);
+                r.text("1");
+                r.text("support");
+            });
+        };
+        let mut g = Grid::new();
+        remplir(&mut g);
+        let mut e = g.view(&fusion, 7);
+        let (mut arbre, racine) = crate::testing::capture::disposer(&mut e, &renderer, 300, 100);
+        let grille = Layout::new(&racine).children().next().unwrap().children().next().unwrap().children().next().unwrap();
+        let entete: Vec<(f32, f32)> = grille.children().next().unwrap().children().map(|l| (l.bounds().x, l.bounds().width)).collect();
+        assert_eq!(entete, [(0.0, 56.0), (56.0, 234.0)]);
+        let mut colonne = |x: f32, y: f32| {
+            let mut messages = vec![];
+            let mut shell = Shell::new(&mut messages);
+            e.as_widget_mut().update(&mut arbre, &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), Layout::new(&racine), mouse::Cursor::Available(Point::new(x, y)), &renderer, &mut clipboard::Null, &mut shell, &vue);
+            messages.into_iter().map(|m| if let Msg::Event(7, p) = m { p.0.downcast_ref::<ClicGrille>().unwrap().1 } else { panic!("{m:?}") }).collect::<Vec<_>>()
+        };
+        assert_eq!((colonne(12.0, 36.0), colonne(40.0, 36.0), colonne(100.0, 36.0)), (vec![0], vec![1], vec![2]), "la case, le numero, la piece");
+        assert!(colonne(40.0, 12.0).is_empty(), "l'en-tete ne se clique pas");
+        if let Some(dossier) = std::env::var_os("RUSTUI_CAPTURE") {
+            for (nom, c) in [("titre_simple.png", &simples), ("titre_fusionne.png", &fusion)] {
+                let mut g = Grid::new();
+                remplir(&mut g);
+                crate::testing::capture_png(&mut g.view(c, 0), 300, 60, &std::path::PathBuf::from(&dossier).join(nom));
+            }
+        }
     }
 
     /// De vrais clics : la ligne et la colonne sous le curseur (la premiere
