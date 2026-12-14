@@ -10,19 +10,24 @@
 //! Le widget dessine tout lui-meme (cadres, titres, croix) : le survol d'un
 //! onglet change ce qu'affiche sa croix, ce qu'un bouton iced ne sait pas
 //! faire. Meme allure que la barre de `Tabs` : intercalaires de classeur.
+//!
+//! Il montre aussi la bulle de l'onglet survole (`BulleOnglet`) : le survol et
+//! l'attente sont dans son etat, gardes quand l'application reconstruit sa vue.
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::time::Duration;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::text::{self as atext, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{Tree, tree};
-use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, renderer};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer};
 use iced::border::Radius;
-use iced::{Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector, alignment, mouse};
+use iced::time::Instant;
+use iced::{Border, Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector, alignment, mouse, window};
 
 use crate::colors::{TEXT, TEXT_MUTED, TEXT_SECONDARY};
 import { Msg } from "./Panel.rsc";
+import { bulle_ajustee } from "./items.rsc";
+import { BulleOnglet } from "./BulleOnglet.rsc";
 import { TexteCoupe } from "./TexteCoupe.rsc";
 import { FEUILLE, DOS, DOS_SURVOL, TRAIT } from "./Tabs.rsc";
 
@@ -37,13 +42,8 @@ pub(crate) struct Onglet {
     pub(crate) fermer: Option<Msg>,
     pub(crate) actif: bool,
     pub(crate) modifie: bool,
-}
-
-/// Ce que la barre partage avec sa bulle : l'onglet survole, et les titres coupes.
-#[derive(Default)]
-pub(crate) struct Partage {
-    pub(crate) survol: Option<usize>,
-    pub(crate) coupes: Vec<bool>,
+    /// La bulle au survol ; sans elle, le titre entier s'il est coupe.
+    pub(crate) infobulle: Option<String>,
 }
 
 /// Largeur d'un onglet au plus (titre long), et au moins (barre trop pleine).
@@ -74,6 +74,11 @@ const MODIFIE: Color = crate::colors::RED;
 const MODIFIE_SURVOL: Color = Color::from_rgb(1.0, 0.52, 0.52);
 const MODIFIE_GRISE: Color = Color::from_rgb(0.55, 0.28, 0.28);
 const LIGNE: f32 = 17.0;
+/// La souris reste ce temps sur un onglet avant que sa bulle s'ouvre.
+const DELAI_BULLE: Duration = Duration::from_millis(500);
+/// Une bulle quittee depuis moins longtemps (l'ecart entre deux onglets) :
+/// celle de l'onglet suivant s'ouvre sans attendre.
+const REPRISE_BULLE: Duration = Duration::from_millis(300);
 
 /// Les largeurs des onglets, en pixels entiers : chacun `naturelles[k]`
 /// borne a [`LARGEUR_MIN`, `LARGEUR_MAX`] ; si leur somme depasse `dispo`,
@@ -154,24 +159,41 @@ struct Place {
     titre: Option<Rectangle>,
 }
 
+/// Ou en est la bulle.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+enum Bulle {
+    #[default]
+    Fermee,
+    /// La souris est sur l'onglet depuis cet instant.
+    Attente(usize, Instant),
+    Ouverte(usize),
+    /// La souris a quitte les onglets a cet instant, bulle ouverte.
+    Quittee(Instant),
+}
+
 #[derive(Default)]
 struct Etat {
     /// Par onglet : (titre, place pour lui) -> le paragraphe montre.
     titres: Vec<Option<((String, f32), Paragraphe)>>,
     largeurs_naturelles: Vec<(String, f32)>,
     places: Vec<Place>,
+    /// Par onglet : son titre est coupe.
+    coupes: Vec<bool>,
     survol: Option<Survol>,
+    bulle: Bulle,
     appui: Option<Appui>,
 }
 
-pub(crate) class OngletsDocuments {
+pub(crate) class OngletsDocuments<'a> {
     onglets: Vec<Onglet>,
+    /// Par onglet, sa bulle.
+    bulles: Vec<Element<'a, Msg>>,
     /// La barre au-dessus de la feuille (sinon dessous).
     haut: bool,
-    partage: Rc<RefCell<Partage>>,
 
-    pub(crate) fn new(onglets: Vec<Onglet>, haut: bool, partage: Rc<RefCell<Partage>>) -> Self {
-        OngletsDocuments { onglets, haut, partage }
+    pub(crate) fn new(onglets: Vec<Onglet>, haut: bool) -> Self {
+        let bulles = onglets.iter().map(|o| bulle_ajustee(o.infobulle.clone().unwrap_or_else(|| o.titre.clone()))).collect();
+        OngletsDocuments { onglets, bulles, haut }
     }
 
     /// La place de l'onglet `k` de largeur `l` a l'abscisse `x` : son cadre,
@@ -203,9 +225,55 @@ pub(crate) class OngletsDocuments {
         etat.places.iter().enumerate().find(|(_, pl)| pl.cadre.contains(p)).map(|(k, pl)| Survol { onglet: k, croix: pl.croix.is_some_and(|c| c.contains(p)) })
     }
 
+    /// L'onglet dont la bulle est a montrer : une infobulle toujours, un titre
+    /// seulement s'il est coupe.
+    fn bulle_montree(&self, etat: &Etat) -> Option<usize> {
+        let Bulle::Ouverte(k) = etat.bulle else { return None };
+        let o = self.onglets.get(k)?;
+        (o.infobulle.is_some() || etat.coupes.get(k).copied().unwrap_or(false)).then_some(k)
+    }
+
+    /// La bulle suit l'onglet survole : ouverte apres `DELAI_BULLE`, puis
+    /// aussitot celle du voisin ; fermee hors des onglets.
+    fn suivre_bulle(&self, etat: &mut Etat, maintenant: Instant, shell: &mut Shell<'_, Msg>) {
+        let suite = match (etat.survol.map(|s| s.onglet), etat.bulle) {
+            (Some(k), Bulle::Ouverte(_)) => Bulle::Ouverte(k),
+            (Some(k), Bulle::Quittee(t)) if maintenant.duration_since(t) < REPRISE_BULLE => Bulle::Ouverte(k),
+            (Some(k), Bulle::Attente(j, t)) if j == k => {
+                if maintenant.duration_since(t) >= DELAI_BULLE {
+                    Bulle::Ouverte(k)
+                } else {
+                    Bulle::Attente(k, t)
+                }
+            }
+            (Some(k), _) => Bulle::Attente(k, maintenant),
+            (None, Bulle::Ouverte(_)) => Bulle::Quittee(maintenant),
+            (None, Bulle::Quittee(t)) => Bulle::Quittee(t),
+            (None, _) => Bulle::Fermee,
+        };
+        if let Bulle::Attente(_, t) = suite {
+            shell.request_redraw_at(t + DELAI_BULLE);
+        }
+        let avant = self.bulle_montree(etat);
+        etat.bulle = suite;
+        if self.bulle_montree(etat) != avant {
+            // iced ne dispose le calque de nouveau qu'avec la mise en page.
+            shell.invalidate_layout();
+            shell.request_redraw();
+        }
+    }
+
     impl Widget<Msg, Theme, Renderer> {
         fn tag(&self) -> tree::Tag {
             tree::Tag::of::<Etat>()
+        }
+
+        fn children(&self) -> Vec<Tree> {
+            self.bulles.iter().map(Tree::new).collect()
+        }
+
+        fn diff(&self, tree: &mut Tree) {
+            tree.diff_children(&self.bulles);
         }
 
         fn state(&self) -> tree::State {
@@ -247,12 +315,11 @@ pub(crate) class OngletsDocuments {
                 .collect();
             // Les titres coupes a leur place.
             etat.titres.resize_with(n, || None);
-            let mut partage = self.partage.borrow_mut();
-            partage.coupes = vec![false; n];
+            etat.coupes = vec![false; n];
             for k in 0..n {
                 let Some(r) = etat.places[k].titre else {
                     etat.titres[k] = None;
-                    partage.coupes[k] = true;
+                    etat.coupes[k] = true;
                     continue;
                 };
                 let cle = (self.onglets[k].titre.clone(), r.width);
@@ -260,7 +327,7 @@ pub(crate) class OngletsDocuments {
                     let (montre, _) = TexteCoupe::couper(&cle.0, |s| paragraphe(s, police).min_width(), r.width);
                     etat.titres[k] = Some((cle, paragraphe(&montre, police)));
                 }
-                partage.coupes[k] = naturelles[k] > ls[k] + 0.5;
+                etat.coupes[k] = naturelles[k] > ls[k] + 0.5;
             }
             layout::Node::new(taille)
         }
@@ -276,15 +343,22 @@ pub(crate) class OngletsDocuments {
             shell: &mut Shell<'_, Msg>,
             _viewport: &Rectangle,
         ) {
-            let Event::Mouse(evenement) = event else { return };
+            // A chaque image aussi : l'attente de la bulle, et les onglets qui
+            // changent sous une souris immobile (un document ferme).
+            let maintenant = match event {
+                Event::Mouse(_) => Instant::now(),
+                Event::Window(window::Event::RedrawRequested(t)) => *t,
+                _ => return,
+            };
             let bornes = layout.bounds();
             let etat = tree.state.downcast_mut::<Etat>();
             let survol = self.survol(etat, bornes, cursor);
             if survol != etat.survol {
                 etat.survol = survol;
-                self.partage.borrow_mut().survol = survol.map(|s| s.onglet);
                 shell.request_redraw();
             }
+            self.suivre_bulle(etat, maintenant, shell);
+            let Event::Mouse(evenement) = event else { return };
             match evenement {
                 mouse::Event::ButtonPressed(mouse::Button::Left) => {
                     let Some(s) = survol else { return };
@@ -402,78 +476,32 @@ pub(crate) class OngletsDocuments {
                 }
             });
         }
+
+        fn overlay<'b>(&'b mut self, tree: &'b mut Tree, layout: Layout<'b>, _renderer: &Renderer, _viewport: &Rectangle, translation: Vector) -> Option<overlay::Element<'b, Msg, Theme, Renderer>> {
+            let Tree { state, children, .. } = tree;
+            let etat = state.downcast_ref::<Etat>();
+            let k = self.bulle_montree(etat)?;
+            let cadre = etat.places.get(k)?.cadre + (layout.position() - Point::ORIGIN) + translation;
+            Some(overlay::Element::new(Box::new(BulleOnglet::new(&mut self.bulles[k], children.get_mut(k)?, cadre, self.haut))))
+        }
     }
 }
 
-impl<'a> From<OngletsDocuments> for Element<'a, Msg> {
-    fn from(o: OngletsDocuments) -> Self {
+impl<'a> From<OngletsDocuments<'a>> for Element<'a, Msg> {
+    fn from(o: OngletsDocuments<'a>) -> Self {
         Element::new(o)
-    }
-}
-
-/// La bulle d'une barre de documents : celle de l'onglet survole, son
-/// infobulle (`Tabs::tooltip`) ou, sans elle, son titre entier s'il est coupe.
-/// Rien (taille nulle) sinon.
-pub(crate) class BulleOnglet<'a> {
-    /// Par onglet : la bulle, et si elle est toujours montree (une infobulle
-    /// donnee) ou seulement quand le titre est coupe.
-    bulles: Vec<(Element<'a, Msg>, bool)>,
-    partage: Rc<RefCell<Partage>>,
-    /// La bulle disposee (pour `draw`).
-    montree: Cell<Option<usize>>,
-
-    pub(crate) fn new(bulles: Vec<(Element<'a, Msg>, bool)>, partage: Rc<RefCell<Partage>>) -> Self {
-        BulleOnglet { bulles, partage, montree: Cell::new(None) }
-    }
-
-    impl Widget<Msg, Theme, Renderer> {
-        fn size(&self) -> Size<Length> {
-            Size::new(Length::Shrink, Length::Shrink)
-        }
-
-        fn children(&self) -> Vec<Tree> {
-            self.bulles.iter().map(|(e, _)| Tree::new(e)).collect()
-        }
-
-        fn diff(&self, tree: &mut Tree) {
-            let enfants: Vec<&Element<'a, Msg>> = self.bulles.iter().map(|(e, _)| e).collect();
-            tree.diff_children(&enfants);
-        }
-
-        fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
-            let partage = self.partage.borrow();
-            let k = partage.survol.filter(|&k| self.bulles.get(k).is_some_and(|(_, toujours)| *toujours || partage.coupes.get(k).copied().unwrap_or(false)));
-            self.montree.set(k);
-            match k {
-                Some(k) => {
-                    let n = self.bulles[k].0.as_widget_mut().layout(&mut tree.children[k], renderer, limits);
-                    layout::Node::with_children(n.size(), vec![n])
-                }
-                None => layout::Node::new(Size::ZERO),
-            }
-        }
-
-        fn draw(&self, tree: &Tree, renderer: &mut Renderer, theme: &Theme, style: &renderer::Style, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) {
-            if let (Some(k), Some(enfant)) = (self.montree.get(), layout.children().next()) {
-                self.bulles[k].0.as_widget().draw(&tree.children[k], renderer, theme, style, enfant, cursor, viewport);
-            }
-        }
-    }
-}
-
-impl<'a> From<BulleOnglet<'a>> for Element<'a, Msg> {
-    fn from(b: BulleOnglet<'a>) -> Self {
-        Element::new(b)
     }
 }
 
 #[cfg(all(test, feature = "testing"))]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use iced::advanced::clipboard;
     use iced::widget::container;
     import { Panel, Item, Action } from "./Panel.rsc";
     import { TabsPosition } from "./Tabs.rsc";
+    import { ECART_BULLE } from "./BulleOnglet.rsc";
 
     /// Largeur du titre, puis bornes ; trop pleins, les plus larges
     /// retrecissent d'abord, a une meme largeur ; jamais sous le minimum.
@@ -494,7 +522,7 @@ mod tests {
     }
 
     fn onglet(titre: &str, k: usize, actif: bool, modifie: bool) -> Onglet {
-        Onglet { titre: titre.into(), choisir: Some(if actif { Msg::Rien } else { Msg::Action(k) }), fermer: Some(Msg::Action(100 + k)), actif, modifie }
+        Onglet { titre: titre.into(), choisir: Some(if actif { Msg::Rien } else { Msg::Action(k) }), fermer: Some(Msg::Action(100 + k)), actif, modifie, infobulle: None }
     }
 
     /// La barre seule, disposee dans `largeur` pixels (en haut de la feuille).
@@ -503,17 +531,15 @@ mod tests {
         arbre: Tree,
         racine: layout::Node,
         renderer: Renderer,
-        partage: Rc<RefCell<Partage>>,
     }
 
     impl Barre {
         fn new(onglets: Vec<Onglet>, largeur: f32) -> Self {
             let renderer = crate::testing::capture::moteur();
-            let partage = Rc::new(RefCell::new(Partage::default()));
-            let mut e: Element<'static, Msg> = OngletsDocuments::new(onglets, true, partage.clone()).into();
+            let mut e: Element<'static, Msg> = OngletsDocuments::new(onglets, true).into();
             let mut arbre = Tree::new(&e);
             let racine = e.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, Size::new(largeur, 100.0)));
-            Barre { e, arbre, racine, renderer, partage }
+            Barre { e, arbre, racine, renderer }
         }
 
         fn places(&self) -> Vec<Place> {
@@ -542,6 +568,132 @@ mod tests {
             self.evenements(&[(mouse::Event::CursorMoved { position: p }, p)]);
             crate::testing::capture::rendre_arbre(&self.e, &self.arbre, &self.racine, crate::testing::capture::moteur(), mouse::Cursor::Available(p))
         }
+    }
+
+    /// Les bulles d'une barre en haut ou en bas d'une fenetre de 800 x 200 :
+    /// la vraie suite (evenements, images, vue reconstruite).
+    struct BarreEnFenetre {
+        b: Barre,
+        haut: bool,
+        largeur: f32,
+        t: Instant,
+        p: Point,
+    }
+
+    impl BarreEnFenetre {
+        const HAUTEUR: f32 = 200.0;
+
+        fn new(onglets: Vec<Onglet>, haut: bool, largeur: f32) -> Self {
+            let mut f = BarreEnFenetre { b: Barre::new(vec![], largeur), haut, largeur, t: Instant::now(), p: Point::new(-1.0, -1.0) };
+            f.reconstruire(onglets);
+            f
+        }
+
+        /// L'application refait sa vue : nouveaux widgets, meme arbre d'etats.
+        fn reconstruire(&mut self, onglets: Vec<Onglet>) {
+            let barre: Element<'static, Msg> = OngletsDocuments::new(onglets, self.haut).into();
+            self.b.arbre.diff(&barre);
+            self.b.e = barre;
+            self.disposer();
+        }
+
+        fn disposer(&mut self) {
+            let y = if self.haut { 0.0 } else { Self::HAUTEUR - HAUTEUR };
+            let racine = self.b.e.as_widget_mut().layout(&mut self.b.arbre, &self.b.renderer, &layout::Limits::new(Size::ZERO, Size::new(self.largeur, 100.0)));
+            self.b.racine = racine.move_to(Point::new(0.0, y));
+        }
+
+        /// Une image `ms` plus tard, la souris en `p`.
+        fn image(&mut self, ms: u64, p: Point) {
+            self.t += Duration::from_millis(ms);
+            self.p = p;
+            let vue = Rectangle::with_size(Size::new(self.largeur, Self::HAUTEUR));
+            let mut messages = vec![];
+            let mut shell = Shell::new(&mut messages);
+            let image = Event::Window(window::Event::RedrawRequested(self.t));
+            self.b.e.as_widget_mut().update(&mut self.b.arbre, &image, Layout::new(&self.b.racine), mouse::Cursor::Available(p), &self.b.renderer, &mut clipboard::Null, &mut shell, &vue);
+            if shell.is_layout_invalid() {
+                self.disposer();
+            }
+        }
+
+        /// Le cadre de l'onglet `k` dans la fenetre.
+        fn cadre(&self, k: usize) -> Rectangle {
+            self.b.places()[k].cadre + (self.b.racine.bounds().position() - Point::ORIGIN)
+        }
+
+        /// La place de la bulle dans la fenetre, si elle est montree.
+        fn bulle(&mut self) -> Option<Rectangle> {
+            let fenetre = Size::new(self.largeur, Self::HAUTEUR);
+            let mut calque = self.b.e.as_widget_mut().overlay(&mut self.b.arbre, Layout::new(&self.b.racine), &self.b.renderer, &Rectangle::with_size(fenetre), Vector::ZERO)?;
+            Some(calque.as_overlay_mut().layout(&self.b.renderer, fenetre).bounds())
+        }
+    }
+
+    fn avec_chemins() -> Vec<Onglet> {
+        (0..3).map(|k| Onglet { infobulle: Some(format!("C:/pieces/dossier/{}{k}.bool3d", "x".repeat(10 * k))), ..onglet("piece.bool3d", k, k == 0, false) }).collect()
+    }
+
+    /// La vue reconstruite toutes les 100 ms (une horloge), la souris immobile :
+    /// la bulle s'ouvre apres le delai et reste ; l'onglet voisin prend la
+    /// sienne aussitot, meme en passant par l'ecart ; hors des onglets, rien.
+    #[test]
+    fn la_bulle_survit_aux_reconstructions_et_suit_l_onglet() {
+        let mut f = BarreEnFenetre::new(avec_chemins(), true, 800.0);
+        let (a, b) = (f.cadre(0), f.cadre(1));
+        f.image(0, a.center());
+        for i in 1..=12 {
+            f.reconstruire(avec_chemins());
+            f.image(100, a.center());
+            assert_eq!(f.bulle().is_some(), i >= 5, "a {} ms", 100 * i);
+        }
+        assert_eq!(f.bulle().unwrap().x, a.x);
+        f.image(16, Point::new(a.x + a.width + ECART / 2.0, a.center_y()));
+        assert_eq!(f.bulle(), None, "entre deux onglets");
+        f.image(16, b.center());
+        assert_eq!(f.bulle().unwrap().x, b.x, "le voisin, sans attendre");
+        f.image(16, Point::new(b.center_x(), 100.0));
+        assert_eq!(f.bulle(), None, "sous la barre");
+        f.image(1000, b.center());
+        assert_eq!(f.bulle(), None, "revenue plus tard : le delai de nouveau");
+        f.image(500, b.center());
+        assert!(f.bulle().is_some());
+        // Le document est ferme, la souris n'a pas bouge : plus d'onglet dessous.
+        f.reconstruire(avec_chemins().into_iter().take(1).collect());
+        f.image(16, b.center());
+        assert_eq!(f.bulle(), None);
+    }
+
+    /// Sous l'onglet et sur son bord gauche ; au-dessus si la barre est en bas ;
+    /// repoussee dans la fenetre a droite.
+    #[test]
+    fn place_de_la_bulle() {
+        for (haut, largeur) in [(true, 800.0), (false, 800.0), (true, 400.0), (false, 400.0)] {
+            let mut f = BarreEnFenetre::new(avec_chemins(), haut, largeur);
+            for k in 0..3 {
+                let c = f.cadre(k);
+                f.image(1000, c.center());
+                f.image(600, c.center());
+                let b = f.bulle().expect("une bulle");
+                assert_eq!(b.x, c.x.min(largeur - b.width), "haut {haut}, {largeur}, onglet {k}");
+                assert!(b.x + b.width <= largeur && b.y >= 0.0 && b.y + b.height <= BarreEnFenetre::HAUTEUR);
+                let ecart = if haut { b.y - (c.y + c.height) } else { c.y - (b.y + b.height) };
+                assert_eq!(ecart, ECART_BULLE, "haut {haut}, onglet {k}");
+            }
+        }
+    }
+
+    /// Sans infobulle : le titre entier, seulement s'il est coupe.
+    #[test]
+    fn bulle_du_titre_coupe() {
+        let onglets = vec![onglet("a.bool3d", 0, true, false), onglet("un titre de document assez long pour etre coupe.bool3d", 1, false, false)];
+        let mut f = BarreEnFenetre::new(onglets, true, 800.0);
+        let (court, long) = (f.cadre(0).center(), f.cadre(1).center());
+        f.image(0, court);
+        f.image(600, court);
+        assert_eq!(f.bulle(), None, "le titre est entier");
+        f.image(16, long);
+        assert!(f.bulle().unwrap().width > LARGEUR_MAX);
     }
 
     /// La croix ferme sans choisir ; l'onglet se choisit a l'appui ; un clic
@@ -573,7 +725,7 @@ mod tests {
         let faire = |largeur: f32| {
             let onglets = titres.iter().enumerate().map(|(k, t)| onglet(t, k, k == 1, false)).collect();
             let b = Barre::new(onglets, largeur);
-            let coupes = b.partage.borrow().coupes.clone();
+            let coupes = b.arbre.state.downcast_ref::<Etat>().coupes.clone();
             (b.places(), coupes)
         };
         let (pl, coupes) = faire(1000.0);
@@ -700,5 +852,27 @@ mod tests {
         .modified(2, true);
         let mut e: Element<'_, Msg> = container(p.contenu(true)).style(|_| container::Style { background: Some(crate::colors::PANEL_BG.into()), ..Default::default() }).into();
         crate::testing::capture_png(&mut e, 640, 160, &std::path::PathBuf::from(&dossier).join("documents_panneau.png"));
+        // La bulle d'un onglet, barre en haut puis en bas.
+        for (position, nom) in [(TabsPosition::Top, "documents_bulle_haut.png"), (TabsPosition::Bottom, "documents_bulle_bas.png")] {
+            let actions = RefCell::new(vec![]);
+            let mut p: Panel<'_, ()> = Panel::new(&actions, false);
+            p.set_padding(8);
+            p.add_tabs(position, &titres, 0, |_, _| {}, |p, _| {
+                p.add_text("vue 3D");
+            })
+            .closable(|_: &mut (), _| {})
+            .tooltip(2, "C:/Users/exemple/Documents/pieces/boitier.bool3d");
+            let mut e = p.contenu(true);
+            let renderer = crate::testing::capture::moteur();
+            let (mut arbre, racine) = crate::testing::capture::disposer(&mut e, &renderer, 900, 160);
+            let souris = Point::new(430.0, if position == TabsPosition::Top { 24.0 } else { 136.0 });
+            let t = Instant::now();
+            for t in [t, t + DELAI_BULLE] {
+                let mut messages = vec![];
+                e.as_widget_mut().update(&mut arbre, &Event::Window(window::Event::RedrawRequested(t)), Layout::new(&racine), mouse::Cursor::Available(souris), &renderer, &mut clipboard::Null, &mut Shell::new(&mut messages), &Rectangle::with_size(racine.size()));
+            }
+            let image = crate::testing::capture::rendre_avec_calques(&mut e, &mut arbre, &racine, mouse::Cursor::Available(souris));
+            image.save_png(std::path::PathBuf::from(&dossier).join(nom)).unwrap();
+        }
     }
 }

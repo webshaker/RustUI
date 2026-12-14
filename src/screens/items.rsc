@@ -119,7 +119,17 @@ impl Text {
 
 /// La bulle d'un texte : 500 px au plus, a la ligne aux mots.
 pub(crate) fn bulle_style<'a>(t: String) -> Element<'a, Msg> {
-    container(text(t).size(12).width(500).wrapping(iced::advanced::text::Wrapping::WordOrGlyph))
+    cadre_bulle(text(t).size(12).width(500))
+}
+
+/// La meme bulle, pas plus large que son texte : pour une bulle alignee sur
+/// le bord de ce qu'elle decrit (un onglet de document).
+pub(crate) fn bulle_ajustee<'a>(t: String) -> Element<'a, Msg> {
+    container(cadre_bulle(text(t).size(12))).max_width(516).into()
+}
+
+fn cadre_bulle<'a>(t: iced::widget::Text<'a>) -> Element<'a, Msg> {
+    container(t.wrapping(iced::advanced::text::Wrapping::WordOrGlyph))
         .padding(8)
         .style(|_| container::Style { background: Some(POPUP_BG.into()), border: Border { color: BORDER, width: 1.0, radius: 4.0.into() }, ..Default::default() })
         .into()

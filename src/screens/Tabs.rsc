@@ -3,7 +3,6 @@
 //! hauteur restante. L'onglet actif est lu dans les donnees ; un clic sur un
 //! autre onglet appelle l'action de l'application.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use iced::border::Radius;
@@ -14,7 +13,7 @@ use crate::colors::{TEXT, TEXT_MUTED, TEXT_SECONDARY};
 
 import { Msg } from "./Panel.rsc";
 import { Button, bulle_style } from "./items.rsc";
-import { OngletsDocuments, BulleOnglet, Onglet, Partage } from "./OngletsDocuments.rsc";
+import { OngletsDocuments, Onglet } from "./OngletsDocuments.rsc";
 
 /// Ou se trouve la barre d'onglets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,8 +77,10 @@ pub class Tabs<'a> {
     }
 
     /// Une bulle au survol de l'onglet `tab` (le chemin du fichier). Avec
-    /// `closable`, elle suit la souris et remplace celle du titre coupe. Un
-    /// rang hors des titres ne change rien.
+    /// `closable`, elle remplace celle du titre coupe ; elle s'ouvre apres une
+    /// demi-seconde, sous l'onglet et alignee sur son bord gauche (au-dessus si
+    /// la barre est en bas), puis aussitot sur l'onglet voisin. Un rang hors
+    /// des titres ne change rien.
     pub fn tooltip(&mut self, tab: usize, text: impl Into<String>) -> &mut Self {
         if let Some(b) = self.onglets.get_mut(tab) {
             b.tooltip(text);
@@ -140,23 +141,14 @@ pub class Tabs<'a> {
         let barre: Element<'a, Msg> = match self.fermetures {
             // Des documents (`closable`) : la barre facon navigateur.
             Some(fermetures) => {
-                let partage = Rc::new(RefCell::new(Partage::default()));
-                let mut bulles = vec![];
                 let onglets = self
                     .onglets
                     .into_iter()
                     .zip(self.modifies)
                     .zip(fermetures)
-                    .map(|((b, modifie), fermer)| {
-                        bulles.push(match b.tooltip {
-                            Some(t) => (bulle_style(t), true),
-                            None => (bulle_style(b.label.clone()), false),
-                        });
-                        Onglet { fermer: fermer.filter(|_| b.msg.is_some()), titre: b.label, choisir: b.msg, actif: b.selected, modifie }
-                    })
+                    .map(|((b, modifie), fermer)| Onglet { fermer: fermer.filter(|_| b.msg.is_some()), titre: b.label, choisir: b.msg, actif: b.selected, modifie, infobulle: b.tooltip })
                     .collect();
-                let barre = OngletsDocuments::new(onglets, haut, partage.clone());
-                tooltip(barre, BulleOnglet::new(bulles, partage), tooltip::Position::FollowCursor).delay(std::time::Duration::from_millis(500)).into()
+                OngletsDocuments::new(onglets, haut).into()
             }
             None => {
                 let mut barre = row![].width(Length::Fill).align_y(if haut { Alignment::End } else { Alignment::Start });
