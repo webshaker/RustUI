@@ -302,6 +302,19 @@ const FOND: f32 = 0.000001;
 
 @vertex
 fn vs_trait(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>, inst: Instance) -> TraitOut {
+    return sommet_trait(pos, color, inst);
+}
+
+// Fil de fer (RenderStyle::Wireframe) : les cotes des triangles, lus dans les
+// tampons des faces (sommets, couleurs), en traits sans motif.
+@vertex
+fn vs_fil(@location(0) pos: vec3<f32>, @location(1) normal: vec3<f32>, @location(2) color: vec4<f32>, inst: Instance) -> TraitOut {
+    var o = sommet_trait(pos, color, inst);
+    o.motif = vec4<f32>(0.0);
+    return o;
+}
+
+fn sommet_trait(pos: vec3<f32>, color: vec4<f32>, inst: Instance) -> TraitOut {
     let m = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
     let monde = (m * vec4<f32>(pos, 1.0)).xyz;
     // A sa place exacte : il passe devant sa face parce que les faces reculent

@@ -196,6 +196,26 @@ enum Sources {
     Table(Vec<u32>, Vec<u32>),
 }
 
+/// D'ou viennent les sommets d'un morceau, pour son fil de fer (prepare hors
+/// du fil de l'interface : les coins renumerotes sont copies).
+#[cfg(feature = "view3d")]
+enum SourceFil {
+    Identite,
+    Deplie,
+    Table(Vec<u32>),
+}
+
+#[cfg(feature = "view3d")]
+impl SourceFil {
+    fn de(sources: &Sources) -> Self {
+        match sources {
+            Sources::Identite => SourceFil::Identite,
+            Sources::Deplie => SourceFil::Deplie,
+            Sources::Table(_, coins) => SourceFil::Table(coins.clone()),
+        }
+    }
+}
+
 /// Une suite de triangles `t0..t1`, avec ses tampons.
 #[cfg(feature = "view3d")]
 struct Morceau {
@@ -222,6 +242,9 @@ struct MaillageGpu {
     version_couleurs: u64,
     morceaux: Vec<Morceau>,
     aretes: Option<Aretes>,
+    /// Le fil de fer, par morceau : ses indices de segments (en tampons d'au
+    /// plus `LIMITE`), dans les sommets du morceau.
+    fil: Option<Vec<Vec<(wgpu::Buffer, u32)>>>,
     vu: u64,
 }
 
@@ -235,6 +258,8 @@ enum Appel {
     /// Le sol qui recoit les ombres (rendu Ombree).
     Sol,
     Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
+    /// Le fil de fer du morceau `morceau`.
+    Fil { maillage: (u64, MeshId), morceau: usize, instance: u32 },
     Traits { premier: u32, sommets: u32, instance: u32 },
     Reperes { sommets: u32 },
     /// Traits par-dessus, avec le pipeline `dessus[pipeline]`.
@@ -283,6 +308,8 @@ pub(crate) class Gpu {
     faces: wgpu::RenderPipeline,
     translucides: wgpu::RenderPipeline,
     traits: wgpu::RenderPipeline,
+    /// Le fil de fer : les cotes des triangles, lus dans les tampons des faces.
+    fil: wgpu::RenderPipeline,
     reperes: wgpu::RenderPipeline,
     // Traits par-dessus : toujours, la part visible, la part cachee (en pointille).
     dessus: [wgpu::RenderPipeline; 6],
@@ -304,6 +331,8 @@ pub(crate) class Gpu {
     /// Les preparations en cours hors du fil de l'interface : faces, aretes.
     atelier_faces: super::Atelier<(u64, MeshId), MaillageCpu>,
     atelier_aretes: super::Atelier<(u64, MeshId), (Vec<SommetTrait>, u32)>,
+    /// Les segments du fil de fer, par morceau.
+    atelier_fils: super::Atelier<(u64, MeshId), Vec<Vec<u32>>>,
     /// Le GPU du rendu hors fenetre (son accumulation ne s'affiche pas).
     hors_ecran: bool,
     /// Les triangles dessines par la derniere `passe` (ombres comprises),
@@ -377,6 +406,10 @@ pub(crate) class Gpu {
         // poses et perdent contre les traits : ils reculent moitie moins que lui.
         let translucides = pipeline("view3d translucides", "vs_face_translucide", "fs_face", &faces_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, RECUL_TRANSLUCIDES);
         let traits = pipeline("view3d traits", "vs_trait", "fs_trait", &traits_tampons, wgpu::PrimitiveTopology::LineList, true, wgpu::CompareFunction::GreaterEqual, sans_biais);
+        // Le fil de fer : chaque cote est dessine deux fois (une par triangle) ;
+        // `Greater` ne garde que le premier (un fantome n'est pas plus opaque
+        // sur ses cotes partages).
+        let fil = pipeline("view3d fil de fer", "vs_fil", "fs_trait", &faces_tampons, wgpu::PrimitiveTopology::LineList, true, wgpu::CompareFunction::Greater, sans_biais);
         let reperes_tampons = [tampon(std::mem::size_of::<SommetRepere>(), wgpu::VertexStepMode::Vertex, &REPERE)];
         let reperes = pipeline("view3d reperes", "vs_repere", "fs_repere", &reperes_tampons, wgpu::PrimitiveTopology::TriangleList, false, wgpu::CompareFunction::GreaterEqual, sans_biais);
         const DESSUS: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x4];
@@ -648,6 +681,7 @@ pub(crate) class Gpu {
             traceur: super::Traceur::new(device, format, false),
             atelier_faces: super::Atelier::new(),
             atelier_aretes: super::Atelier::new(),
+            atelier_fils: super::Atelier::new(),
             hors_ecran: false,
             triangles: Default::default(),
             srgb: format.is_srgb(),
@@ -657,6 +691,7 @@ pub(crate) class Gpu {
             faces,
             translucides,
             traits,
+            fil,
             reperes,
             dessus,
             maillages: HashMap::new(),
@@ -748,6 +783,7 @@ pub(crate) class Gpu {
         let aspect = viewport[2] / viewport[3].max(1.0);
 
         let croquis = vue.style_rendu == super::RenderStyle::Sketch;
+        let fil = vue.style_rendu == super::RenderStyle::Wireframe;
         // Le rendu : trace a cette image (sinon, pendant un geste, Shaded).
         // Les coeurs RT : par le pont (sinon, le traceur du shader).
         if vue.style_rendu == super::RenderStyle::RayTracedRt && self.pont.is_none() {
@@ -786,6 +822,10 @@ pub(crate) class Gpu {
         // complet ne les attend pas.
         let trace_occupe = vue.style_rendu.trace() && self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id)) + self.pont.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.en_preparation(vue.id)) > 0;
         let aretes_utiles = |style: Style, couleur: [f32; 4], aretes: bool| {
+            // En fil de fer, les cotes des triangles les remplacent toutes.
+            if fil {
+                return false;
+            }
             if style == Style::Wire {
                 return true;
             }
@@ -825,6 +865,15 @@ pub(crate) class Gpu {
                 let geometrie = m.geometrie.clone();
                 if let Some(a) = self.atelier_aretes.obtenir(k, m.version, ici, move || Aretes::calculer(&geometrie)) {
                     g.aretes = Some(Aretes::charger(device, a));
+                }
+            }
+            if !fil {
+                // Hors du fil de fer, ses segments ne gardent pas de place.
+                g.fil = None;
+            } else if g.fil.is_none() {
+                let (geometrie, sources) = (m.geometrie.clone(), g.morceaux.iter().map(|mc| (mc.t0, mc.t1, SourceFil::de(&mc.sources))).collect::<Vec<_>>());
+                if let Some(f) = self.atelier_fils.obtenir(k, m.version, ici, move || MaillageGpu::fil(&geometrie, &sources)) {
+                    g.fil = Some(MaillageGpu::charger_fil(device, f));
                 }
             }
         }
@@ -874,11 +923,13 @@ pub(crate) class Gpu {
         // Les travaux des pieces retirees de la vue : oublies.
         self.atelier_faces.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
         self.atelier_aretes.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
+        self.atelier_fils.oublier(|k| k.0 != vue.id || (fil && vue.maillages.contains_key(&k.1)));
 
         let de_la_vue = |k: &(u64, MeshId)| k.0 == vue.id;
         let en_cours = attente
             + self.atelier_faces.en_cours(de_la_vue)
             + self.atelier_aretes.en_cours(de_la_vue)
+            + self.atelier_fils.en_cours(de_la_vue)
             + self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id))
             + self.pont.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.en_preparation(vue.id));
         // Hors fenetre (tout est fait sur place), rien a publier : le compteur
@@ -919,6 +970,29 @@ pub(crate) class Gpu {
             let aretes = instances.len() as u32;
             instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: teinte_aretes, params: [hors_coupe, surbrillance, 1.0, 0.0] });
 
+            if fil {
+                // Le fil de fer : les cotes des triangles, dans la couleur de la
+                // piece ; un fantome attenue par son opacite (sans le verre).
+                let opacite_fil = match i.style {
+                    Style::Ghost(a) => a.clamp(0.0, 1.0),
+                    _ => 1.0,
+                };
+                if opacite_fil * i.color[3] > 1e-3 {
+                    let instance = instances.len() as u32;
+                    instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: i.color, params: [hors_coupe, surbrillance, opacite_fil, 0.0] });
+                    let translucide = opacite_fil * i.color[3] < 0.999 || g.morceaux.iter().any(|mc| mc.translucides.is_some());
+                    let loin = (modele.transform_point3((m.geometrie.min + m.geometrie.max) * 0.5) - oeil).length();
+                    for morceau in 0..g.fil.as_ref().map_or(0, |f| f.len()) {
+                        let appel = Appel::Fil { maillage: k, morceau, instance };
+                        if translucide {
+                            translucides.push((loin, appel));
+                        } else {
+                            opaques.push(appel);
+                        }
+                    }
+                }
+                continue;
+            }
             if i.style != Style::Wire {
                 let tout_translucide = matches!(i.style, Style::Ghost(_)) || i.color[3] < 0.999 || verre > 0.0;
                 let centre = modele.transform_point3((m.geometrie.min + m.geometrie.max) * 0.5);
@@ -1457,6 +1531,19 @@ pub(crate) class Gpu {
                     passe.set_bind_group(1, &self.ombres.groupe, &[]);
                     passe.draw(0..6, 0..1);
                 }
+                Appel::Fil { maillage, morceau, instance } => {
+                    let Some(g) = self.maillages.get(maillage) else { continue };
+                    let (Some(mc), Some(tampons)) = (g.morceaux.get(*morceau), g.fil.as_ref().and_then(|f| f.get(*morceau))) else { continue };
+                    let Some(instances) = instances else { continue };
+                    passe.set_pipeline(&self.fil);
+                    passe.set_vertex_buffer(0, mc.sommets.slice(..));
+                    passe.set_vertex_buffer(1, mc.couleurs.slice(..));
+                    passe.set_vertex_buffer(2, instances.slice(..));
+                    for (indices, n) in tampons {
+                        passe.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
+                        passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
+                    }
+                }
                 Appel::Aretes { maillage, sommets, instance } => {
                     let Some(a) = self.maillages.get(maillage).and_then(|g| g.aretes.as_ref()) else { continue };
                     passe.set_pipeline(&self.traits);
@@ -1683,7 +1770,7 @@ impl MaillageGpu {
                 Morceau { t0: mc.t0, t1: mc.t1, sources: mc.sources, sommets, couleurs, opaques: tampon_indices(device, &mc.opaques), translucides: tampon_indices(device, &mc.translucides) }
             })
             .collect();
-        MaillageGpu { version: cpu.version, version_couleurs: cpu.version_couleurs, morceaux, aretes: None, vu: 0 }
+        MaillageGpu { version: cpu.version, version_couleurs: cpu.version_couleurs, morceaux, aretes: None, fil: None, vu: 0 }
     }
 
     /// Nouvelles couleurs : seules les couleurs et les listes de triangles
@@ -1734,6 +1821,40 @@ impl MaillageGpu {
             t0 = t;
         }
         morceaux
+    }
+
+    /// Le fil de fer, par morceau `(t0, t1, source)` : les trois cotes de
+    /// chaque triangle (six indices), dans les sommets du morceau. Pas de
+    /// soudure (lineaire, sans table) : un cote partage est dans les deux
+    /// triangles, le pipeline n'en dessine qu'un.
+    fn fil(g: &Geometrie, morceaux: &[(usize, usize, SourceFil)]) -> Vec<Vec<u32>> {
+        morceaux
+            .iter()
+            .map(|(t0, t1, source)| {
+                let mut segments = Vec::with_capacity(6 * (t1 - t0));
+                for t in *t0..*t1 {
+                    let [a, b, c] = match source {
+                        SourceFil::Identite => [g.indices[3 * t], g.indices[3 * t + 1], g.indices[3 * t + 2]],
+                        SourceFil::Deplie => {
+                            let k = (3 * (t - t0)) as u32;
+                            [k, k + 1, k + 2]
+                        }
+                        SourceFil::Table(coins) => {
+                            let k = 3 * (t - t0);
+                            [coins[k], coins[k + 1], coins[k + 2]]
+                        }
+                    };
+                    segments.extend_from_slice(&[a, b, b, c, c, a]);
+                }
+                segments
+            })
+            .collect()
+    }
+
+    /// L'envoi du fil de fer au GPU (fil de l'interface), en tampons d'au
+    /// plus `LIMITE` (un nombre pair d'indices).
+    fn charger_fil(device: &wgpu::Device, fil: Vec<Vec<u32>>) -> Vec<Vec<(wgpu::Buffer, u32)>> {
+        fil.iter().map(|segments| segments.chunks(LIMITE / 8 * 2).filter_map(|t| tampon_indices(device, t)).collect()).collect()
     }
 
     fn sommets(g: &Geometrie, t0: usize, t1: usize, sources: &Sources) -> Vec<Sommet> {
@@ -2145,6 +2266,48 @@ pub(crate) fn mesurer_a_l_ecran(vue: &View3d, largeur: u32, hauteur: u32) -> Res
     Ok(images)
 }
 
+/// Mesure d'une vue a l'ecran, sans fenetre (tests, a la main) : la duree des
+/// preparations (ms, jusqu'aux pieces pretes), puis celle de `images` images
+/// (ms chacune, attente du GPU comprise), la camera tournant d'un degre par image.
+#[cfg(all(test, feature = "view3d"))]
+pub(crate) fn mesurer_des_images(vue: &View3d, largeur: u32, hauteur: u32, images: usize) -> Result<(f64, Vec<f64>), String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
+        .map_err(|_| "view3d : aucun adaptateur graphique")?;
+    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), ..Default::default() }))
+        .map_err(|e| e.to_string())?;
+    let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT_IMAGE,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let cible = texture.create_view(&Default::default());
+    gpu.profondeur(&device, largeur, hauteur);
+    let place = [0.0, 0.0, largeur as f32, hauteur as f32];
+    let t = std::time::Instant::now();
+    attendre_les_preparations(&mut gpu, &device, &queue, vue, 1, place);
+    let preparation = t.elapsed().as_secs_f64() * 1000.0;
+    let mut v = vue.clone();
+    let mut durees = vec![];
+    for _ in 0..images {
+        v.camera.yaw += 1.0;
+        let t = std::time::Instant::now();
+        gpu.preparer(&device, &queue, &v, 1, place, 1.0);
+        let mut e = device.create_command_encoder(&Default::default());
+        gpu.passe(&mut e, &cible, 1, [0, 0, largeur, hauteur], Some(wgpu::Color::BLACK));
+        queue.submit([e.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        durees.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok((preparation, durees))
+}
+
 /// Preparations hors fenetre (ms), a l'ecran (jusqu'aux pieces pretes, plus long
 /// `preparer`), ms par echantillon selon le lot, debruiteur, affichage.
 #[cfg(all(test, feature = "view3d"))]
@@ -2453,6 +2616,8 @@ mod preparation_differee {
             (RenderStyle::RayTraced, fil, true),
             (RenderStyle::Sketch, solide, false),
             (RenderStyle::Sketch, fil, true),
+            (RenderStyle::Wireframe, solide, false),
+            (RenderStyle::Wireframe, fil, false),
         ] {
             let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
             gpu.hors_ecran = true;
@@ -2464,6 +2629,9 @@ mod preparation_differee {
             gpu.preparer(&device, &queue, &v, 1, place, 1.0);
             let g = &gpu.maillages[&(v.id, id)];
             assert_eq!(g.aretes.is_some(), attendu, "hors fenetre, {style:?}, {:?} aretes {}", instance.style, instance.edges);
+            // Le fil de fer : six indices par triangle, rien d'autre.
+            let segments: u32 = g.fil.iter().flatten().flatten().map(|(_, n)| n).sum();
+            assert_eq!(segments as usize, if style == RenderStyle::Wireframe { 2 * v.maillages[&id].geometrie.indices.len() } else { 0 }, "{style:?}");
         }
 
         // A l'ecran, en rendu : l'arbre d'abord, les aretes ensuite.

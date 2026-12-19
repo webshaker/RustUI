@@ -1800,12 +1800,12 @@ mod tests {
         assert_eq!(vue.raytrace_progress(), 0);
         // La liste des styles n'en propose qu'un, selon les coeurs RT, sous un seul nom.
         use RenderStyle::*;
-        assert_eq!(RenderStyle::offerts_selon(true), [Shaded, Shadowed, Sketch, RayTracedRt]);
-        assert_eq!(RenderStyle::offerts_selon(false), [Shaded, Shadowed, Sketch, RayTraced]);
+        assert_eq!(RenderStyle::offerts_selon(true), [Shaded, Shadowed, Sketch, Wireframe, RayTracedRt]);
+        assert_eq!(RenderStyle::offerts_selon(false), [Shaded, Shadowed, Sketch, Wireframe, RayTraced]);
         let attendu = if View3d::rt_cores_available() { RayTracedRt } else { RayTraced };
         assert_eq!(RenderStyle::offerts().last(), Some(&attendu));
         let noms: Vec<_> = RenderStyle::offerts().iter().map(|s| s.label()).collect();
-        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "PathTracing"]);
+        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "Fil de fer", "PathTracing"]);
         assert_eq!(RayTraced.label(), RayTracedRt.label());
     }
 }

@@ -282,6 +282,15 @@ pub enum RenderStyle {
     /// pleine (un fondu ne saute pas) ; un trait devant lui reste net.
     /// Surbrillance, traits par-dessus et reperes : comme en `Shaded`.
     Sketch,
+    /// Fil de fer (« Fil de fer ») : chaque piece dessinee par les aretes de
+    /// tous ses triangles, sans faces, dans sa couleur (teinte et couleurs
+    /// par sommet), en traits d'un pixel ; on voit au travers. Un fantome
+    /// (`Ghost(a)`, ou une teinte translucide) reste attenue par son opacite.
+    /// `Style::Wire` y est dessine pareil. Surbrillance, coupe, traits
+    /// par-dessus, reperes, grille et axes : comme en `Shaded`. Les segments
+    /// sont lus dans les tampons des faces (rien de plus a souder ni a
+    /// charger que leurs indices), prepares hors du fil de l'interface.
+    Wireframe,
     /// Lancer de rayons progressif sur la carte graphique : ciel en degrade,
     /// soleil etendu (ombres douces), deux rebonds, matiere par piece
     /// (`set_instance_material`), sol a z = 0 qui ne recoit que les ombres
@@ -306,7 +315,7 @@ pub enum RenderStyle {
 #[cfg(feature = "view3d")]
 impl RenderStyle {
     /// Dans l'ordre de l'icone.
-    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Shadowed, Self::Sketch, Self::RayTraced, Self::RayTracedRt];
+    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Shadowed, Self::Sketch, Self::Wireframe, Self::RayTraced, Self::RayTracedRt];
 
     /// Le nom dans la liste de l'icone.
     pub(crate) fn nom(self) -> &'static str {
@@ -314,6 +323,7 @@ impl RenderStyle {
             Self::Shaded => "Lissée",
             Self::Shadowed => "Ombrée",
             Self::Sketch => "Croquis",
+            Self::Wireframe => "Fil de fer",
             Self::RayTraced | Self::RayTracedRt => "PathTracing",
         }
     }
@@ -2772,6 +2782,113 @@ mod tests {
         let planche = v.render_sheet(512).unwrap();
         planche.save_png(dossier.join("croquis_planche.png")).unwrap();
         assert!(compter(&planche, &encre) > 400, "la planche aussi en croquis");
+    }
+
+    /// Fil de fer : les cotes des triangles dans la couleur de la piece (ses
+    /// couleurs par sommet aussi), sans faces : on voit au travers ; la
+    /// surbrillance ; un fantome attenue ; Ghost(0) : rien.
+    #[test]
+    fn rendu_fil_de_fer() {
+        let mut v = View3d::new();
+        let bloc = v.add_mesh(cube());
+        let centre = Vec3::new(-1.6, 0.0, 0.0);
+        let bleu = [0.2, 0.45, 1.0, 1.0];
+        v.set_instance(bloc, Instance { color: bleu, edges: true, transform: Mat4::from_translation(centre).to_cols_array_2d(), ..Default::default() });
+        // Un tube aux couleurs par sommet : rouge en bas, vert en haut.
+        let mut t = tube();
+        t.colors = Some(t.positions.iter().map(|p| if p[2] < 0.0 { [1.0, 0.1, 0.1, 1.0] } else { [0.1, 1.0, 0.1, 1.0] }).collect());
+        let tube = v.add_mesh(t);
+        v.set_instance(tube, Instance { transform: Mat4::from_translation(Vec3::new(1.6, 0.0, 0.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_view(StdView::Iso);
+        // Un trait jaune derriere le bloc.
+        let vers_oeil = (v.camera.oeil() - centre).normalize();
+        let travers = vers_oeil.cross(Vec3::Z).normalize() * 0.5;
+        let derriere = centre - vers_oeil * 2.2;
+        v.set_lines(vec![Line { a: (derriere - travers).into(), b: (derriere + travers).into(), color: [1.0, 1.0, 0.0, 1.0] }]);
+        let rendre = |v: &View3d| match v.render(480, 360, None) {
+            Ok(i) => Some(i),
+            Err(e) if e.contains("adaptateur") => None,
+            Err(e) => panic!("{e}"),
+        };
+        let Some(plein) = rendre(&v) else {
+            eprintln!("pas de GPU, test du rendu saute");
+            return;
+        };
+        v.set_render_style(RenderStyle::Wireframe);
+        let fil = rendre(&v).unwrap();
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        fil.save_png(dossier.join("fil_de_fer.png")).unwrap();
+        let compter = |image: &Image, f: &dyn Fn([u8; 4]) -> bool| (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))).filter(|&(x, y)| f(image.pixel(x, y))).count();
+        let bleus = |p: [u8; 4]| p[2] > 150 && p[2] as i32 > p[0] as i32 + 80;
+        let jaunes = |p: [u8; 4]| p[0] > 200 && p[1] > 200 && p[2] < 80;
+        let rouges = |p: [u8; 4]| p[0] > 180 && p[1] < 90 && p[2] < 90;
+        let verts = |p: [u8; 4]| p[1] > 180 && p[0] < 90 && p[2] < 90;
+        let (b_plein, b_fil) = (compter(&plein, &bleus), compter(&fil, &bleus));
+        assert!(b_fil > 300 && b_fil * 4 < b_plein, "le bloc en traits bleus : {b_fil} pixels, {b_plein} en faces");
+        assert!(compter(&plein, &jaunes) < 5 && compter(&fil, &jaunes) > 20, "le trait de derriere : cache par les faces, vu au travers du fil");
+        assert!(compter(&fil, &rouges) > 100 && compter(&fil, &verts) > 100, "les couleurs par sommet du tube");
+        // Le centre de la face avant du bloc : le fond (pas de faces).
+        let (c, r) = v.sphere();
+        let vp = v.camera.projection(480.0 / 360.0, c, r) * v.camera.vue();
+        let q = vp * (centre + vers_oeil * 0.2).extend(1.0);
+        let (px, py) = (((q.x / q.w + 1.0) * 240.0) as u32, ((1.0 - q.y / q.w) * 180.0) as u32);
+        assert!(bleus(plein.pixel(px, py)) || plein.pixel(px, py) != fil.pixel(px, py), "une face en Shaded");
+        // Surbrillance : en orange.
+        let mut i = v.instance(bloc).unwrap();
+        i.highlight = true;
+        v.set_instance(bloc, i);
+        let orange = |p: [u8; 4]| p[0] > 200 && p[1] > 100 && p[1] < 200 && p[2] < 90;
+        let surbrille = rendre(&v).unwrap();
+        assert!(compter(&surbrille, &orange) > 300 && compter(&surbrille, &bleus) < 20, "la surbrillance");
+        i.highlight = false;
+        // Un fantome : plus pale ; Ghost(0) : rien.
+        i.style = Style::Ghost(0.4);
+        v.set_instance(bloc, i);
+        let fantome = rendre(&v).unwrap();
+        fantome.save_png(dossier.join("fil_de_fer_fantome.png")).unwrap();
+        // Le bleu des traits du bloc plein, et du fantome aux memes pixels.
+        let traits_bloc: Vec<(u32, u32)> = (0..360).flat_map(|y| (0..480).map(move |x| (x, y))).filter(|&(x, y)| bleus(fil.pixel(x, y))).collect();
+        let bleu_moyen = |image: &Image| traits_bloc.iter().map(|&(x, y)| image.pixel(x, y)[2] as f64).sum::<f64>() / traits_bloc.len() as f64;
+        let (plein_b, fantome_b) = (bleu_moyen(&fil), bleu_moyen(&fantome));
+        assert!(fantome_b < plein_b * 0.8 && fantome_b > 60.0, "le fantome attenue : bleu {fantome_b:.0} au lieu de {plein_b:.0}");
+        i.style = Style::Ghost(0.0);
+        v.set_instance(bloc, i);
+        assert!(compter(&rendre(&v).unwrap(), &|p| p[2] as i32 > p[0] as i32 + 30) < 5, "Ghost(0) : rien");
+        // La planche aussi.
+        i.style = Style::Solid;
+        v.set_instance(bloc, i);
+        let planche = v.render_sheet(512).unwrap();
+        assert!(compter(&planche, &bleus) > 300, "la planche en fil de fer");
+    }
+
+    /// Mesure (a la main, en release) : une scene de 8,4 millions de
+    /// triangles (comme le robot de Bool3D) en `Shaded` puis en `Wireframe`,
+    /// en 1600 x 1000 : preparation des segments, ms par image.
+    /// `cargo test --release --features "view3d testing" --lib mesure_du_fil_de_fer -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_du_fil_de_fer() {
+        let mut v = View3d::new();
+        // 16 pieces de 2 x 512 x 512 triangles (un plateau ondule).
+        let n = 512usize;
+        for k in 0..16 {
+            let positions = (0..=n).flat_map(|j| (0..=n).map(move |i| {
+                let (x, y) = (i as f32 / n as f32, j as f32 / n as f32);
+                [x, y, 0.05 * (x * 40.0).sin() * (y * 30.0).cos()]
+            })).collect();
+            let id = v.add_mesh(MeshData { positions, indices: grille(n, n), normals: None, colors: None });
+            let (x, y) = ((k % 4) as f32 * 1.2, (k / 4) as f32 * 1.2);
+            v.set_instance(id, Instance { color: [0.8, 0.6, 0.3, 1.0], transform: Mat4::from_translation(Vec3::new(x, y, 0.0)).to_cols_array_2d(), ..Default::default() });
+        }
+        let triangles: usize = v.maillages.values().map(|m| m.geometrie.indices.len() / 3).sum();
+        v.set_view(StdView::Iso);
+        for style in [RenderStyle::Shaded, RenderStyle::Wireframe] {
+            v.set_render_style(style);
+            let (preparation, images) = super::super::gpu::mesurer_des_images(&v, 1600, 1000, 60).unwrap();
+            let mut triees = images[5..].to_vec();
+            triees.sort_by(f64::total_cmp);
+            println!("{style:?} : {triangles} triangles, preparation {preparation:.0} ms, image mediane {:.1} ms, pire {:.1} ms", triees[triees.len() / 2], triees[triees.len() - 1]);
+        }
     }
 
     /// Croquis : un fantome reste un croquis (contours, hachures, lavis),
