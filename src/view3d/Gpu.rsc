@@ -51,6 +51,11 @@ const RECUL_FACES: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -16, 
 #[cfg(feature = "view3d")]
 const RECUL_TRANSLUCIDES: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -8, slope_scale: -0.75, clamp: 0.0 };
 
+/// Fil de fer polygonal : deux triangles voisins sont du meme plan si leurs
+/// normales font moins d'environ 0,25 degre.
+#[cfg(feature = "view3d")]
+const COPLANAIRES: f32 = 1.0 - 1e-5;
+
 /// Taille maximale d'un tampon (la limite courante est 256 Mo).
 #[cfg(feature = "view3d")]
 const LIMITE: usize = 128 << 20;
@@ -945,6 +950,8 @@ pub(crate) class Gpu {
         let mut instances: Vec<InstanceGpu> = vec![];
         let (mut opaques, mut traits, mut translucides): (Vec<Appel>, Vec<Appel>, Vec<(f32, Appel)>) = (vec![], vec![], vec![]);
         let mut fantomes: Vec<Appel> = vec![];
+        // Fil de fer : la profondeur des faces qui cachent, avant tout trait.
+        let mut caches: Vec<Appel> = vec![];
         for (id, m) in &vue.maillages {
             let i = &m.instance;
             if i.style == Style::Hidden {
@@ -977,6 +984,14 @@ pub(crate) class Gpu {
                     Style::Ghost(a) => a.clamp(0.0, 1.0),
                     _ => 1.0,
                 };
+                // Faces cachees : les faces opaques d'une piece pleine
+                // remplissent la profondeur (sans couleur, reculees comme en
+                // Shaded) ; les cotes derriere elles ne passent pas.
+                if i.style == Style::Solid && i.color[3] >= 0.999 && verre == 0.0 {
+                    for (n, _) in g.morceaux.iter().enumerate().filter(|(_, mc)| mc.opaques.is_some()) {
+                        caches.push(Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: false, croquis: false, profondeur: true, ombree: false, instance: faces });
+                    }
+                }
                 if opacite_fil * i.color[3] > 1e-3 {
                     let instance = instances.len() as u32;
                     instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: i.color, params: [hors_coupe, surbrillance, opacite_fil, 0.0] });
@@ -1060,6 +1075,10 @@ pub(crate) class Gpu {
             }
         }
         translucides.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if !caches.is_empty() {
+            caches.append(&mut opaques);
+            opaques = caches;
+        }
         // Ombree : les opaques portent ombre (carte des ombres d'abord) ; le
         // sol, vu d'en dessus seulement, apres eux.
         let porteurs = ombree.then(|| opaques.clone());
@@ -1823,16 +1842,21 @@ impl MaillageGpu {
         morceaux
     }
 
-    /// Le fil de fer, par morceau `(t0, t1, source)` : les trois cotes de
-    /// chaque triangle (six indices), dans les sommets du morceau. Pas de
-    /// soudure (lineaire, sans table) : un cote partage est dans les deux
-    /// triangles, le pipeline n'en dessine qu'un.
+    /// Le fil de fer polygonal, par morceau `(t0, t1, source)` : les cotes
+    /// des polygones (deux indices par segment), dans les sommets du
+    /// morceau. Sommets soudes par position, chaque cote une fois ; un cote
+    /// entre deux triangles du meme plan (normales a moins de `COPLANAIRES`,
+    /// dans le meme sens) ne se dessine pas : pas de diagonales de la
+    /// triangulation. Bords, plis et cotes entre facettes d'une surface
+    /// courbe restent. Un triangle degenere (sans normale) est du plan de
+    /// son voisin.
     fn fil(g: &Geometrie, morceaux: &[(usize, usize, SourceFil)]) -> Vec<Vec<u32>> {
+        let gardes = Self::cotes_du_fil(g);
         morceaux
             .iter()
             .map(|(t0, t1, source)| {
-                let mut segments = Vec::with_capacity(6 * (t1 - t0));
-                for t in *t0..*t1 {
+                let mut segments = Vec::with_capacity(2 * (t1 - t0));
+                for (t, &garde) in gardes.iter().enumerate().take(*t1).skip(*t0).filter(|(_, g)| **g != 0) {
                     let [a, b, c] = match source {
                         SourceFil::Identite => [g.indices[3 * t], g.indices[3 * t + 1], g.indices[3 * t + 2]],
                         SourceFil::Deplie => {
@@ -1844,11 +1868,65 @@ impl MaillageGpu {
                             [coins[k], coins[k + 1], coins[k + 2]]
                         }
                     };
-                    segments.extend_from_slice(&[a, b, b, c, c, a]);
+                    for (k, (u, v)) in [(a, b), (b, c), (c, a)].into_iter().enumerate() {
+                        if garde & (1 << k) != 0 {
+                            segments.extend_from_slice(&[u, v]);
+                        }
+                    }
                 }
                 segments
             })
             .collect()
+    }
+
+    /// Les cotes du fil de fer polygonal : pour chaque triangle, un bit par
+    /// cote (`a b`, `b c`, `c a`) a dessiner.
+    fn cotes_du_fil(g: &Geometrie) -> Vec<u8> {
+        let triangles = g.indices.len() / 3;
+        let mut soudure: HashMap<[u32; 3], u32> = HashMap::with_capacity(g.positions.len());
+        let canonique: Vec<u32> = g.positions.iter().enumerate().map(|(i, p)| *soudure.entry(p.map(|v| (v + 0.0).to_bits())).or_insert(i as u32)).collect();
+        drop(soudure);
+        let point = |i: u32| Vec3::from(g.positions[i as usize]);
+        // La normale de chaque triangle (zero s'il est degenere).
+        let normales: Vec<Vec3> = g
+            .indices
+            .chunks_exact(3)
+            .map(|tri| {
+                let [pa, pb, pc] = [tri[0], tri[1], tri[2]].map(point);
+                let n = (pb - pa).cross(pc - pa);
+                let cote = (pb - pa).length_squared().max((pc - pb).length_squared()).max((pa - pc).length_squared());
+                if n.length_squared() <= 1e-14 * cote * cote { Vec3::ZERO } else { n.normalize() }
+            })
+            .collect();
+        // (cote soude, triangle et cote), tries par cote.
+        let mut cotes: Vec<(u64, u32)> = Vec::with_capacity(3 * triangles);
+        for (t, tri) in g.indices.chunks_exact(3).enumerate() {
+            let [a, b, c] = [tri[0], tri[1], tri[2]].map(|i| canonique[i as usize]);
+            for (k, (u, v)) in [(a, b), (b, c), (c, a)].into_iter().enumerate() {
+                if u != v {
+                    cotes.push(((u64::from(u.min(v)) << 32) | u64::from(u.max(v)), (3 * t + k) as u32));
+                }
+            }
+        }
+        drop(canonique);
+        cotes.sort_unstable();
+        let mut gardes = vec![0u8; triangles];
+        let mut debut = 0;
+        while debut < cotes.len() {
+            let mut fin = debut + 1;
+            while fin < cotes.len() && cotes[fin].0 == cotes[debut].0 {
+                fin += 1;
+            }
+            let normale = |e: (u64, u32)| normales[(e.1 / 3) as usize];
+            let (n0, n1) = (normale(cotes[debut]), if fin - debut == 2 { normale(cotes[debut + 1]) } else { Vec3::ZERO });
+            let plat = fin - debut == 2 && (n0 == Vec3::ZERO || n1 == Vec3::ZERO || n0.dot(n1) > COPLANAIRES);
+            if !plat {
+                let premier = cotes[debut].1;
+                gardes[(premier / 3) as usize] |= 1 << (premier % 3);
+            }
+            debut = fin;
+        }
+        gardes
     }
 
     /// L'envoi du fil de fer au GPU (fil de l'interface), en tampons d'au
@@ -2509,6 +2587,60 @@ mod preparation_differee {
         MeshData { positions, indices, normals: None, colors: None }
     }
 
+    /// Fil de fer polygonal : les cotes des polygones, chacun une fois ; pas
+    /// les diagonales entre triangles du meme plan. Un cube : ses 12 aretes ;
+    /// une grille pliee en toit : son contour et le pli ; un cylindre a
+    /// facettes : ses bords et les cotes entre facettes ; un triangle degenere dans un plan :
+    /// rien de plus.
+    #[test]
+    fn fil_polygonal() {
+        let segments = |m: MeshData| -> Vec<[[f32; 3]; 2]> {
+            let mut v = View3d::new();
+            let id = v.add_mesh(m);
+            let g = &v.maillages[&id].geometrie;
+            let n = g.indices.len() / 3;
+            let fil = MaillageGpu::fil(g, &[(0, n, SourceFil::Identite)]);
+            fil[0].chunks_exact(2).map(|s| [g.positions[s[0] as usize], g.positions[s[1] as usize]]).collect()
+        };
+        // Un cube (8 sommets, 12 triangles).
+        let positions: Vec<[f32; 3]> = (0..8).map(|i| [(i & 1) as f32, ((i >> 1) & 1) as f32, ((i >> 2) & 1) as f32]).collect();
+        let indices = vec![0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5];
+        let cube = segments(MeshData { positions, indices, normals: None, colors: None });
+        assert_eq!(cube.len(), 12, "{cube:?}");
+        for [a, b] in &cube {
+            let ecarts = (0..3).filter(|&k| a[k] != b[k]).count();
+            assert_eq!(ecarts, 1, "une arete du cube, pas une diagonale : {a:?} {b:?}");
+        }
+        // Une grille de 10 x 10 pliee en toit au milieu.
+        let mut toit = grille(10);
+        for p in &mut toit.positions {
+            p[2] = 0.5 - (p[0] - 0.5).abs();
+        }
+        assert_eq!(segments(toit).len(), 4 * 10 + 10);
+        // Un cylindre ouvert a 16 facettes de 3 etages : les deux cercles du
+        // bord et les cotes entre facettes ; pas les diagonales ni les
+        // cercles entre etages (une facette est plane sur sa hauteur).
+        let (f, e) = (16u32, 3u32);
+        let positions = (0..=e).flat_map(|j| (0..f).map(move |i| {
+            let a = i as f32 / f as f32 * std::f32::consts::TAU;
+            [a.cos(), a.sin(), j as f32]
+        })).collect();
+        let mut indices = vec![];
+        for j in 0..e {
+            for i in 0..f {
+                let (a, b, c, d) = (j * f + i, j * f + (i + 1) % f, (j + 1) * f + i, (j + 1) * f + (i + 1) % f);
+                indices.extend([a, b, d, a, d, c]);
+            }
+        }
+        assert_eq!(segments(MeshData { positions, indices, normals: None, colors: None }).len(), (2 * f + f * e) as usize);
+        // Un carre : un triangle d'un cote de la diagonale, deux de l'autre
+        // (coupee en son milieu), un triangle plat (degenere) entre eux, et
+        // un sommet double (soude par position) : le contour seul.
+        let positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 0.0], [1.0, 1.0, 0.0]];
+        let indices = vec![0, 1, 2, 0, 2, 4, 0, 4, 3, 4, 5, 3];
+        assert_eq!(segments(MeshData { positions, indices, normals: None, colors: None }).len(), 4);
+    }
+
     /// A l'ecran, une piece se prepare hors du fil de l'interface : absente
     /// d'abord (nouvelle), puis la. Remplacee, elle garde son ancienne
     /// version jusqu'a ce que la nouvelle soit prete ; de meme pour l'arbre
@@ -2629,9 +2761,9 @@ mod preparation_differee {
             gpu.preparer(&device, &queue, &v, 1, place, 1.0);
             let g = &gpu.maillages[&(v.id, id)];
             assert_eq!(g.aretes.is_some(), attendu, "hors fenetre, {style:?}, {:?} aretes {}", instance.style, instance.edges);
-            // Le fil de fer : six indices par triangle, rien d'autre.
+            // Le fil de fer polygonal d'une grille plate : son contour, rien d'autre.
             let segments: u32 = g.fil.iter().flatten().flatten().map(|(_, n)| n).sum();
-            assert_eq!(segments as usize, if style == RenderStyle::Wireframe { 2 * v.maillages[&id].geometrie.indices.len() } else { 0 }, "{style:?}");
+            assert_eq!(segments, if style == RenderStyle::Wireframe { 2 * 4 * 40 } else { 0 }, "{style:?}");
         }
 
         // A l'ecran, en rendu : l'arbre d'abord, les aretes ensuite.

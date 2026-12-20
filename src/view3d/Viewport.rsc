@@ -1564,8 +1564,8 @@ mod tests {
         assert!(pl.cadre_style.x >= 0.0 && pl.cadre_style.x + pl.cadre_style.width <= B.width);
         assert_eq!(pl.styles.iter().map(|(s, _)| *s).collect::<Vec<_>>(), RenderStyle::offerts());
         assert_eq!(pl.styles.iter().filter(|(s, _)| s.trace()).count(), 1, "un seul path tracing");
-        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[2].1)), Some(CibleCoin::Style(RenderStyle::Sketch)));
-        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[1].1)), Some(CibleCoin::Style(RenderStyle::Shadowed)));
+        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[3].1)), Some(CibleCoin::Style(RenderStyle::Sketch)));
+        assert_eq!(cible_coin(&pl, Some(Menu::Style), centre(pl.styles[2].1)), Some(CibleCoin::Style(RenderStyle::Shadowed)));
         assert_eq!(cible_coin(&pl, Some(Menu::Fond), centre(pl.styles[1].1)), None, "la liste fermee");
         // Le style seul : en haut a droite.
         let pl = places_du_coin(B, false, true);
@@ -1642,7 +1642,7 @@ mod tests {
         };
         let pl = places_du_coin(B, true, true);
         let (sur_fond, sur_style) = (centre(icone(&pl, Menu::Fond)), centre(icone(&pl, Menu::Style)));
-        let (blanc, croquis, milieu) = (centre(pl.pastilles[4].1), centre(pl.styles[2].1), Point::new(200.0, 150.0));
+        let (blanc, croquis, milieu) = (centre(pl.pastilles[4].1), centre(pl.styles[3].1), Point::new(200.0, 150.0));
         // Ferme : un clic au milieu va a la vue ; l'emplacement du blanc aussi.
         assert!(designe(&clic(&mut envoyer, &mut arbre, milieu)));
         assert!(designe(&clic(&mut envoyer, &mut arbre, blanc)));
@@ -1736,7 +1736,7 @@ mod tests {
             let clairs = (0..r.width as u32).flat_map(|i| (0..r.height as u32).map(move |j| (i, j))).filter(|&(i, j)| px(&image, Point::new(r.x + i as f32, r.y + j as f32))[1] > 180).count();
             assert!(clairs > 15, "{st:?} : le nom s'ecrit ({clairs} pixels clairs)");
         }
-        let actuel = px(&image, Point::new(pl.styles[0].1.x + 3.0, pl.styles[0].1.y + 3.0));
+        let actuel = px(&image, Point::new(pl.styles[1].1.x + 3.0, pl.styles[1].1.y + 3.0));
         assert!(actuel[2] > actuel[0] + 30, "le style actuel sur fond bleu : {actuel:?}");
     }
 
@@ -1800,12 +1800,12 @@ mod tests {
         assert_eq!(vue.raytrace_progress(), 0);
         // La liste des styles n'en propose qu'un, selon les coeurs RT, sous un seul nom.
         use RenderStyle::*;
-        assert_eq!(RenderStyle::offerts_selon(true), [Shaded, Shadowed, Sketch, Wireframe, RayTracedRt]);
-        assert_eq!(RenderStyle::offerts_selon(false), [Shaded, Shadowed, Sketch, Wireframe, RayTraced]);
+        assert_eq!(RenderStyle::offerts_selon(true), [Wireframe, Shaded, Shadowed, Sketch, RayTracedRt]);
+        assert_eq!(RenderStyle::offerts_selon(false), [Wireframe, Shaded, Shadowed, Sketch, RayTraced]);
         let attendu = if View3d::rt_cores_available() { RayTracedRt } else { RayTraced };
         assert_eq!(RenderStyle::offerts().last(), Some(&attendu));
         let noms: Vec<_> = RenderStyle::offerts().iter().map(|s| s.label()).collect();
-        assert_eq!(noms, ["Lissée", "Ombrée", "Croquis", "Fil de fer", "PathTracing"]);
+        assert_eq!(noms, ["Fil de fer", "Lissée", "Ombrée", "Croquis", "PathTracing"]);
         assert_eq!(RayTraced.label(), RayTracedRt.label());
     }
 }

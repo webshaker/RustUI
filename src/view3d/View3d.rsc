@@ -282,14 +282,22 @@ pub enum RenderStyle {
     /// pleine (un fondu ne saute pas) ; un trait devant lui reste net.
     /// Surbrillance, traits par-dessus et reperes : comme en `Shaded`.
     Sketch,
-    /// Fil de fer (« Fil de fer ») : chaque piece dessinee par les aretes de
-    /// tous ses triangles, sans faces, dans sa couleur (teinte et couleurs
-    /// par sommet), en traits d'un pixel ; on voit au travers. Un fantome
-    /// (`Ghost(a)`, ou une teinte translucide) reste attenue par son opacite.
-    /// `Style::Wire` y est dessine pareil. Surbrillance, coupe, traits
-    /// par-dessus, reperes, grille et axes : comme en `Shaded`. Les segments
-    /// sont lus dans les tampons des faces (rien de plus a souder ni a
-    /// charger que leurs indices), prepares hors du fil de l'interface.
+    /// Fil de fer (« Fil de fer », en tete de la liste) : chaque piece
+    /// dessinee par les cotes de ses polygones, sans faces, dans sa couleur
+    /// (teinte et couleurs par sommet), en traits d'un pixel. Polygonal :
+    /// des triangles voisins du meme plan forment un polygone, dont seul le
+    /// contour se dessine (pas les diagonales de la triangulation) ; bords,
+    /// plis et cotes entre facettes d'une surface courbe restent. Faces
+    /// cachees : seules les aretes vues de la camera se dessinent, celles
+    /// qui passent derriere une face d'une piece pleine et opaque (de
+    /// n'importe quelle piece, coupe comprise) sont cachees, comme les traits
+    /// derriere elle. Un fantome (`Ghost(a)`, une teinte ou des couleurs
+    /// translucides, le verre) ne cache rien et reste attenue par son
+    /// opacite ; on voit au travers. `Style::Wire` y est dessine pareil, sans
+    /// rien cacher. Surbrillance, coupe, traits par-dessus, reperes, grille
+    /// et axes : comme en `Shaded`. Les segments sont lus dans les tampons
+    /// des faces (rien de plus a charger que leurs indices), prepares hors
+    /// du fil de l'interface.
     Wireframe,
     /// Lancer de rayons progressif sur la carte graphique : ciel en degrade,
     /// soleil etendu (ombres douces), deux rebonds, matiere par piece
@@ -315,7 +323,7 @@ pub enum RenderStyle {
 #[cfg(feature = "view3d")]
 impl RenderStyle {
     /// Dans l'ordre de l'icone.
-    pub const ALL: &'static [RenderStyle] = &[Self::Shaded, Self::Shadowed, Self::Sketch, Self::Wireframe, Self::RayTraced, Self::RayTracedRt];
+    pub const ALL: &'static [RenderStyle] = &[Self::Wireframe, Self::Shaded, Self::Shadowed, Self::Sketch, Self::RayTraced, Self::RayTracedRt];
 
     /// Le nom dans la liste de l'icone.
     pub(crate) fn nom(self) -> &'static str {
@@ -2825,7 +2833,7 @@ mod tests {
         let verts = |p: [u8; 4]| p[1] > 180 && p[0] < 90 && p[2] < 90;
         let (b_plein, b_fil) = (compter(&plein, &bleus), compter(&fil, &bleus));
         assert!(b_fil > 300 && b_fil * 4 < b_plein, "le bloc en traits bleus : {b_fil} pixels, {b_plein} en faces");
-        assert!(compter(&plein, &jaunes) < 5 && compter(&fil, &jaunes) > 20, "le trait de derriere : cache par les faces, vu au travers du fil");
+        assert!(compter(&plein, &jaunes) < 5 && compter(&fil, &jaunes) < 5, "le trait de derriere : cache par les faces, aussi en fil de fer");
         assert!(compter(&fil, &rouges) > 100 && compter(&fil, &verts) > 100, "les couleurs par sommet du tube");
         // Le centre de la face avant du bloc : le fond (pas de faces).
         let (c, r) = v.sphere();
@@ -2833,6 +2841,16 @@ mod tests {
         let q = vp * (centre + vers_oeil * 0.2).extend(1.0);
         let (px, py) = (((q.x / q.w + 1.0) * 240.0) as u32, ((1.0 - q.y / q.w) * 180.0) as u32);
         assert!(bleus(plein.pixel(px, py)) || plein.pixel(px, py) != fil.pixel(px, py), "une face en Shaded");
+        // Faces cachees : le milieu d'une arete de derriere (le coin le plus
+        // loin de l'oeil, et un de ses voisins) ne se voit pas ; il se voit
+        // a travers un fantome.
+        let loin = centre - Vec3::new(vers_oeil.x.signum(), vers_oeil.y.signum(), vers_oeil.z.signum());
+        let milieu = loin + Vec3::new(0.0, 0.0, 1.0) * vers_oeil.z.signum();
+        let q = vp * milieu.extend(1.0);
+        let (mx, my) = (((q.x / q.w + 1.0) * 240.0) as i32, ((1.0 - q.y / q.w) * 180.0) as i32);
+        let autour = |image: &Image, f: &dyn Fn([u8; 4]) -> bool| (-3..=3).flat_map(|dy| (-3..=3).map(move |dx| (mx + dx, my + dy))).filter(|&(x, y)| f(image.pixel(x as u32, y as u32))).count();
+        let teinte_bleue = |p: [u8; 4]| p[2] as i32 > p[0] as i32 + 30;
+        assert_eq!(autour(&fil, &teinte_bleue), 0, "l'arete de derriere est cachee");
         // Surbrillance : en orange.
         let mut i = v.instance(bloc).unwrap();
         i.highlight = true;
@@ -2851,6 +2869,7 @@ mod tests {
         let bleu_moyen = |image: &Image| traits_bloc.iter().map(|&(x, y)| image.pixel(x, y)[2] as f64).sum::<f64>() / traits_bloc.len() as f64;
         let (plein_b, fantome_b) = (bleu_moyen(&fil), bleu_moyen(&fantome));
         assert!(fantome_b < plein_b * 0.8 && fantome_b > 60.0, "le fantome attenue : bleu {fantome_b:.0} au lieu de {plein_b:.0}");
+        assert!(autour(&fantome, &teinte_bleue) > 0, "a travers un fantome, l'arete de derriere se voit");
         i.style = Style::Ghost(0.0);
         v.set_instance(bloc, i);
         assert!(compter(&rendre(&v).unwrap(), &|p| p[2] as i32 > p[0] as i32 + 30) < 5, "Ghost(0) : rien");
