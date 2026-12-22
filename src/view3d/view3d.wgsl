@@ -30,7 +30,8 @@ struct Frame {
     // croquis : x rendu Sketch ; y lavis (0 a 1) ; z ecart des hachures (pixels
     // logiques) ; w pas du tremblement des traits (unites du monde).
     sketch: vec4<f32>,
-    // xy : le coin de la place dans la cible, en pixels physiques.
+    // xy : le coin de la place dans la cible, en pixels physiques ; z : densite
+    // du croquis (1 par defaut : hachures a frame.sketch.z, traits fins).
     origin: vec4<f32>,
     // Rendu Ombree (Shadowed) : du monde vers la carte des ombres (vue du
     // soleil, profondeur 0 pres du soleil, 1 au loin) ;
@@ -539,19 +540,24 @@ fn papier(px: vec2<f32>) -> vec3<f32> {
     return lineaire(PAPIER) * (0.955 + 0.045 * grain);
 }
 
+// La densite du croquis (set_sketch_density), 1 par defaut.
+fn densite() -> f32 {
+    return select(1.0, frame.origin.z, frame.origin.z > 0.0);
+}
+
 // Un jeu de hachures le long de la coordonnee c (unites de l'objet) : des
 // droites c = k * s, s une puissance de 2 choisie pour un ecart d'environ
-// frame.sketch.z pixels logiques. Entre deux octaves, une droite sur deux
-// s'efface en fondu : rien ne saute au zoom, et les droites restent attachees
-// a l'objet. Trait d'un peu plus d'un pixel.
-fn hachure(c: f32) -> f32 {
+// frame.sketch.z * ecart pixels logiques. Entre deux octaves, une droite sur
+// deux s'efface en fondu : rien ne saute au zoom, et les droites restent
+// attachees a l'objet. Trait fin (0,6 pixel / densite) : un grise au crayon.
+fn hachure(c: f32, ecart: f32) -> f32 {
     let fw = max(fwidth(c), 1e-12);
-    let l = log2(fw * frame.sketch.z * frame.size.z);
+    let l = log2(fw * frame.sketch.z * ecart * frame.size.z);
     let s = exp2(floor(l));
     let u = c / s;
     let n = round(u);
     let d = abs(u - n) * s / fw;
-    let demi = 0.55 * frame.size.z;
+    let demi = max(0.3 / densite(), 0.15) * frame.size.z;
     let net = 1.0 - smoothstep(demi - 0.5, demi + 0.5, d);
     let impair = fract(n * 0.5) > 0.25;
     return net * select(1.0, 1.0 - fract(l), impair);
@@ -587,13 +593,16 @@ fn fs_face_fantome(v: FaceOut, @builtin(front_facing) devant: bool) -> CroquisOu
 fn face_croquis(v: FaceOut, devant: bool) -> CroquisOut {
     // Les hachures d'abord (derivees : avant tout discard). Projection
     // triplanaire dans le repere de l'objet : elles le suivent.
-    // Trois directions : une diagonale, l'autre, puis une troisieme (plus sombre).
+    // Trois directions : une diagonale, l'autre, puis une troisieme (plus
+    // sombre) ; puis les deux premieres resserrees (deux fois plus de droites).
     let q = v.local * 0.7071;
     var w = pow(abs(v.local_normal), vec3<f32>(4.0));
     w = w / max(w.x + w.y + w.z, 1e-6);
-    let h1 = w.x * hachure(q.y + q.z) + w.y * hachure(q.x + q.z) + w.z * hachure(q.x + q.y);
-    let h2 = w.x * hachure(q.y - q.z) + w.y * hachure(q.x - q.z) + w.z * hachure(q.x - q.y);
-    let h3 = w.x * hachure(v.local.z) + w.y * hachure(v.local.x) + w.z * hachure(v.local.y);
+    let h1 = w.x * hachure(q.y + q.z, 1.0) + w.y * hachure(q.x + q.z, 1.0) + w.z * hachure(q.x + q.y, 1.0);
+    let h2 = w.x * hachure(q.y - q.z, 1.0) + w.y * hachure(q.x - q.z, 1.0) + w.z * hachure(q.x - q.y, 1.0);
+    let h3 = w.x * hachure(v.local.z, 1.0) + w.y * hachure(v.local.x, 1.0) + w.z * hachure(v.local.y, 1.0);
+    let h4 = w.x * hachure(q.y + q.z, 0.5) + w.y * hachure(q.x + q.z, 0.5) + w.z * hachure(q.x + q.y, 0.5);
+    let h5 = w.x * hachure(q.y - q.z, 0.5) + w.y * hachure(q.x - q.z, 0.5) + w.z * hachure(q.x - q.y, 0.5);
     if coupe(v.world, v.params) {
         discard;
     }
@@ -616,12 +625,14 @@ fn face_croquis(v: FaceOut, devant: bool) -> CroquisOut {
         o.color = vec4<f32>(mix(fond, c, 0.5), 1.0);
         return o;
     }
-    // Paliers d'ombre : un jeu, deux croises, puis plus serre.
+    // Cinq paliers d'ombre : un jeu, deux croises, trois, puis les deux
+    // premiers resserres ; un arrondi s'assombrit peu a peu.
     let ombre = 1.0 - (0.28 + 0.72 * abs(dot(n, frame.light.xyz)));
-    let paliers = vec3<f32>(smoothstep(0.2, 0.23, ombre), smoothstep(0.38, 0.41, ombre), smoothstep(0.54, 0.57, ombre));
-    let h = max(max(h1 * paliers.x, h2 * paliers.y), h3 * paliers.z);
+    let p = smoothstep(vec4<f32>(0.14, 0.26, 0.38, 0.5), vec4<f32>(0.17, 0.29, 0.41, 0.53), vec4<f32>(ombre));
+    let p5 = smoothstep(0.62, 0.65, ombre);
+    let h = max(max(max(h1 * p.x, h2 * p.y), max(h3 * p.z, h4 * p.w)), h5 * p5);
     let surface = fond * mix(vec3<f32>(1.0), teinte, frame.sketch.y);
-    var c = mix(surface, lineaire(CRAYON_BLEU), h * 0.8);
+    var c = mix(surface, lineaire(CRAYON_BLEU), h * 0.5);
     // La surbrillance par-dessus le lavis : franche, comme en Shaded.
     if v.params.y > 0.5 {
         c = mix(c, lineaire(SURBRILLANCE), 0.45);
@@ -678,7 +689,9 @@ fn eloignement(p: vec2<i32>, z: f32) -> f32 {
 }
 
 // Force d'un trait en c (pixels) : bord de la piece sur le papier, saut de
-// profondeur (laplacien), pli (saut des normales), sur quatre directions a r pixels.
+// profondeur (laplacien), pli (saut des normales), sur quatre directions a r
+// pixels. D'un seul cote du saut (le trait fait r pixels, pas 2 r) : sur la
+// piece au bord du papier ; ailleurs, la ou le saut est vers +o.
 fn arete(c: vec2<f32>, r: f32) -> f32 {
     var axes = array<vec2<f32>, 4>(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.7071, 0.7071), vec2<f32>(0.7071, -0.7071));
     let pc = vec2<i32>(floor(c));
@@ -697,19 +710,29 @@ fn arete(c: vec2<f32>, r: f32) -> f32 {
         let pb = vec2<i32>(floor(c - o));
         let za = charger_z(pa);
         let zb = charger_z(pb);
-        if (za <= 0.0) != vide || (zb <= 0.0) != vide {
-            e = 1.0;
-            continue;
-        }
         if vide {
             continue;
         }
-        let lap = abs(eloignement(pa, za) + eloignement(pb, zb) - 2.0 * dc) / max(abs(dc), 1e-12);
-        e = max(e, smoothstep(0.015, 0.04, lap));
+        if za <= 0.0 || zb <= 0.0 {
+            e = 1.0;
+            continue;
+        }
+        let da = eloignement(pa, za);
+        let db = eloignement(pb, zb);
+        if abs(da - dc) > abs(db - dc) {
+            let lap = abs(da + db - 2.0 * dc) / max(abs(dc), 1e-12);
+            e = max(e, smoothstep(0.015, 0.04, lap));
+        }
         // Pli : un saut de la normale (sa derivee seconde), pas une normale
-        // qui tourne vite sur une surface courbe vue en rasant.
-        let pli = length(charger_n(pa) + charger_n(pb) - 2.0 * nc);
-        e = max(e, smoothstep(0.35, 0.6, pli));
+        // qui tourne vite sur une surface courbe vue en rasant. A partir
+        // d'environ 14 degres (plein a 23) : les facettes d'un cylindre a 30
+        // cotes (12 degres) ne ressortent pas.
+        let na = charger_n(pa);
+        let nb = charger_n(pb);
+        if length(na - nc) > length(nb - nc) {
+            let pli = length(na + nb - 2.0 * nc);
+            e = max(e, smoothstep(0.24, 0.4, pli));
+        }
     }
     return e;
 }
@@ -727,7 +750,8 @@ fn trait_croquis(px: vec2<f32>) -> TraitCroquis {
         vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 0.0), vec2<f32>(0.0, 1.0), vec2<f32>(0.0, -1.0),
         vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 1.0)
     );
-    let r = max(1.0, round(frame.size.z));
+    // Contours d'environ un pixel logique / densite (au moins un physique).
+    let r = max(1.0, round(frame.size.z / densite()));
     let ici = vec2<i32>(floor(px));
     let z = charger_z(ici);
     // L'ancre du tremblement : le point de la scene sous le pixel, ou sous un
@@ -750,7 +774,7 @@ fn trait_croquis(px: vec2<f32>) -> TraitCroquis {
         let a = monde(ancre, za) / max(frame.sketch.w, 1e-9);
         let j = vec2<f32>(bruit3(a), bruit3(a + vec3<f32>(17.3, 5.1, 9.7))) - 0.5;
         let pression = 0.65 + 0.35 * bruit3(a * 2.3 + vec3<f32>(3.1, 7.7, 1.3));
-        e = arete(px + j * 1.5 * frame.size.z, r) * pression;
+        e = arete(px + j * 0.7 * frame.size.z, r) * pression;
     }
     return TraitCroquis(e, z, ancre);
 }

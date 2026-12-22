@@ -271,11 +271,14 @@ pub enum RenderStyle {
     /// (`set_ground_shadows`), bords adoucis ; fluide pendant les gestes.
     /// Les pieces pleines et opaques portent ombre ; fantomes et fils de fer non.
     Shadowed,
-    /// Dessin au crayon sur papier blanc : silhouettes et aretes vives en
-    /// traits noirs d'epaisseur constante a l'ecran, legerement tremblés
-    /// (tremblement attache a la scene : il ne grouille pas quand la camera
-    /// bouge) ; hachures bleues par paliers selon l'eclairage, attachees a
-    /// l'objet ; papier legerement texture (a la place du fond) ; grille en
+    /// Dessin au crayon sur papier blanc : silhouettes, aretes vives et plis
+    /// (a partir d'environ 15 degres : pas les facettes d'un cylindre) en
+    /// traits noirs fins (environ un pixel), d'epaisseur constante a l'ecran,
+    /// a peine tremblés (tremblement attache a la scene : il ne grouille pas
+    /// quand la camera bouge) ; hachures bleues fines et serrees, en cinq
+    /// paliers selon l'eclairage (un jeu, deux croises, trois, puis les memes
+    /// resserres), attachees a l'objet ; densite reglable
+    /// (`set_sketch_density`) ; papier legerement texture (a la place du fond) ; grille en
     /// bleu clair ; couleurs en lavis (`set_sketch_wash`). Un fantome
     /// (`Ghost(a)`, ou une teinte translucide) reste un croquis, attenue par
     /// son opacite : on voit au travers, `Ghost(0.99)` est presque la piece
@@ -729,6 +732,8 @@ pub class View3d {
     pub(crate) style_rendu: RenderStyle,
     pub(crate) selecteur_style: bool,
     pub(crate) lavis: f32,
+    /// Croquis : la densite (`set_sketch_density`).
+    pub(crate) densite_croquis: f32,
     /// Rendu : echantillons par pixel vises, sol qui recoit les ombres.
     pub(crate) rt_max: u32,
     pub(crate) sol: bool,
@@ -790,6 +795,7 @@ pub class View3d {
             style_rendu: RenderStyle::Shaded,
             selecteur_style: false,
             lavis: 0.3,
+            densite_croquis: 1.0,
             rt_max: 256,
             sol: true,
             hauteur_sol: 0.0,
@@ -1078,6 +1084,20 @@ pub class View3d {
     /// par sommet) dans le papier, de 0 (noir et blanc) a 1 ; 0,3 par defaut.
     pub fn set_sketch_wash(&mut self, wash: f32) {
         self.lavis = wash.clamp(0.0, 1.0);
+    }
+
+    /// Rendu `Sketch` : la densite du dessin, de 0,25 (leger) a 2 (dense) ;
+    /// 1 par defaut. Elle regle ensemble l'ecart des hachures (environ
+    /// 4,5 pixels / densite) et la finesse des traits (hachures d'environ
+    /// 0,6 pixel / densite, contours d'environ 1 pixel / densite, au moins un
+    /// pixel physique). 0,5 donne le croquis d'avant : hachures a 9 pixels,
+    /// contours de 2 pixels ; vers 2, les hachures se fondent en un grise.
+    pub fn set_sketch_density(&mut self, density: f32) {
+        self.densite_croquis = if density.is_finite() { density.clamp(0.25, 2.0) } else { 1.0 };
+    }
+
+    pub fn sketch_density(&self) -> f32 {
+        self.densite_croquis
     }
 
     /// Rendu `RayTraced` : la matiere d'une piece (`Material::default()` sinon).
@@ -2742,7 +2762,9 @@ mod tests {
         assert_eq!(v.render(480, 360, None).unwrap().rgba, image.rgba, "la meme image deux fois");
         let compter = |image: &Image, f: &dyn Fn([u8; 4]) -> bool| (0..image.height).flat_map(|y| (0..image.width).map(move |x| (x, y))).filter(|&(x, y)| f(image.pixel(x, y))).count();
         let encre = |p: [u8; 4]| p[0] < 90 && p[1] < 90 && p[2] < 100;
-        let hachure = |p: [u8; 4]| p[2] as i32 > p[0] as i32 + 25 && p[0] < 150;
+        // Hachures fines et claires (un grise) : plus sombre que le papier,
+        // plus bleu que rouge (le papier est chaud), pas de l'encre.
+        let hachure = |p: [u8; 4]| p[2] > p[0] && (120..215).contains(&p[0]);
         // Le papier (presque blanc, chaud) dans le coin, sans grille la.
         let [r, g, b, _] = image.pixel(2, 357);
         assert!(r > 220 && b > 200 && r >= b, "le papier : {:?}", [r, g, b]);
@@ -2752,13 +2774,38 @@ mod tests {
         let nb = v.render(480, 360, None).unwrap();
         nb.save_png(dossier.join("croquis_nb.png")).unwrap();
         let (traits, hachures) = (compter(&nb, &encre), compter(&nb, &hachure));
-        assert!(traits > 400, "silhouettes et aretes vives : {traits} pixels");
+        eprintln!("croquis : {traits} pixels de traits, {hachures} de hachures");
+        assert!(traits > 300, "silhouettes et aretes vives : {traits} pixels");
         assert!(hachures > 1500, "hachures : {hachures} pixels");
-        // Rien de cela en Shaded.
+        // La densite : 0,5 (leger) a des contours deux fois plus epais et
+        // des hachures deux fois plus ecartees (moins de droites, comptees en
+        // passages papier / hachure le long des lignes) ; en 2 (dense), elles
+        // se fondent presque en un grise.
+        assert_eq!(v.sketch_density(), 1.0);
+        v.set_sketch_density(0.5);
+        let leger = v.render(480, 360, None).unwrap();
+        leger.save_png(dossier.join("croquis_leger.png")).unwrap();
+        v.set_sketch_density(2.0);
+        let dense = v.render(480, 360, None).unwrap();
+        dense.save_png(dossier.join("croquis_dense.png")).unwrap();
+        let passages = |image: &Image| (0..image.height).map(|y| (1..image.width).filter(|&x| hachure(image.pixel(x, y)) != hachure(image.pixel(x - 1, y))).count()).sum::<usize>();
+        let (traits_leger, hachures_leger, hachures, hachures_dense) = (compter(&leger, &encre), passages(&leger), passages(&nb), passages(&dense));
+        eprintln!("leger : {traits_leger} traits, {hachures_leger} hachures ; dense : {hachures_dense} hachures");
+        assert!(traits_leger as f32 > traits as f32 * 1.5, "contours plus epais en leger : {traits_leger} au lieu de {traits}");
+        assert!(hachures_leger * 10 < hachures * 9 && hachures_leger * 10 < hachures_dense * 9, "moins de hachures en leger : {hachures_leger}, {hachures} par defaut, {hachures_dense} en dense");
+        v.set_sketch_density(f32::NAN);
+        assert_eq!(v.sketch_density(), 1.0);
+        v.set_sketch_density(10.0);
+        assert_eq!(v.sketch_density(), 2.0);
+        v.set_sketch_density(1.0);
+        // Rien de cela en Shaded (sans la grille, bleue elle aussi).
+        v.show_grid(None);
+        let croquis_seul = passages(&v.render(480, 360, None).unwrap());
         v.set_render_style(RenderStyle::Shaded);
         v.set_background_preset(BackgroundPreset::White);
-        let ombre = v.render(480, 360, None).unwrap();
-        assert!(compter(&ombre, &hachure) < hachures / 10, "pas de hachures en Shaded");
+        let ombre = passages(&v.render(480, 360, None).unwrap());
+        assert!(ombre * 10 < croquis_seul, "pas de hachures en Shaded : {ombre} passages, {croquis_seul} en croquis");
+        v.show_grid(Some(1.0));
         v.set_render_style(RenderStyle::Sketch);
         v.set_sketch_wash(0.3);
 
@@ -2967,7 +3014,7 @@ mod tests {
         let bloc_px: Vec<(u32, u32)> = pixels.iter().copied().filter(|&(x, y)| ecart(plein.pixel(x, y), cache.pixel(x, y)) > 30).collect();
         assert!(bloc_px.len() > 5000, "le bloc : {} pixels", bloc_px.len());
         let encre = |image: &Image| bloc_px.iter().filter(|&&(x, y)| image.pixel(x, y)[..3].iter().all(|&c| c < 90)).count();
-        assert!(encre(&cache) * 200 < bloc_px.len() && encre(&plein) > 300, "Ghost(0) : pas un trait ({} pixels d'encre, {} en plein)", encre(&cache), encre(&plein));
+        assert!(encre(&cache) * 200 < bloc_px.len() && encre(&plein) > 200, "Ghost(0) : pas un trait ({} pixels d'encre, {} en plein)", encre(&cache), encre(&plein));
         // Ghost(0.5) : le melange, a l'arrondi pres (traits et contours tremblent un peu).
         let moyenne = |f: &dyn Fn(u32, u32) -> f64| bloc_px.iter().map(|&(x, y)| f(x, y)).sum::<f64>() / bloc_px.len() as f64;
         let melange = moyenne(&|x, y| {

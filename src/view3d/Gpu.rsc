@@ -89,7 +89,7 @@ struct Uniforme {
     inv_view_proj: [[f32; 4]; 4],
     // Croquis : actif, lavis, ecart des hachures (pixels), pas du tremblement.
     croquis: [f32; 4],
-    // Le coin de la place dans la cible (pixels physiques).
+    // Le coin de la place dans la cible (pixels physiques) ; z : densite du croquis.
     origine: [f32; 4],
     // Ombree : la vue du soleil, les ombres, le sol, le soleil.
     vue_soleil: [[f32; 4]; 4],
@@ -1237,11 +1237,11 @@ pub(crate) class Gpu {
             taille: [viewport[2].max(1.0), viewport[3].max(1.0), echelle, 0.0],
             inv_view_proj: vue_proj.inverse().to_cols_array_2d(),
             croquis: {
-                // Hachures a environ 9 pixels ; tremblement d'apres la taille des pieces.
+                // Hachures a environ 4,5 pixels / densite ; tremblement d'apres la taille des pieces.
                 let taille = vue.boite().map(|(a, b)| (b - a).length()).unwrap_or(rayon * 2.0).max(1e-6);
-                [if croquis { 1.0 } else { 0.0 }, vue.lavis, 9.0, taille / 40.0]
+                [if croquis { 1.0 } else { 0.0 }, vue.lavis, 4.5 / vue.densite_croquis, taille / 40.0]
             },
-            origine: [viewport[0], viewport[1], 0.0, 0.0],
+            origine: [viewport[0], viewport[1], vue.densite_croquis, 0.0],
         };
 
         if !self.cibles.contains_key(&cle) {
