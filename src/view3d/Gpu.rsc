@@ -28,6 +28,8 @@ use wgpu::util::DeviceExt;
 
 #[cfg(feature = "view3d")]
 use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MarkerShape, MeshId, OverlayLine, OverlayStyle, Style, View3d};
+#[cfg(feature = "view3d")]
+import { surveiller } from "./perte.rsc";
 
 /// Format de la profondeur (une extension y accorde son pipeline). Z inverse :
 /// 1 tout pres, 0 au loin ; comparer avec `GreaterEqual`.
@@ -1612,6 +1614,7 @@ pub(crate) class Gpu {
                 &wgpu::DeviceDescriptor { label: Some("rust_ui view3d"), required_features: wgpu::Features::empty(), required_limits: adaptateur.limits(), ..Default::default() },
             ))
             .map_err(|e| format!("view3d : {e}"))?;
+            surveiller(&device, "hors fenetre");
             let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
             gpu.hors_ecran = true;
             Ok(Mutex::new((device, queue, gpu)))
@@ -2279,6 +2282,7 @@ fn axes_infinis(camera: &Camera, vue_proj: Mat4, plans: (f32, f32), taille: [f32
 #[cfg(feature = "view3d")]
 impl iced::widget::shader::Pipeline for Gpu {
     fn new(device: &wgpu::Device, _queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        surveiller(device, "fenetre");
         Gpu::new(device, format)
     }
 }

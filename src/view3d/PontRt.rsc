@@ -21,6 +21,8 @@ use wgpu::util::DeviceExt;
 
 #[cfg(feature = "view3d")]
 use super::{Traceur, View3d};
+#[cfg(feature = "view3d")]
+import { surveiller } from "./perte.rsc";
 
 /// Pose l'image recopiee sur la place de la vue (pixel pour pixel).
 #[cfg(feature = "view3d")]
@@ -106,6 +108,7 @@ pub(crate) class PontRt {
                     ..Default::default()
                 }))
                 .map_err(|e| format!("view3d : coeurs RT : {e}"))?;
+                surveiller(&device, "coeurs RT");
                 Ok(MaterielRt { device, queue, nom: adaptateur.get_info().name })
             })
             .as_ref()

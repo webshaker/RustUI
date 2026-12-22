@@ -29,6 +29,8 @@ use super::{Camera, Gpu, Image};
 import { ArbreRayons } from "./ArbreRayons.rsc";
 #[cfg(feature = "view3d")]
 import { confier } from "./Atelier.rsc";
+#[cfg(feature = "view3d")]
+import { sur_perte } from "./perte.rsc";
 
 /// Designe un maillage d'une `View3d`.
 #[cfg(feature = "view3d")]
@@ -1285,6 +1287,17 @@ pub class View3d {
     /// Le premier appel ouvre ce device (une fois pour tout le programme).
     pub fn rt_cores_available() -> bool {
         super::PontRt::materiel().is_ok()
+    }
+
+    /// Appelle `f` si un device graphique de la vue 3D est perdu (celui de la
+    /// fenetre, celui des coeurs RT, celui du rendu hors fenetre), avec le
+    /// device, la raison et le message de wgpu, par exemple
+    /// « view3d : device fenetre perdu : Out of memory ». Pour toutes les vues
+    /// du programme (remplace le rappel precedent) ; peut etre donne avant ou
+    /// apres l'ouverture des devices. `f` peut etre appele depuis un autre
+    /// fil. Sans rappel, le texte va sur la sortie d'erreur.
+    pub fn on_device_lost(f: impl Fn(&str) + Send + Sync + 'static) {
+        sur_perte(Arc::new(f));
     }
 
     /// Comme `render`, avec `samples` echantillons par pixel en `RayTraced`
