@@ -361,10 +361,18 @@ where
 
     /// Creates a [`Content`] with the given text.
     pub fn with_text(text: &str) -> Self {
-        Self(RefCell::new(Internal {
-            editor: R::Editor::with_text(text),
-            is_dirty: true,
-        }))
+        // `Editor::with_text` d'iced met en forme toutes les lignes (zone sans
+        // hauteur), puis la premiere mise en page les refait toutes (taille du
+        // texte changee avant la zone) : ~1,7 s + 4 s pour 2 000 lignes en
+        // compilation de developpement. Une zone d'un pixel de haut d'abord,
+        // le texte colle ensuite : seules les lignes visibles le seront.
+        let mut editor = R::Editor::with_text("");
+        if !text.is_empty() {
+            editor.update(Size::new(1.0, 1.0), iced::Font::DEFAULT, Pixels(1.0), LineHeight::default(), Wrapping::None, &mut highlighter::PlainText);
+            editor.perform(Action::Edit(Edit::Paste(Arc::new(text.to_string()))));
+            editor.perform(Action::Move(Motion::DocumentStart));
+        }
+        Self(RefCell::new(Internal { editor, is_dirty: true }))
     }
 
     /// Performs an [`Action`] on the [`Content`].
@@ -2117,5 +2125,50 @@ troisieme ligne");
         let court = Content::with_text("court");
         let (_, fleche, (_, bv)) = passer(&court, &mut None, None, Point::new(192.0, 50.0));
         assert!(bv.is_none() && !fleche);
+    }
+}
+
+/// Un gros texte (2 192 lignes, ~150 Ko, comme la scene du robot de Bool3D) :
+/// creation du `Content` et premiere mise en page, en ms. Banc, pas un test :
+/// `cargo crust test --release --features testing banc_gros_texte -- --ignored --nocapture`.
+#[cfg(all(test, feature = "testing"))]
+mod banc_gros_texte {
+    use super::*;
+    use iced::Element;
+
+    pub(super) fn gros_texte() -> String {
+        (0..2192).map(|i| format!("    translate([{i}, {}, 0]) rotate([0, 90, 0]) cylinder(d = $diam_{}, h = 12.5, $fn = 48); // piece {i}\n", i * 3, i % 17)).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn creation_et_mise_en_page() {
+        let texte = gros_texte();
+        let renderer = crate::testing::capture::moteur();
+        for essai in 0..2 {
+            let t0 = std::time::Instant::now();
+            let content = Content::with_text(&texte);
+            let t1 = std::time::Instant::now();
+            let mut editeur: Element<'_, ()> = TextEditor::new(&content).on_action(|_| ()).font(iced::Font::MONOSPACE).size(13).height(Length::Fill).wrapping(Wrapping::None).into();
+            let _ = crate::testing::capture::disposer(&mut editeur, &renderer, 700, 900);
+            let t2 = std::time::Instant::now();
+            eprintln!("essai {essai} : {} octets, with_text {:.0} ms, premiere mise en page {:.0} ms", texte.len(), (t1 - t0).as_secs_f64() * 1e3, (t2 - t1).as_secs_f64() * 1e3);
+        }
+    }
+
+    /// Le texte colle donne les memes lignes (fins de ligne comprises) que
+    /// `Editor::with_text` d'iced, le curseur au debut.
+    #[test]
+    fn memes_lignes_que_with_text() {
+        for texte in ["", "a", "a\n", "a\nb", "\n\nx\n\n", "un\r\ndeux\r\n", "mixte\r\nlf\ncr\rfin", "é😀 accents\n\ttab", &gros_texte()] {
+            let content: Content = Content::with_text(texte);
+            let iced_seul = <iced::Renderer as text::Renderer>::Editor::with_text(texte);
+            let voulu: Vec<(String, text::editor::LineEnding)> = (0..iced_seul.line_count()).map(|i| { let l = iced_seul.line(i).unwrap(); (l.text.to_string(), l.ending) }).collect();
+            let interne = content.0.borrow();
+            let obtenu: Vec<(String, text::editor::LineEnding)> = (0..interne.editor.line_count()).map(|i| { let l = interne.editor.line(i).unwrap(); (l.text.to_string(), l.ending) }).collect();
+            assert_eq!(obtenu, voulu, "{texte:?}");
+            drop(interne);
+            assert_eq!(content.cursor_position(), (0, 0), "{texte:?}");
+        }
     }
 }
