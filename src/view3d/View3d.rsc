@@ -623,7 +623,8 @@ pub enum View3dEvent {
     Pointer { ray: Ray, x: f32, y: f32, hit: Option<Hit> },
     /// Une touche, curseur sur la vue (`set_key_events`) : enfoncee
     /// (`pressed`) ou relachee. Hors `around_actions`.
-    Key { key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, pressed: bool },
+    /// `location` : d'ou vient la touche (`Numpad` : le pave numerique).
+    Key { key: iced::keyboard::Key, modifiers: iced::keyboard::Modifiers, pressed: bool, location: iced::keyboard::Location },
     /// Ctrl + molette (`set_wheel_events`), Maj + molette
     /// (`set_shift_wheel_events`) ou Alt + molette (`set_alt_wheel_events`) sur
     /// la vue, a la place du zoom ; `modifiers` les distingue. `delta` : en crans, positif vers le haut (une molette de

@@ -862,11 +862,11 @@ pub(crate) class Programme {
     /// Une touche pour l'application (`set_key_events`) : curseur sur la vue,
     /// pas de clic ailleurs depuis, sans Ctrl, Alt ni Logo (ceux-la restent
     /// aux raccourcis de la fenetre).
-    fn touche_application(&self, ici: bool, key: keyboard::Key, modifiers: keyboard::Modifiers, pressed: bool) -> Option<Sortie> {
+    fn touche_application(&self, ici: bool, key: keyboard::Key, modifiers: keyboard::Modifiers, pressed: bool, location: keyboard::Location) -> Option<Sortie> {
         if !self.vue.cles_application || !ici || modifiers.control() || modifiers.alt() || modifiers.logo() {
             return None;
         }
-        Some(Sortie::Event(View3dEvent::Key { key, modifiers, pressed }))
+        Some(Sortie::Event(View3dEvent::Key { key, modifiers, pressed, location }))
     }
 
     /// La reaction a un evenement, dans la forme d'iced 0.13 : les messages en
@@ -905,7 +905,7 @@ pub(crate) class Programme {
                     return (event::Status::Ignored, Some(Sortie::Event(View3dEvent::ModifiersChanged(m))));
                 }
             }
-            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+            iced::Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, location, .. }) => {
                 // Echap pendant un glisser de l'application : abandon.
                 if let Some(g) = &mut etat.glisse
                     && g.geste == Geste::Application
@@ -935,16 +935,16 @@ pub(crate) class Programme {
                 if self.vue.cles_application && ici && crate::screens::laisser_a_la_fenetre(&mut etat.laissees, &key, modifiers, true) {
                     return (event::Status::Ignored, None);
                 }
-                if let Some(s) = self.touche_application(ici, key, modifiers, true) {
+                if let Some(s) = self.touche_application(ici, key, modifiers, true, location) {
                     return (event::Status::Captured, Some(s));
                 }
             }
-            iced::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, .. }) => {
+            iced::Event::Keyboard(keyboard::Event::KeyReleased { key, modifiers, location, .. }) => {
                 if crate::screens::laisser_a_la_fenetre(&mut etat.laissees, &key, modifiers, false) {
                     return (event::Status::Ignored, None);
                 }
                 let ici = cursor.is_over(bounds) && !etat.ailleurs;
-                if let Some(s) = self.touche_application(ici, key, modifiers, false) {
+                if let Some(s) = self.touche_application(ici, key, modifiers, false, location) {
                     return (event::Status::Captured, Some(s));
                 }
             }
@@ -1357,6 +1357,29 @@ mod tests {
         assert_eq!(reagir(&mut etat, m, false), (event::Status::Captured, true));
         crate::screens::prendre_les_touches(vec![]);
         assert_eq!(reagir(&mut etat, keyboard::Key::Named(Named::F1), true), (event::Status::Captured, true), "sans raccourci F1, a l'application");
+    }
+
+    /// La touche dit d'ou elle vient : le + du pave numerique n'est pas
+    /// celui du clavier principal.
+    #[test]
+    fn touche_du_pave_numerique() {
+        let mut vue = scene(Navigation::Default);
+        vue.set_key_events(true);
+        let mut etat = Etat3d::default();
+        let plus = |location: keyboard::Location, appui: bool| {
+            let key = keyboard::Key::Character("+".into());
+            let physical_key = keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
+            iced::Event::Keyboard(if appui {
+                keyboard::Event::KeyPressed { key: key.clone(), modified_key: key, physical_key, location, repeat: false, modifiers: keyboard::Modifiers::empty(), text: None }
+            } else {
+                keyboard::Event::KeyReleased { key: key.clone(), modified_key: key, physical_key, location, modifiers: keyboard::Modifiers::empty() }
+            })
+        };
+        let ou = |s: &[Sortie]| s.iter().find_map(|s| if let Sortie::Event(View3dEvent::Key { location, pressed, .. }) = s { Some((*location, *pressed)) } else { None });
+        let c = Point::new(200.0, 150.0);
+        assert_eq!(ou(&envoyer(&vue, &mut etat, plus(keyboard::Location::Numpad, true), c)), Some((keyboard::Location::Numpad, true)));
+        assert_eq!(ou(&envoyer(&vue, &mut etat, plus(keyboard::Location::Numpad, false), c)), Some((keyboard::Location::Numpad, false)));
+        assert_eq!(ou(&envoyer(&vue, &mut etat, plus(keyboard::Location::Standard, true), c)), Some((keyboard::Location::Standard, true)));
     }
 
     #[test]
