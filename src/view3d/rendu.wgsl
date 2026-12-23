@@ -29,6 +29,9 @@ struct Rt {
     compte: vec4<u32>,
     // x : instances ; y : echantillons vises ; z : debruiteur (1 : oui).
     tailles: vec4<u32>,
+    // La face de coupe : x son opacite (0 : la matiere coupee vue par l'envers
+    // du fond ; 1 : la face pleine sur le plan ; entre les deux, au hasard).
+    remplissage: vec4<f32>,
 };
 
 struct Noeud {
@@ -526,7 +529,9 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         // (0,2 mm sur une plaque de 78 mm), le point tombait sous la face et
         // les rayons suivants la recoupaient (des traits sombres). Le point
         // barycentrique, lui, est sur le plan du triangle.
-        let p = vers_la_scene(inst.inv, s0.p * w + s1.p * t.u + s2.p * t.v);
+        var p = vers_la_scene(inst.inv, s0.p * w + s1.p * t.u + s2.p * t.v);
+        // La distance de l'impact (sur le plan pour la face de coupe pleine).
+        var distance = t.t;
         // Vu par l'arriere : a travers la coupe, la matiere coupee ; sinon la face retournee.
         var coupee = false;
         // Touchee par l'arriere : un rayon qui sort de la piece.
@@ -536,7 +541,24 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             if (rt.compte.w & 2u) != 0u && inst.materiau.w < 0.5 {
                 n = normalize(rt.section.xyz);
                 coupee = true;
-                if rt.cap.a >= 0.0 {
+                // La face de coupe pleine (rt.remplissage.x) : le rayon s'arrete
+                // sur le plan, avec cette probabilite (l'accumulation donne le
+                // melange) ; la couleur de la piece, non assombrie. Sinon, la
+                // matiere coupee vue par l'envers du fond.
+                let op = clamp(rt.remplissage.x, 0.0, 1.0);
+                var plein = op >= 1.0;
+                if op > 0.0 && op < 1.0 {
+                    plein = hasard() < op;
+                }
+                let den = dot(rt.section.xyz, d);
+                let tp = -(dot(rt.section.xyz, o) + rt.section.w) / den;
+                if plein && abs(den) > 1e-12 && tp > 0.0 && tp < t.t {
+                    p = o + d * tp;
+                    distance = tp;
+                    if rt.cap.a >= 0.0 {
+                        albedo = lineaire(rt.cap.rgb);
+                    }
+                } else if rt.cap.a >= 0.0 {
                     albedo = lineaire(rt.cap.rgb);
                 } else {
                     albedo = albedo * 0.45;
@@ -567,11 +589,11 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         let traversant = verre >= 0.99 && rugosite < SEUIL_MIROIR;
         if apparent == 0 && !miroir && !traversant {
             if miroirs == 0 {
-                g_t = t.t;
+                g_t = distance;
                 g_n = n;
                 g_albedo = albedo;
             } else {
-                g_t = parcours + t.t;
+                g_t = parcours + distance;
                 g_n = virtuel * n;
                 g_albedo = poids * albedo;
             }
@@ -628,7 +650,7 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             }
             if apparent == 0 && traversant {
                 miroirs = miroirs + 1;
-                parcours = parcours + t.t;
+                parcours = parcours + distance;
                 if reflechi {
                     virtuel = virtuel * symetrie(n);
                 }
@@ -688,7 +710,7 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             }
             if miroir {
                 miroirs = miroirs + 1;
-                parcours = parcours + t.t;
+                parcours = parcours + distance;
                 virtuel = virtuel * symetrie(n);
             } else {
                 rugosite_min = max(rugosite_min, max(rugosite, 0.3));

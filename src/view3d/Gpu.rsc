@@ -100,6 +100,8 @@ struct Uniforme {
     ombres: [f32; 4],
     sol: [f32; 4],
     soleil: [f32; 4],
+    // La face de coupe : son opacite (`set_section_cap_opacity`).
+    remplissage: [f32; 4],
 }
 
 /// Cote de la carte des ombres (texels).
@@ -1352,6 +1354,7 @@ pub(crate) class Gpu {
                 [if croquis { 1.0 } else { 0.0 }, vue.lavis, 4.5 / vue.densite_croquis, taille / 40.0]
             },
             origine: [viewport[0], viewport[1], vue.densite_croquis, 0.0],
+            remplissage: [vue.opacite_coupe, 0.0, 0.0, 0.0],
         };
 
         if !self.cibles.contains_key(&cle) {

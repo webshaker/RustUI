@@ -43,6 +43,9 @@ struct Frame {
     ground: vec4<f32>,
     // xyz : vers le soleil ; w : la hauteur du sol.
     sun: vec4<f32>,
+    // La face de coupe (`set_section_cap_opacity`) : x son opacite (0 : la
+    // matiere coupee vue par l'envers du fond, 1 : la face pleine sur le plan).
+    cap_fill: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -77,6 +80,32 @@ fn coupe(p: vec3<f32>, params: vec4<f32>) -> bool {
     return frame.flags.x > 0.5 && params.x < 0.5 && dot(frame.section.xyz, p) + frame.section.w > 0.0;
 }
 
+
+// Le point du plan de coupe sur le rayon de vue qui passe par `p`.
+fn point_de_coupe(p: vec3<f32>) -> vec3<f32> {
+    var d = p - frame.eye.xyz;
+    if frame.flags.z > 0.5 {
+        d = frame.forward.xyz;
+    }
+    let den = dot(frame.section.xyz, d);
+    if abs(den) < 1e-12 {
+        return p;
+    }
+    return p - d * ((dot(frame.section.xyz, p) + frame.section.w) / den);
+}
+
+// La normale de la face de coupe, tournee vers l'oeil.
+fn normale_de_coupe(p: vec3<f32>) -> vec3<f32> {
+    var n = normalize(frame.section.xyz);
+    var vers_oeil = frame.eye.xyz - p;
+    if frame.flags.z > 0.5 {
+        vers_oeil = -frame.forward.xyz;
+    }
+    if dot(n, vers_oeil) < 0.0 {
+        n = -n;
+    }
+    return n;
+}
 struct FaceOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
@@ -141,12 +170,28 @@ fn teinte_face(v: FaceOut, devant: bool, soleil: f32) -> vec4<f32> {
         base = mix(base, lineaire(SURBRILLANCE), 0.45);
     }
     let alpha = v.color.a * v.params.z;
-    // Vu par l'arriere a travers la coupe : la matiere coupee, en aplat.
+    // Vu par l'arriere a travers la coupe : la matiere coupee, en aplat ;
+    // melangee (frame.cap_fill.x) a la face de coupe pleine : le point du plan
+    // sur le rayon de vue, eclaire avec la normale du plan, dans la couleur
+    // de la piece (ou celle des coupes) ; `soleil` : la part du soleil qui
+    // atteint ce point (rendu Ombree).
     if !devant && frame.flags.x > 0.5 && v.params.x < 0.5 {
-        if frame.cap.a < 0.0 {
-            return sortie(base * 0.45, alpha);
+        var fond = base * 0.45;
+        var a = alpha;
+        var plein = base;
+        if frame.cap.a >= 0.0 {
+            fond = lineaire(frame.cap.rgb);
+            a = alpha * frame.cap.a;
+            plein = fond;
         }
-        return sortie(lineaire(frame.cap.rgb), alpha * frame.cap.a);
+        let op = clamp(frame.cap_fill.x, 0.0, 1.0);
+        if op > 0.0 {
+            let n = normale_de_coupe(point_de_coupe(v.world));
+            let ombre = mix(1.0 - frame.shadow.w, 1.0, soleil);
+            let face = plein * (0.28 + 0.72 * abs(dot(n, frame.light.xyz))) * ombre;
+            return sortie(mix(fond, face, op), a);
+        }
+        return sortie(fond, a);
     }
     // Lumiere liee a la camera, un peu en haut a gauche : les faces d un
     // cube vu en iso ne se confondent pas. Des deux cotes de la face.
@@ -255,10 +300,16 @@ fn fs_face_ombre(v: FaceOut, @builtin(front_facing) devant: bool) -> @location(0
         discard;
     }
     var n = normalize(v.normal);
+    var ici = v.world;
     if !devant {
         n = -n;
+        // La matiere coupee : l'ombre recue sur le plan (face de coupe).
+        if frame.flags.x > 0.5 && v.params.x < 0.5 && frame.cap_fill.x > 0.0 {
+            ici = point_de_coupe(v.world);
+            n = normale_de_coupe(ici);
+        }
     }
-    return teinte_face(v, devant, visibilite_soleil(v.world, n));
+    return teinte_face(v, devant, visibilite_soleil(ici, n));
 }
 
 struct SolOut {
@@ -603,6 +654,21 @@ fn face_croquis(v: FaceOut, devant: bool) -> CroquisOut {
     let h3 = w.x * hachure(v.local.z, 1.0) + w.y * hachure(v.local.x, 1.0) + w.z * hachure(v.local.y, 1.0);
     let h4 = w.x * hachure(q.y + q.z, 0.5) + w.y * hachure(q.x + q.z, 0.5) + w.z * hachure(q.x + q.y, 0.5);
     let h5 = w.x * hachure(q.y - q.z, 0.5) + w.y * hachure(q.x - q.z, 0.5) + w.z * hachure(q.x - q.y, 0.5);
+    // Les hachures de la face de coupe pleine (`cap_fill`) : sur le plan, au
+    // point du rayon de vue (branche uniforme : les derivees restent valables).
+    var hc = vec4<f32>(0.0);
+    var hc5 = 0.0;
+    if frame.flags.x > 0.5 && frame.cap_fill.x > 0.0 {
+        let pc = point_de_coupe(v.world);
+        let qc = pc * 0.7071;
+        var wc = pow(abs(frame.section.xyz / max(length(frame.section.xyz), 1e-6)), vec3<f32>(4.0));
+        wc = wc / max(wc.x + wc.y + wc.z, 1e-6);
+        hc.x = wc.x * hachure(qc.y + qc.z, 1.0) + wc.y * hachure(qc.x + qc.z, 1.0) + wc.z * hachure(qc.x + qc.y, 1.0);
+        hc.y = wc.x * hachure(qc.y - qc.z, 1.0) + wc.y * hachure(qc.x - qc.z, 1.0) + wc.z * hachure(qc.x - qc.y, 1.0);
+        hc.z = wc.x * hachure(pc.z, 1.0) + wc.y * hachure(pc.x, 1.0) + wc.z * hachure(pc.y, 1.0);
+        hc.w = wc.x * hachure(qc.y + qc.z, 0.5) + wc.y * hachure(qc.x + qc.z, 0.5) + wc.z * hachure(qc.x + qc.y, 0.5);
+        hc5 = wc.x * hachure(qc.y - qc.z, 0.5) + wc.y * hachure(qc.x - qc.z, 0.5) + wc.z * hachure(qc.x - qc.y, 0.5);
+    }
     if coupe(v.world, v.params) {
         discard;
     }
@@ -616,13 +682,30 @@ fn face_croquis(v: FaceOut, devant: bool) -> CroquisOut {
     }
     let fond = papier(v.clip.xy);
     // La matiere coupee : un aplat lave, d'une normale a soi (un trait la cerne).
+    // Melangee (frame.cap_fill.x) a la face de coupe pleine, dessinee comme
+    // une face du croquis (lavis et hachures) dans la couleur de la piece.
     if !devant && frame.flags.x > 0.5 && v.params.x < 0.5 {
         var c = teinte * 0.45;
+        var plein = teinte;
         if frame.cap.a >= 0.0 {
             c = lineaire(frame.cap.rgb);
+            plein = c;
         }
         o.normal = vec4<f32>(normalize(frame.section.xyz) * 0.5 + 0.5, 1.0);
-        o.color = vec4<f32>(mix(fond, c, 0.5), 1.0);
+        var couleur = mix(fond, c, 0.5);
+        let op = clamp(frame.cap_fill.x, 0.0, 1.0);
+        if op > 0.0 {
+            let nc = normale_de_coupe(point_de_coupe(v.world));
+            let ombre_c = 1.0 - (0.28 + 0.72 * abs(dot(nc, frame.light.xyz)));
+            let pp = smoothstep(vec4<f32>(0.14, 0.26, 0.38, 0.5), vec4<f32>(0.17, 0.29, 0.41, 0.53), vec4<f32>(ombre_c));
+            let hh = max(max(max(hc.x * pp.x, hc.y * pp.y), max(hc.z * pp.z, hc.w * pp.w)), hc5 * smoothstep(0.62, 0.65, ombre_c));
+            var face = mix(fond * mix(vec3<f32>(1.0), plein, frame.sketch.y), lineaire(CRAYON_BLEU), hh * 0.5);
+            if v.params.y > 0.5 {
+                face = mix(face, lineaire(SURBRILLANCE), 0.45);
+            }
+            couleur = mix(couleur, face, op);
+        }
+        o.color = vec4<f32>(couleur, 1.0);
         return o;
     }
     // Cinq paliers d'ombre : un jeu, deux croises, trois, puis les deux

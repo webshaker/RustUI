@@ -70,6 +70,8 @@ struct UniformeRt {
     scene: [f32; 4],
     compte: [u32; 4],
     tailles: [u32; 4],
+    // La face de coupe : x son opacite (`set_section_cap_opacity`).
+    remplissage: [f32; 4],
 }
 
 /// L'image d'ou vient l'historique du debruiteur (`debruiteur.wgsl`).
@@ -630,6 +632,7 @@ pub(crate) class Traceur {
                 scene: [diagonale * 2e-5, 0.85, 2.8, 0.9],
                 compte: [0, 0, 0, drapeaux],
                 tailles: [instances.len() as u32, 0, 0, verre as u32],
+                remplissage: [vue.opacite_coupe, 0.0, 0.0, 0.0],
             };
         }
         // L'historique du debruiteur (`rt_gestes`) : une image de geste lit

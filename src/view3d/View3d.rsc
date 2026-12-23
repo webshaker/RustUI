@@ -760,6 +760,8 @@ pub class View3d {
     pub(crate) coupe: Option<Plane>,
     /// La couleur du plan de coupe dessine (`set_section_visible`).
     pub(crate) coupe_visible: Option<[f32; 4]>,
+    /// L'opacite de la face de coupe pleine (`set_section_cap_opacity`).
+    pub(crate) opacite_coupe: f32,
     pub(crate) camera: Camera,
     pub(crate) fond: [f32; 4],
     pub(crate) selecteur_fond: bool,
@@ -826,6 +828,7 @@ pub class View3d {
             grille: None,
             coupe: None,
             coupe_visible: None,
+            opacite_coupe: 0.0,
             camera: Camera::new(),
             fond: BackgroundPreset::Black.color(),
             selecteur_fond: false,
@@ -1038,6 +1041,25 @@ pub class View3d {
 
     pub fn section(&self) -> Option<Plane> {
         self.coupe
+    }
+
+    /// L'opacite de la face de coupe pleine, de 0 (par defaut) a 1. La
+    /// matiere coupee se voit aujourd'hui par l'envers du fond des pieces ;
+    /// au-dessus de 0, elle se melange a la vraie face sur le plan : le point
+    /// ou le rayon de vue traverse le plan, eclaire comme une surface de
+    /// normale celle du plan (tournee vers la camera), ombres recues en
+    /// Ombree et en PathTracing, dans la couleur de la piece non assombrie
+    /// (ou `Plane::cap_color`). 0,8 : la face presque pleine, le fond a peine
+    /// visible au travers. Dans tous les styles ; rien a recalculer (une
+    /// valeur de l'uniforme ; en PathTracing, l'image repart de zero). Le
+    /// clic sur la matiere coupee rend toujours le triangle du fond.
+    pub fn set_section_cap_opacity(&mut self, opacity: f32) {
+        self.opacite_coupe = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 0.0 };
+    }
+
+    /// L'opacite de la face de coupe pleine (`set_section_cap_opacity`).
+    pub fn section_cap_opacity(&self) -> f32 {
+        self.opacite_coupe
     }
 
     /// Dessiner le plan de coupe (`set_section`) dans cette couleur, `None`
@@ -1399,7 +1421,7 @@ pub class View3d {
     pub(crate) fn signature_rt(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}{:?}{:?}{}{}{}", self.camera, self.fond, self.coupe, self.sol, self.hauteur_sol, self.opacite_sol).hash(&mut h);
+        format!("{:?}{:?}{:?}{}{}{}{}", self.camera, self.fond, self.coupe, self.sol, self.hauteur_sol, self.opacite_sol, self.opacite_coupe).hash(&mut h);
         for (id, m) in &self.maillages {
             (id.0, m.version, m.version_couleurs).hash(&mut h);
             format!("{:?}{:?}", m.instance, m.materiau).hash(&mut h);
@@ -2887,6 +2909,60 @@ mod tests {
                 assert!(differents * 100 < surlignes, "{style:?} : comme la copie ({differents} pixels differents sur {surlignes})");
             }
         }
+    }
+
+    /// La face de coupe pleine (`set_section_cap_opacity`) : un cube jaune
+    /// coupe, vu de dessus. A 1, un aplat jaune clair (la face sur le plan,
+    /// eclairee) ; a 0, le rendu d'avant (plus sombre) ; a 0,8, entre les
+    /// deux, plus pres du plein. Dans chaque style.
+    #[test]
+    fn face_de_coupe_pleine() {
+        let mut v = View3d::new();
+        let c = v.add_mesh(cube());
+        // Pose sur le sol (z = 0), coupe au-dessus.
+        v.set_instance(c, Instance { color: [0.95, 0.8, 0.1, 1.0], edges: false, transform: Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)).to_cols_array_2d(), ..Default::default() });
+        v.set_section(Some(Plane { point: [0.0, 0.0, 1.3], normal: [0.0, 0.0, 1.0], cap_color: None }));
+        v.set_view(StdView::Top);
+        v.set_raytrace_samples(64);
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        let lum = |p: [u8; 4]| p[0] as f32 + p[1] as f32 + p[2] as f32;
+        for style in [RenderStyle::Shaded, RenderStyle::Shadowed, RenderStyle::Sketch, RenderStyle::RayTraced, RenderStyle::RayTracedRt] {
+            v.set_render_style(style);
+            let mut centre = vec![];
+            for op in [0.0, 0.8, 1.0] {
+                v.set_section_cap_opacity(op);
+                let image = match v.render(160, 160, None) {
+                    Ok(i) => i,
+                    Err(e) if e.contains("adaptateur") => {
+                        eprintln!("pas de GPU, test du rendu saute : {e}");
+                        return;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                image.save_png(dossier.join(format!("coupe_pleine_{style:?}_{op}.png"))).unwrap();
+                // La moyenne d'un carre au milieu (le bruit du rendu s'y efface).
+                let mut s = [0.0f32; 3];
+                for y in 70..90 {
+                    for x in 70..90 {
+                        let p = image.pixel(x, y);
+                        (0..3).for_each(|k| s[k] += p[k] as f32 / 400.0);
+                    }
+                }
+                centre.push(s);
+            }
+            eprintln!("{style:?} : face de coupe a 0 / 0,8 / 1 : {centre:?}");
+            let l: Vec<f32> = centre.iter().map(|s| lum([s[0] as u8, s[1] as u8, s[2] as u8, 255])).collect();
+            let plein = centre[2];
+            // En croquis, lavee sur le papier, comme les faces : jaune pale.
+            let ecart = if style == RenderStyle::Sketch { 25.0 } else { 60.0 };
+            assert!(plein[0] > plein[2] + ecart && plein[1] > plein[2] + ecart * 0.6, "{style:?} : la face pleine est jaune : {plein:?}");
+            assert!((l[2] - l[0]).abs() > 30.0, "{style:?} : la face pleine change l'image : {l:?}");
+            assert!((l[1] - l[2]).abs() < (l[1] - l[0]).abs(), "{style:?} : a 0,8, plus pres du plein : {l:?}");
+        }
+        v.set_section_cap_opacity(f32::NAN);
+        assert_eq!(v.section_cap_opacity(), 0.0);
+        v.set_section_cap_opacity(3.0);
+        assert_eq!(v.section_cap_opacity(), 1.0);
     }
 
     /// Banc : changer de choix sur une piece de 1,5 million de triangles
