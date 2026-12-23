@@ -31,6 +31,8 @@ import { ArbreRayons } from "./ArbreRayons.rsc";
 import { confier } from "./Atelier.rsc";
 #[cfg(feature = "view3d")]
 import { sur_perte } from "./perte.rsc";
+#[cfg(feature = "view3d")]
+import { Ensemble, Surbrillance } from "./surbrillance.rsc";
 
 /// Designe un maillage d'une `View3d`.
 #[cfg(feature = "view3d")]
@@ -97,6 +99,32 @@ impl Default for Instance {
             ignore_section: false,
             in_grid: true,
         }
+    }
+}
+
+/// Des triangles a surligner par identifiants (`View3d::set_id_highlight`),
+/// et leur aspect.
+#[cfg(feature = "view3d")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct IdHighlight {
+    /// Les maillages ou les chercher.
+    pub meshes: Vec<MeshId>,
+    /// Les identifiants choisis (`View3d::set_triangle_ids`).
+    pub ids: Vec<u32>,
+    /// Comme `Instance::color`.
+    pub color: [f32; 4],
+    /// `Ghost(0.55)` par defaut ; `Solid`, `Wire` aussi (`Hidden` : rien).
+    pub style: Style,
+    /// Les aretes vives de la partie choisie et son contour (vrai par defaut).
+    pub edges: bool,
+    /// Comme `Instance::highlight` (vrai par defaut).
+    pub highlight: bool,
+}
+
+#[cfg(feature = "view3d")]
+impl Default for IdHighlight {
+    fn default() -> Self {
+        IdHighlight { meshes: vec![], ids: vec![], color: [1.0, 0.3, 0.3, 1.0], style: Style::Ghost(0.55), edges: true, highlight: true }
     }
 }
 
@@ -691,6 +719,9 @@ pub(crate) struct Maillage {
     pub(crate) etiquette: u64,
     /// Preparee meme cachee (`set_preload`).
     pub(crate) precharger: bool,
+    /// Un identifiant par triangle (`set_triangle_ids`).
+    pub(crate) ids_triangles: Option<Arc<Vec<u32>>>,
+    pub(crate) version_ids: u64,
 }
 
 #[cfg(feature = "view3d")]
@@ -775,10 +806,13 @@ pub class View3d {
     pub(crate) curseur: Cursor,
     pub(crate) navigation: Navigation,
     pub(crate) outil: NavTool,
+    /// Les triangles surlignes par identifiants (`set_id_highlight`).
+    pub(crate) surbrillance_ids: Option<Arc<Surbrillance>>,
 
     pub fn new() -> Self {
         View3d {
             id: PROCHAINE_VUE.fetch_add(1, Ordering::Relaxed),
+            surbrillance_ids: None,
             maillages: BTreeMap::new(),
             prochain: 1,
             lignes: Arc::new(vec![]),
@@ -835,11 +869,13 @@ pub class View3d {
             instance.color = [1.0; 4];
         }
         let (geometrie, couleurs) = Self::verifier(data);
-        self.maillages.insert(id, Maillage { geometrie, couleurs, version: version(), version_couleurs: version(), instance, materiau: Material::default(), etiquette: 0, precharger: false });
+        self.maillages.insert(id, Maillage { geometrie, couleurs, version: version(), version_couleurs: version(), instance, materiau: Material::default(), etiquette: 0, precharger: false, ids_triangles: None, version_ids: 0 });
         id
     }
 
-    /// Remplace la geometrie (et les couleurs) d'un maillage ; garde son instance.
+    /// Remplace la geometrie (et les couleurs) d'un maillage ; garde son
+    /// instance. Ses identifiants de triangles (`set_triangle_ids`) sont
+    /// oublies : a redonner avec la nouvelle geometrie.
     pub fn update_mesh(&mut self, id: MeshId, data: MeshData) {
         let (geometrie, couleurs) = Self::verifier(data);
         if let Some(m) = self.maillages.get_mut(&id) {
@@ -847,7 +883,56 @@ pub class View3d {
             m.couleurs = couleurs;
             m.version = version();
             m.version_couleurs = version();
+            m.ids_triangles = None;
+            m.version_ids = version();
         }
+    }
+
+    /// Un identifiant par triangle du maillage (`None` : aucun), pour
+    /// `set_id_highlight` : l'objet de l'application qui l'a fait, par
+    /// exemple. Gardes avec le maillage, envoyes une fois ; `update_mesh` les
+    /// oublie. Panique si leur nombre n'est pas celui des triangles.
+    pub fn set_triangle_ids(&mut self, id: MeshId, ids: Option<Vec<u32>>) {
+        if let Some(m) = self.maillages.get_mut(&id) {
+            if let Some(v) = &ids {
+                assert_eq!(v.len(), m.geometrie.indices.len() / 3, "set_triangle_ids : un identifiant par triangle");
+            }
+            m.ids_triangles = ids.map(Arc::new);
+            m.version_ids = version();
+        }
+    }
+
+    /// Les identifiants des triangles du maillage (`set_triangle_ids`).
+    pub fn triangle_ids(&self, id: MeshId) -> Option<&[u32]> {
+        self.maillages.get(&id).and_then(|m| m.ids_triangles.as_deref()).map(|v| v.as_slice())
+    }
+
+    /// Surligne les triangles des maillages `h.meshes` dont l'identifiant
+    /// (`set_triangle_ids`) est dans `h.ids` : dessines une seconde fois, a
+    /// la place de chaque maillage (sa matrice, sa coupe), dans l'aspect de
+    /// `h`, comme une copie de ces seuls triangles avec cette instance
+    /// (aretes vives et contour de la partie compris) ; dans tous les styles
+    /// de rendu, a l'ecran et dans `render`. Changer le choix n'envoie que
+    /// la liste des triangles choisis. Non designable, hors de `bounds` et
+    /// de la grille ; rien pour un maillage cache (`Style::Hidden`) ou sans
+    /// identifiants. `None` : plus rien.
+    pub fn set_id_highlight(&mut self, h: Option<IdHighlight>) {
+        self.surbrillance_ids = h.map(|h| {
+            Arc::new(Surbrillance {
+                maillages: h.meshes.into_iter().collect(),
+                ensemble: Ensemble::de(&h.ids),
+                couleur: h.color,
+                style: h.style,
+                aretes: h.edges,
+                surbrillance: h.highlight,
+                version: version(),
+            })
+        });
+    }
+
+    /// Y a-t-il une surbrillance par identifiants (`set_id_highlight`) ?
+    pub fn has_id_highlight(&self) -> bool {
+        self.surbrillance_ids.is_some()
     }
 
     /// Change seulement les couleurs par sommet (positions et indices ne sont
@@ -2729,6 +2814,120 @@ mod tests {
 
     /// Un tube (cylindre a 48 facettes, normales lissees) : une surface courbe,
     /// sans arete vive entre ses facettes.
+    /// La surbrillance par identifiants donne l'image de ce que faisait
+    /// Bool3D : une copie des triangles choisis, en fantome surligne, a la
+    /// place de la piece ; dans chaque style, la piece deplacee et coupee.
+    #[test]
+    fn surbrillance_par_identifiants_comme_une_copie() {
+        let place = (Mat4::from_translation(Vec3::new(0.3, -0.2, 0.1)) * Mat4::from_rotation_z(0.4)).to_cols_array_2d();
+        let piece = Instance { color: [0.75, 0.7, 0.6, 1.0], transform: place, ..Default::default() };
+        let rouge = [1.0, 0.3, 0.3, 1.0];
+        let donnees = tube();
+        let ids: Vec<u32> = (0..donnees.indices.len() as u32 / 3).map(|t| (t / 4) % 5).collect();
+        let choisis = [1u32, 3];
+        // La copie : les triangles choisis, sommets renumerotes.
+        let mut table: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut copie = MeshData { normals: Some(vec![]), ..Default::default() };
+        for (t, tri) in donnees.indices.chunks_exact(3).enumerate().filter(|(t, _)| choisis.contains(&ids[*t])) {
+            let _ = t;
+            for &i in tri {
+                let n = *table.entry(i).or_insert_with(|| {
+                    copie.positions.push(donnees.positions[i as usize]);
+                    copie.normals.as_mut().unwrap().push(donnees.normals.as_ref().unwrap()[i as usize]);
+                    copie.positions.len() as u32 - 1
+                });
+                copie.indices.push(n);
+            }
+        }
+        let coupe = Plane { point: [0.0, 0.0, 0.2], normal: [0.3, 0.2, 1.0], cap_color: None };
+        let scene = |par_ids: bool, surligne: bool| {
+            let mut v = View3d::new();
+            let t = v.add_mesh(donnees.clone());
+            v.set_instance(t, piece);
+            v.set_triangle_ids(t, Some(ids.clone()));
+            if surligne && par_ids {
+                v.set_id_highlight(Some(IdHighlight { meshes: vec![t], ids: choisis.to_vec(), color: rouge, ..Default::default() }));
+            } else if surligne {
+                let c = v.add_mesh(copie.clone());
+                v.set_instance(c, Instance { color: rouge, style: Style::Ghost(0.55), highlight: true, pickable: false, transform: place, ..Default::default() });
+            }
+            v.set_section(Some(coupe));
+            v.set_view(StdView::Iso);
+            v.set_raytrace_samples(4);
+            v
+        };
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        for style in [RenderStyle::Shaded, RenderStyle::Sketch, RenderStyle::Wireframe, RenderStyle::RayTraced, RenderStyle::RayTracedRt, RenderStyle::Shadowed] {
+            let rendre = |par_ids: bool, surligne: bool| {
+                let mut v = scene(par_ids, surligne);
+                v.set_render_style(style);
+                v.render(320, 240, None)
+            };
+            let attendu = match rendre(false, true) {
+                Ok(i) => i,
+                Err(e) if e.contains("adaptateur") => {
+                    eprintln!("pas de GPU, test du rendu saute : {e}");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            let obtenu = rendre(true, true).unwrap();
+            let sans = rendre(true, false).unwrap();
+            obtenu.save_png(dossier.join(format!("surbrillance_ids_{style:?}.png"))).unwrap();
+            attendu.save_png(dossier.join(format!("surbrillance_copie_{style:?}.png"))).unwrap();
+            let ecarts = |a: &Image, b: &Image| (0..a.height).flat_map(|y| (0..a.width).map(move |x| (x, y))).filter(|&(x, y)| a.pixel(x, y).iter().zip(b.pixel(x, y)).any(|(p, q)| p.abs_diff(q) > 24)).count();
+            let (differents, surlignes) = (ecarts(&obtenu, &attendu), ecarts(&obtenu, &sans));
+            eprintln!("{style:?} : {differents} pixels differents de la copie, {surlignes} surlignes");
+            assert!(surlignes > 1000, "{style:?} : la surbrillance se voit ({surlignes} pixels)");
+            // En fil de fer, la copie ne se voyait pas (ses traits perdaient
+            // contre ceux de la piece, a la meme profondeur) : la surbrillance
+            // doit seulement s'y voir.
+            if style != RenderStyle::Wireframe {
+                assert!(differents * 100 < surlignes, "{style:?} : comme la copie ({differents} pixels differents sur {surlignes})");
+            }
+        }
+    }
+
+    /// Banc : changer de choix sur une piece de 1,5 million de triangles
+    /// (le bras du robot de Bool3D) ; `render` mesure, a part l'image elle-meme.
+    /// `cargo crust test --release --features "view3d testing" banc_surbrillance -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn banc_surbrillance_par_identifiants() {
+        let cote = 866u32;
+        let mut m = MeshData::default();
+        for y in 0..=cote {
+            for x in 0..=cote {
+                let (u, w) = (x as f32 / cote as f32, y as f32 / cote as f32);
+                m.positions.push([u * 10.0, w * 10.0, (u * 7.0).sin() * (w * 5.0).cos()]);
+            }
+        }
+        for y in 0..cote {
+            for x in 0..cote {
+                let a = y * (cote + 1) + x;
+                m.indices.extend([a, a + 1, a + cote + 2, a, a + cote + 2, a + cote + 1]);
+            }
+        }
+        let n = m.indices.len() / 3;
+        let mut v = View3d::new();
+        let t = v.add_mesh(m);
+        v.set_triangle_ids(t, Some((0..n as u32).map(|t| t / 8).collect()));
+        v.set_view(StdView::Iso);
+        let mesurer = |v: &View3d| {
+            let debut = std::time::Instant::now();
+            v.render(64, 64, None).unwrap();
+            debut.elapsed().as_secs_f64() * 1e3
+        };
+        mesurer(&v);
+        let fond = (0..3).map(|_| mesurer(&v)).fold(f64::MAX, f64::min);
+        let tout: Vec<u32> = (0..n as u32 / 8).collect();
+        for (nom, ids) in [("tout", tout.clone()), ("moitie", tout[..tout.len() / 2].to_vec()), ("tout encore", tout.clone())] {
+            v.set_id_highlight(Some(IdHighlight { meshes: vec![t], ids, ..Default::default() }));
+            let premier = mesurer(&v);
+            eprintln!("{n} triangles, choix {nom} : {:.1} ms de plus que l'image seule ({fond:.1} ms)", premier - fond);
+        }
+    }
+
     fn tube() -> MeshData {
         let n = 48;
         let mut positions = vec![];

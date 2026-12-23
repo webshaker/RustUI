@@ -17,7 +17,7 @@
 #[cfg(feature = "view3d")]
 use std::collections::HashMap;
 #[cfg(feature = "view3d")]
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(feature = "view3d")]
 use glam::{Mat3, Mat4, Vec3};
@@ -30,6 +30,8 @@ use wgpu::util::DeviceExt;
 use super::{AxesStyle, Camera, Geometrie, Image, Maillage, MarkerShape, MeshId, OverlayLine, OverlayStyle, Style, View3d};
 #[cfg(feature = "view3d")]
 import { surveiller } from "./perte.rsc";
+#[cfg(feature = "view3d")]
+import { aretes_choisies, voisinages, Genre, Voisinage } from "./surbrillance.rsc";
 
 /// Format de la profondeur (une extension y accorde son pipeline). Z inverse :
 /// 1 tout pres, 0 au loin ; comparer avec `GreaterEqual`.
@@ -253,6 +255,37 @@ struct MaillageGpu {
     /// plus `LIMITE`), dans les sommets du morceau.
     fil: Option<Vec<Vec<(wgpu::Buffer, u32)>>>,
     vu: u64,
+    /// La surbrillance par identifiants (`set_id_highlight`), si elle le touche.
+    surlignes: Option<Surlignes>,
+}
+
+/// Les triangles surlignes d'un maillage (`set_id_highlight`) : leurs coins
+/// par morceau (dans les sommets du morceau), puis, une fois les voisinages
+/// prets, les aretes et le fil de fer de la partie choisie.
+#[cfg(feature = "view3d")]
+struct Surlignes {
+    /// (version de la surbrillance, du maillage, de ses identifiants).
+    cle: (u64, u64, u64),
+    faces: Vec<Option<(wgpu::Buffer, u32)>>,
+    aretes: Option<Aretes>,
+    /// `Some(None)` : calcule, vide.
+    fil: Option<Option<(wgpu::Buffer, u32)>>,
+}
+
+/// Les aretes d'un maillage et leurs faces (`voisinages`), partagees.
+#[cfg(feature = "view3d")]
+type Voisins = Arc<Vec<Voisinage>>;
+
+/// Les aretes que dessine un `Appel::Aretes`.
+#[cfg(feature = "view3d")]
+#[derive(Clone, Copy, PartialEq)]
+enum ListeAretes {
+    /// Celles du maillage.
+    Maillage,
+    /// Celles de sa partie surlignee.
+    Surlignes,
+    /// Le fil de fer de sa partie surlignee.
+    FilSurligne,
 }
 
 #[cfg(feature = "view3d")]
@@ -261,10 +294,12 @@ enum Appel {
     /// `croquis` : avec le pipeline des faces du croquis (deux cibles) ;
     /// `profondeur` : la profondeur seule (rendu : l'image vient du traceur) ;
     /// `ombree` : avec les ombres portees (rendu Ombree).
-    Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, croquis: bool, profondeur: bool, ombree: bool, instance: u32 },
+    /// `surlignes` : les triangles surlignes du morceau (`set_id_highlight`),
+    /// a la place de ses opaques ou translucides.
+    Faces { maillage: (u64, MeshId), morceau: usize, translucides: bool, passe_translucide: bool, croquis: bool, profondeur: bool, ombree: bool, instance: u32, surlignes: bool },
     /// Le sol qui recoit les ombres (rendu Ombree).
     Sol,
-    Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32 },
+    Aretes { maillage: (u64, MeshId), sommets: u32, instance: u32, liste: ListeAretes },
     /// Le fil de fer du morceau `morceau`.
     Fil { maillage: (u64, MeshId), morceau: usize, instance: u32 },
     Traits { premier: u32, sommets: u32, instance: u32 },
@@ -340,6 +375,10 @@ pub(crate) class Gpu {
     atelier_aretes: super::Atelier<(u64, MeshId), (Vec<SommetTrait>, u32)>,
     /// Les segments du fil de fer, par morceau.
     atelier_fils: super::Atelier<(u64, MeshId), Vec<Vec<u32>>>,
+    /// Les aretes et leurs faces, pour la surbrillance par identifiants
+    /// (calculees au premier besoin, gardees tant que la geometrie ne change pas).
+    atelier_voisins: super::Atelier<(u64, MeshId), Voisins>,
+    voisins: HashMap<(u64, MeshId), (u64, Voisins)>,
     /// Le GPU du rendu hors fenetre (son accumulation ne s'affiche pas).
     hors_ecran: bool,
     /// Les triangles dessines par la derniere `passe` (ombres comprises),
@@ -689,6 +728,8 @@ pub(crate) class Gpu {
             atelier_faces: super::Atelier::new(),
             atelier_aretes: super::Atelier::new(),
             atelier_fils: super::Atelier::new(),
+            atelier_voisins: super::Atelier::new(),
+            voisins: HashMap::new(),
             hors_ecran: false,
             triangles: Default::default(),
             srgb: format.is_srgb(),
@@ -931,12 +972,14 @@ pub(crate) class Gpu {
         self.atelier_faces.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
         self.atelier_aretes.oublier(|k| k.0 != vue.id || vue.maillages.contains_key(&k.1));
         self.atelier_fils.oublier(|k| k.0 != vue.id || (fil && vue.maillages.contains_key(&k.1)));
+        self.surligner(device, vue, ici, fil);
 
         let de_la_vue = |k: &(u64, MeshId)| k.0 == vue.id;
         let en_cours = attente
             + self.atelier_faces.en_cours(de_la_vue)
             + self.atelier_aretes.en_cours(de_la_vue)
             + self.atelier_fils.en_cours(de_la_vue)
+            + self.atelier_voisins.en_cours(de_la_vue)
             + self.traceur.as_ref().map_or(0, |t| t.en_preparation(vue.id))
             + self.pont.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.en_preparation(vue.id));
         // Hors fenetre (tout est fait sur place), rien a publier : le compteur
@@ -952,6 +995,9 @@ pub(crate) class Gpu {
         let mut instances: Vec<InstanceGpu> = vec![];
         let (mut opaques, mut traits, mut translucides): (Vec<Appel>, Vec<Appel>, Vec<(f32, Appel)>) = (vec![], vec![], vec![]);
         let mut fantomes: Vec<Appel> = vec![];
+        // Les aretes surlignees (`set_id_highlight`) : apres celles des pieces,
+        // comme celles d'une copie ajoutee apres elles.
+        let mut traits_surlignes: Vec<Appel> = vec![];
         // Fil de fer : la profondeur des faces qui cachent, avant tout trait.
         let mut caches: Vec<Appel> = vec![];
         for (id, m) in &vue.maillages {
@@ -979,6 +1025,67 @@ pub(crate) class Gpu {
             let aretes = instances.len() as u32;
             instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: teinte_aretes, params: [hors_coupe, surbrillance, 1.0, 0.0] });
 
+            // La surbrillance par identifiants : la partie choisie, dessinee
+            // comme une copie de ses triangles avec l'aspect de la surbrillance
+            // (a la place de la piece : sa matrice, sa coupe), juste apres elle.
+            if let (Some(s), Some(sl)) = (vue.surbrillance_ids.as_deref(), g.surlignes.as_ref()) {
+                let opacite_s = match s.style {
+                    Style::Ghost(a) => a.clamp(0.0, 1.0),
+                    _ => 1.0,
+                };
+                let surb = if s.surbrillance { 1.0 } else { 0.0 };
+                let faces_s = instances.len() as u32;
+                instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: s.couleur, params: [hors_coupe, surb, opacite_s, 0.0] });
+                let aretes_s = instances.len() as u32;
+                let teinte = if s.style == Style::Wire { s.couleur } else { [0.1, 0.1, 0.12, s.couleur[3] * opacite_s] };
+                instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte, params: [hors_coupe, surb, 1.0, 0.0] });
+                let tout_translucide = matches!(s.style, Style::Ghost(_)) || s.couleur[3] < 0.999;
+                let loin = (modele.transform_point3((m.geometrie.min + m.geometrie.max) * 0.5) - oeil).length() * (1.0 - 1e-6);
+                let morceaux = || sl.faces.iter().enumerate().filter(|(_, f)| f.is_some()).map(|(n, _)| n);
+                let faces_s_appel = |n: usize, passe_translucide: bool, croquis: bool, ombree: bool| Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide, croquis, profondeur: false, ombree, instance: faces_s, surlignes: true };
+                if fil {
+                    if s.style == Style::Solid && !tout_translucide {
+                        for n in morceaux() {
+                            caches.push(Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: false, croquis: false, profondeur: true, ombree: false, instance: faces_s, surlignes: true });
+                        }
+                    }
+                    if opacite_s * s.couleur[3] > 1e-3
+                        && let Some(Some((_, n))) = &sl.fil
+                    {
+                        let instance = instances.len() as u32;
+                        instances.push(InstanceGpu { modele: modele.to_cols_array_2d(), normale, teinte: s.couleur, params: [hors_coupe, surb, opacite_s, 0.0] });
+                        let appel = Appel::Aretes { maillage: k, sommets: *n, instance, liste: ListeAretes::FilSurligne };
+                        if opacite_s * s.couleur[3] < 0.999 {
+                            translucides.push((loin, appel));
+                        } else {
+                            opaques.push(appel);
+                        }
+                    }
+                } else {
+                    if s.style != Style::Wire {
+                        for n in morceaux() {
+                            if croquis && tout_translucide {
+                                if opacite_s * s.couleur[3] > 1e-3 {
+                                    fantomes.push(faces_s_appel(n, true, true, false));
+                                }
+                            } else if tout_translucide {
+                                translucides.push((loin, faces_s_appel(n, true, false, false)));
+                            } else {
+                                // Pleine, meme en rendu (le traceur ne la trace pas).
+                                opaques.push(faces_s_appel(n, false, croquis, ombree));
+                            }
+                        }
+                    }
+                    if let Some(a) = &sl.aretes {
+                        let vives = s.aretes && !(croquis || rendu && s.style == Style::Solid && s.couleur[3] >= 0.999);
+                        let sommets = if s.style == Style::Wire { a.toutes } else if vives { a.vives } else { 0 };
+                        if sommets > 0 {
+                            traits_surlignes.push(Appel::Aretes { maillage: k, sommets, instance: aretes_s, liste: ListeAretes::Surlignes });
+                        }
+                    }
+                }
+            }
+
             if fil {
                 // Le fil de fer : les cotes des triangles, dans la couleur de la
                 // piece ; un fantome attenue par son opacite (sans le verre).
@@ -991,7 +1098,7 @@ pub(crate) class Gpu {
                 // Shaded) ; les cotes derriere elles ne passent pas.
                 if i.style == Style::Solid && i.color[3] >= 0.999 && verre == 0.0 {
                     for (n, _) in g.morceaux.iter().enumerate().filter(|(_, mc)| mc.opaques.is_some()) {
-                        caches.push(Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: false, croquis: false, profondeur: true, ombree: false, instance: faces });
+                        caches.push(Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: false, croquis: false, profondeur: true, ombree: false, instance: faces, surlignes: false });
                     }
                 }
                 if opacite_fil * i.color[3] > 1e-3 {
@@ -1020,14 +1127,14 @@ pub(crate) class Gpu {
                     for (n, mc) in g.morceaux.iter().enumerate() {
                         for (translucides, la) in [(false, &mc.opaques), (true, &mc.translucides)] {
                             if la.is_some() {
-                                fantomes.push(Appel::Faces { maillage: k, morceau: n, translucides, passe_translucide: true, croquis: true, profondeur: false, ombree: false, instance: faces });
+                                fantomes.push(Appel::Faces { maillage: k, morceau: n, translucides, passe_translucide: true, croquis: true, profondeur: false, ombree: false, instance: faces, surlignes: false });
                             }
                         }
                     }
                 }
                 for (n, mc) in g.morceaux.iter().enumerate().filter(|_| !(croquis && tout_translucide)) {
                     if mc.opaques.is_some() {
-                        let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, croquis: croquis && !tout_translucide, profondeur: rendu && !tout_translucide, ombree: ombree && !tout_translucide, instance: faces };
+                        let appel = Appel::Faces { maillage: k, morceau: n, translucides: false, passe_translucide: tout_translucide, croquis: croquis && !tout_translucide, profondeur: rendu && !tout_translucide, ombree: ombree && !tout_translucide, instance: faces, surlignes: false };
                         if tout_translucide {
                             translucides.push((loin, appel));
                         } else {
@@ -1035,7 +1142,7 @@ pub(crate) class Gpu {
                         }
                     }
                     if mc.translucides.is_some() {
-                        translucides.push((loin, Appel::Faces { maillage: k, morceau: n, translucides: true, passe_translucide: true, croquis: false, profondeur: false, ombree: false, instance: faces }));
+                        translucides.push((loin, Appel::Faces { maillage: k, morceau: n, translucides: true, passe_translucide: true, croquis: false, profondeur: false, ombree: false, instance: faces, surlignes: false }));
                     }
                 }
             }
@@ -1046,10 +1153,11 @@ pub(crate) class Gpu {
                 let aretes_vives = i.edges && !(croquis || rendu && i.style == Style::Solid && i.color[3] >= 0.999);
                 let sommets = if i.style == Style::Wire { a.toutes } else if aretes_vives { a.vives } else { 0 };
                 if sommets > 0 {
-                    traits.push(Appel::Aretes { maillage: k, sommets, instance: aretes });
+                    traits.push(Appel::Aretes { maillage: k, sommets, instance: aretes, liste: ListeAretes::Maillage });
                 }
             }
         }
+        traits.extend(traits_surlignes);
         let (centre, rayon) = vue.sphere();
         let vue_proj = camera.projection(aspect, centre, rayon) * camera.vue();
         let mut lignes: Vec<SommetTrait> = vue
@@ -1505,12 +1613,110 @@ pub(crate) class Gpu {
                     passe.set_vertex_buffer(0, t.slice(..));
                     passe.draw(*premier..*premier + *sommets, *instance..*instance + 1);
                 }
-                Appel::Aretes { maillage, sommets, instance } => {
-                    let Some(a) = self.maillages.get(maillage).and_then(|g| g.aretes.as_ref()) else { continue };
-                    passe.set_vertex_buffer(0, a.tampon.slice(..));
+                Appel::Aretes { maillage, sommets, instance, liste } => {
+                    let Some(a) = self.tampon_aretes(maillage, *liste) else { continue };
+                    passe.set_vertex_buffer(0, a.slice(..));
                     passe.draw(0..*sommets, *instance..*instance + 1);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Le tampon des aretes d'un `Appel::Aretes`.
+    fn tampon_aretes(&self, maillage: &(u64, MeshId), liste: ListeAretes) -> Option<&wgpu::Buffer> {
+        let g = self.maillages.get(maillage)?;
+        match liste {
+            ListeAretes::Maillage => g.aretes.as_ref().map(|a| &a.tampon),
+            ListeAretes::Surlignes => g.surlignes.as_ref()?.aretes.as_ref().map(|a| &a.tampon),
+            ListeAretes::FilSurligne => g.surlignes.as_ref()?.fil.as_ref()?.as_ref().map(|f| &f.0),
+        }
+    }
+
+    /// La surbrillance par identifiants (`set_id_highlight`) : pour chaque
+    /// maillage concerne (charge, a jour, avec ses identifiants), les coins
+    /// de ses triangles choisis par morceau ; puis, une fois ses voisinages
+    /// prets (hors du fil de l'interface, une fois par geometrie), les aretes
+    /// et le fil de fer de la partie choisie. Rien n'est recalcule tant que
+    /// ni le choix ni le maillage ne changent.
+    fn surligner(&mut self, device: &wgpu::Device, vue: &View3d, ici: bool, fil: bool) {
+        let s = vue.surbrillance_ids.as_ref();
+        // Ceux qui ne sont plus surlignes : plus rien.
+        for (k, g) in self.maillages.iter_mut().filter(|(k, _)| k.0 == vue.id) {
+            if s.is_none_or(|s| !s.maillages.contains(&k.1)) {
+                g.surlignes = None;
+            }
+        }
+        self.voisins.retain(|k, (v, _)| k.0 != vue.id || vue.maillages.get(&k.1).is_some_and(|m| m.version == *v));
+        let Some(s) = s else {
+            self.atelier_voisins.oublier(|k| k.0 != vue.id);
+            return;
+        };
+        self.atelier_voisins.oublier(|k| k.0 != vue.id || s.maillages.contains(&k.1));
+        let veut_aretes = !fil && (s.aretes || s.style == Style::Wire);
+        for id in &s.maillages {
+            let k = (vue.id, *id);
+            let Some(m) = vue.maillages.get(id) else { continue };
+            let Some(ids) = m.ids_triangles.as_deref() else { continue };
+            if m.instance.style == Style::Hidden || s.style == Style::Hidden {
+                continue;
+            }
+            let Some(g) = self.maillages.get_mut(&k) else { continue };
+            if g.version != m.version {
+                continue;
+            }
+            let cle = (s.version, m.version, m.version_ids);
+            if g.surlignes.as_ref().is_none_or(|x| x.cle != cle) {
+                let faces = g
+                    .morceaux
+                    .iter()
+                    .map(|mc| {
+                        let mut coins = vec![];
+                        for t in (mc.t0..mc.t1).filter(|&t| s.ensemble.contient(ids[t])) {
+                            coins.extend_from_slice(&MaillageGpu::coins(&m.geometrie, t, mc.t0, &mc.sources));
+                        }
+                        tampon_indices(device, &coins)
+                    })
+                    .collect();
+                g.surlignes = Some(Surlignes { cle, faces, aretes: None, fil: None });
+            }
+            // Les aretes (hors fil de fer) et le fil de fer : seulement ce qui
+            // se dessine, une fois par choix.
+            let manque = |sl: &Surlignes| (veut_aretes && sl.aretes.is_none()) || (fil && sl.fil.is_none());
+            if !g.surlignes.as_ref().is_some_and(manque) {
+                continue;
+            }
+            // Les voisinages : gardes, ou calcules (une fois par geometrie).
+            let voisins = match self.voisins.get(&k) {
+                Some((v, a)) if *v == m.version => Some(a.clone()),
+                _ => {
+                    let geometrie = m.geometrie.clone();
+                    let pret = self.atelier_voisins.obtenir(k, m.version, ici, move || Arc::new(voisinages(&geometrie, COPLANAIRES)));
+                    if let Some(a) = &pret {
+                        self.voisins.insert(k, (m.version, a.clone()));
+                    }
+                    pret
+                }
+            };
+            let Some(voisins) = voisins else { continue };
+            let Some(g) = self.maillages.get_mut(&k) else { continue };
+            let Some(sl) = g.surlignes.as_mut() else { continue };
+            let choisi = |t: u32| s.ensemble.contient(ids[t as usize]);
+            let sommets = |genre: Genre| {
+                let (aretes, vives) = aretes_choisies(&voisins, choisi, genre);
+                let mut sommets: Vec<SommetTrait> = aretes.iter().map(|&i| SommetTrait { position: m.geometrie.positions[i as usize], couleur: [1.0; 4] }).collect();
+                sommets.truncate(LIMITE / std::mem::size_of::<SommetTrait>() / 2 * 2);
+                (sommets, vives as u32)
+            };
+            if veut_aretes && sl.aretes.is_none() {
+                sl.aretes = Some(Aretes::charger(device, sommets(if s.style == Style::Wire { Genre::Toutes } else { Genre::Vives })));
+            }
+            if fil && sl.fil.is_none() {
+                let (sommets, _) = sommets(Genre::Fil);
+                sl.fil = Some((!sommets.is_empty()).then(|| {
+                    let n = sommets.len() as u32;
+                    (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("view3d fil surligne"), contents: bytemuck::cast_slice(&sommets), usage: wgpu::BufferUsages::VERTEX }), n)
+                }));
             }
         }
     }
@@ -1520,9 +1726,17 @@ pub(crate) class Gpu {
         passe.set_bind_group(0, &c.groupe, &[]);
         for appel in appels {
             match appel {
-                Appel::Faces { maillage, morceau, translucides, passe_translucide, croquis, profondeur, ombree, instance } => {
-                    let Some(mc) = self.maillages.get(maillage).and_then(|g| g.morceaux.get(*morceau)) else { continue };
-                    let Some((indices, n)) = (if *translucides { &mc.translucides } else { &mc.opaques }) else { continue };
+                Appel::Faces { maillage, morceau, translucides, passe_translucide, croquis, profondeur, ombree, instance, surlignes } => {
+                    let Some(g) = self.maillages.get(maillage) else { continue };
+                    let Some(mc) = g.morceaux.get(*morceau) else { continue };
+                    let liste = if *surlignes {
+                        g.surlignes.as_ref().and_then(|s| s.faces.get(*morceau)).and_then(|f| f.as_ref())
+                    } else if *translucides {
+                        mc.translucides.as_ref()
+                    } else {
+                        mc.opaques.as_ref()
+                    };
+                    let Some((indices, n)) = liste else { continue };
                     passe.set_pipeline(if *profondeur {
                         &self.profondeur_seule
                     } else if *croquis && *passe_translucide {
@@ -1565,10 +1779,10 @@ pub(crate) class Gpu {
                         passe.draw_indexed(0..*n, 0, *instance..*instance + 1);
                     }
                 }
-                Appel::Aretes { maillage, sommets, instance } => {
-                    let Some(a) = self.maillages.get(maillage).and_then(|g| g.aretes.as_ref()) else { continue };
+                Appel::Aretes { maillage, sommets, instance, liste } => {
+                    let Some(a) = self.tampon_aretes(maillage, *liste) else { continue };
                     passe.set_pipeline(&self.traits);
-                    passe.set_vertex_buffer(0, a.tampon.slice(..));
+                    passe.set_vertex_buffer(0, a.slice(..));
                     let Some(instances) = instances else { continue };
                     passe.set_vertex_buffer(1, instances.slice(..));
                     passe.draw(0..*sommets, *instance..*instance + 1);
@@ -1792,7 +2006,7 @@ impl MaillageGpu {
                 Morceau { t0: mc.t0, t1: mc.t1, sources: mc.sources, sommets, couleurs, opaques: tampon_indices(device, &mc.opaques), translucides: tampon_indices(device, &mc.translucides) }
             })
             .collect();
-        MaillageGpu { version: cpu.version, version_couleurs: cpu.version_couleurs, morceaux, aretes: None, fil: None, vu: 0 }
+        MaillageGpu { version: cpu.version, version_couleurs: cpu.version_couleurs, morceaux, aretes: None, fil: None, vu: 0, surlignes: None }
     }
 
     /// Nouvelles couleurs : seules les couleurs et les listes de triangles
@@ -1964,23 +2178,28 @@ impl MaillageGpu {
         }
     }
 
+    /// Les coins du triangle `t` dans les sommets du morceau qui commence a `t0`.
+    fn coins(g: &Geometrie, t: usize, t0: usize, sources: &Sources) -> [u32; 3] {
+        match sources {
+            Sources::Identite => [g.indices[3 * t], g.indices[3 * t + 1], g.indices[3 * t + 2]],
+            Sources::Deplie => {
+                let k = (3 * (t - t0)) as u32;
+                [k, k + 1, k + 2]
+            }
+            Sources::Table(_, coins) => {
+                let k = 3 * (t - t0);
+                [coins[k], coins[k + 1], coins[k + 2]]
+            }
+        }
+    }
+
     /// Repartit les triangles du morceau : opaques, ou translucides (un
     /// sommet au moins pas tout a fait opaque).
     fn trier(g: &Geometrie, couleurs: Option<&[[f32; 4]]>, t0: usize, t1: usize, sources: &Sources) -> (Vec<u32>, Vec<u32>) {
         let (mut opaques, mut translucides) = (vec![], vec![]);
         for t in t0..t1 {
             let originaux = &g.indices[3 * t..3 * t + 3];
-            let locaux: [u32; 3] = match sources {
-                Sources::Identite => [originaux[0], originaux[1], originaux[2]],
-                Sources::Deplie => {
-                    let k = (3 * (t - t0)) as u32;
-                    [k, k + 1, k + 2]
-                }
-                Sources::Table(_, coins) => {
-                    let k = 3 * (t - t0);
-                    [coins[k], coins[k + 1], coins[k + 2]]
-                }
-            };
+            let locaux = Self::coins(g, t, t0, sources);
             let translucide = couleurs.is_some_and(|c| originaux.iter().any(|&i| c[i as usize][3] < 0.999));
             if translucide {
                 translucides.extend_from_slice(&locaux);
