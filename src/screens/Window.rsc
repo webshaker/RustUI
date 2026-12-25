@@ -23,7 +23,8 @@ use iced::{Element, Length, Subscription, Task, Theme};
 
 use crate::colors::*;
 import { Action, Actions, MenuBar, Msg, Panel, Payload, enregistrer } from "./Panel.rsc";
-import { Choix, Effet } from "./effects.rsc";
+import { Choix, Effet, SuiteRang } from "./effects.rsc";
+import { attendre_ouverture } from "./ouvrir_avec_liste.rsc";
 import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
 import { Place, Poignees } from "./Poignees.rsc";
 import { ContextMenu } from "./ContextMenu.rsc";
@@ -601,11 +602,13 @@ impl<D: 'static> Moteur<D> {
                     }
                 }
             }
-            Msg::Fichier(id, chemin) => {
-                if let (Some(suite), Some(chemin)) = (self.suites.remove(&id), chemin)
-                    && let Some(f) = suite.downcast_ref::<Box<dyn Fn(&mut D, std::path::PathBuf)>>()
-                {
-                    executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d, chemin));
+            Msg::Fichier(id, chemin, rang) => {
+                if let (Some(suite), Some(chemin)) = (self.suites.remove(&id), chemin) {
+                    if let Some(f) = suite.downcast_ref::<Box<dyn Fn(&mut D, std::path::PathBuf)>>() {
+                        executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d, chemin));
+                    } else if let Some(f) = suite.downcast_ref::<SuiteRang<D>>() {
+                        executer(&self.fenetre.enveloppe, &mut self.doc, |d| f(d, chemin, rang));
+                    }
                 }
             }
             Msg::Timer(k) => {
@@ -675,10 +678,19 @@ impl<D: 'static> Moteur<D> {
                     taches.push(iced::widget::operation::focus(iced::widget::Id::from(nom)));
                 }
                 Effet::Quitter => taches.push(iced::exit()),
-                Effet::Fichier { titre, filtres, choix, dossier, suite } => {
+                Effet::Fichier { titre, filtres, choix, dossier, liste, suite } => {
                     let id = self.prochaine_suite;
                     self.prochaine_suite += 1;
                     self.suites.insert(id, suite);
+                    if let Some(liste) = liste {
+                        // Avec une liste de choix : la fenetre de `ouvrir_avec_liste.rsc`.
+                        let rendu = move |r: Option<(std::path::PathBuf, usize)>| match r {
+                            Some((chemin, rang)) => Msg::Fichier(id, Some(chemin), rang),
+                            None => Msg::Fichier(id, None, 0),
+                        };
+                        taches.push(Task::perform(attendre_ouverture(titre, filtres, dossier, liste), rendu));
+                        continue;
+                    }
                     let mut d = rfd::AsyncFileDialog::new().set_title(&titre);
                     for (nom, ext) in &filtres {
                         d = d.add_filter(nom, ext);
@@ -686,7 +698,7 @@ impl<D: 'static> Moteur<D> {
                     if let Some(dossier) = dossier {
                         d = d.set_directory(dossier);
                     }
-                    let rendu = move |h: Option<rfd::FileHandle>| Msg::Fichier(id, h.map(|h| h.path().to_path_buf()));
+                    let rendu = move |h: Option<rfd::FileHandle>| Msg::Fichier(id, h.map(|h| h.path().to_path_buf()), 0);
                     taches.push(match choix {
                         Choix::Enregistrer(nom) => Task::perform(d.set_file_name(nom).save_file(), rendu),
                         Choix::Ouvrir => Task::perform(d.pick_file(), rendu),

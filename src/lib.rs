@@ -88,7 +88,7 @@ pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, ImageMenu, In
 #[cfg(any(feature = "view3d", feature = "view2d"))]
 pub use screens::Corner;
 pub use screens::{Stage, Timing, TimingKind, View3dTiming};
-pub use screens::{copy_to_clipboard, focus_input, open_file, open_file_in, pick_folder, quit, save_file, show_screen};
+pub use screens::{copy_to_clipboard, focus_input, open_file, open_file_in, open_file_with_choice, pick_folder, quit, save_file, show_screen};
 
 // Discussion avec une IA (option `ia`) : `Panel::add_chat`.
 #[cfg(feature = "ia")]

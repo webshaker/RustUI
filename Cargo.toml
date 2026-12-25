@@ -66,6 +66,13 @@ ureq = { version = "2.12", optional = true, default-features = false, features =
 serde_json = { version = "1", optional = true }
 keyring = { version = "3", optional = true, features = ["windows-native"] }
 
+# Sous Windows, la liste de choix dans la fenetre d'ouverture
+# (rust_ui::open_file_with_choice) : IFileDialogCustomize, que rfd n'offre pas.
+# La meme crate `windows` que wgpu-hal compile deja (0.58), avec les
+# interfaces du Shell en plus.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+
 # Options d iced que seules certaines applications utilisent : elles les
 # demandent a RustUI (`rust_ui = { ..., features = ["canvas"] }`) au lieu de
 # dependre d iced elles-memes.

@@ -49,7 +49,9 @@ pub enum Msg {
     OpenSubmenu(usize),
     CloseMenus,
     Key(iced::keyboard::Key, iced::keyboard::Modifiers),
-    Fichier(u64, Option<std::path::PathBuf>),
+    /// Le fichier choisi pour la suite `u64` (rien si annule), et le rang
+    /// choisi dans la liste de la fenetre (`open_file_with_choice`, sinon 0).
+    Fichier(u64, Option<std::path::PathBuf>, usize),
     Timer(usize),
     /// Relever les sondes (`Action::Sonde`).
     #[cfg(feature = "ia")]
