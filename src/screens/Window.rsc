@@ -25,6 +25,11 @@ use crate::colors::*;
 import { Action, Actions, MenuBar, Msg, Panel, Payload, enregistrer } from "./Panel.rsc";
 import { Choix, Effet, SuiteRang } from "./effects.rsc";
 import { attendre_ouverture } from "./ouvrir_avec_liste.rsc";
+import { Agir, commencer_description, decrire_panneau, finir_description, noeud, premier_texte, renumeroter } from "./decrire.rsc";
+import { UiKind } from "./UiKind.rsc";
+import { UiNode } from "./UiNode.rsc";
+import { UiAction, UiRequest } from "./UiRequest.rsc";
+import { UiReply } from "./UiReply.rsc";
 import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
 import { Place, Poignees } from "./Poignees.rsc";
 import { ContextMenu } from "./ContextMenu.rsc";
@@ -194,6 +199,8 @@ type Minuteries<D> = Vec<(u64, Condition<D>, Box<dyn Fn(&mut D)>)>;
 type Passerelle<D> = Box<dyn Fn(&mut D, Payload) -> Task<Msg>>;
 type AbonnementsAnciens<D> = Box<dyn Fn(&D) -> Subscription<Msg>>;
 type EcranSelon<D> = Box<dyn Fn(&D) -> &'static str>;
+/// `add_automation` : la demande en attente, et ou ranger la reponse.
+type Automatisation<D> = (Rc<dyn Fn(&mut D) -> Option<UiRequest>>, Rc<dyn Fn(&mut D, UiReply)>);
 
 /// La fenetre : ses ecrans, ses raccourcis, son titre.
 pub class Window<D> {
@@ -220,11 +227,12 @@ pub class Window<D> {
     pub(crate) icone: Option<iced::window::Icon>,
     /// Recoit les rapports de temps (`on_timing`).
     pub(crate) sur_chrono: Option<RappelChrono>,
+    pub(crate) automatisation: Option<Automatisation<D>>,
 
     pub fn new(title: impl Into<String>, width: f32, height: f32) -> Self {
         Self {
             titre: title.into(), titre_selon: None, largeur: width, hauteur: height, ecrans: vec![], affiche: 0, ecran_selon: None, raccourcis: vec![],
-            modales: vec![], contextes: vec![], minuteries: vec![], sur_fermeture: None, sur_taille: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None, sur_chrono: None,
+            modales: vec![], contextes: vec![], minuteries: vec![], sur_fermeture: None, sur_taille: None, passerelle: None, abonnements_anciens: None, premiere_tache: None, enveloppe: None, icone: None, sur_chrono: None, automatisation: None,
         }
     }
 
@@ -257,6 +265,29 @@ pub class Window<D> {
     /// ferme avec `rust_ui::quit()` (par exemple apres confirmation).
     pub fn on_close(&mut self, action: impl Fn(&mut D) + 'static) {
         self.sur_fermeture = Some(Box::new(action));
+    }
+
+    /// Lire l'interface et agir dessus depuis le code de l'application
+    /// (pilotage, tests, accessibilite). Apres chaque mise a jour, RustUI
+    /// appelle `poll` ; tant qu'il rend une demande, RustUI la traite et
+    /// passe la reponse a `reply`.
+    ///
+    /// - `UiRequest::Describe` : l'arbre de ce qui est affiche
+    ///   (`UiReply::Tree`) : la fenetre, la barre de menus, l'ecran (barre
+    ///   d'outils, panneaux, barre d'etat), puis les modales ouvertes, la
+    ///   plus haute d'abord. Chaque element a un identifiant (`UiNode::id`).
+    /// - `UiRequest::Act { id, action }` : clique, coche ou saisit, comme
+    ///   l'utilisateur, par `around_actions`. Refuse un element grise
+    ///   (`Disabled`) ou sous une modale (`Covered`).
+    ///
+    /// ```ignore
+    /// w.add_automation(|d: &mut Doc| d.demande_ui.take(), |d, r| d.reponse_ui = Some(r));
+    /// // Puis, dans une minuterie : d.demande_ui = Some(UiRequest::Describe), et a la reponse :
+    /// // let id = arbre.buttons_named("Preparer")[0].id;
+    /// // d.demande_ui = Some(UiRequest::Act { id, action: UiAction::Click });
+    /// ```
+    pub fn add_automation(&mut self, poll: impl Fn(&mut D) -> Option<UiRequest> + 'static, reply: impl Fn(&mut D, UiReply) + 'static) {
+        self.automatisation = Some((Rc::new(poll), Rc::new(reply)));
     }
 
     /// `action` recoit la taille de la fenetre (pixels logiques : celle de
@@ -429,6 +460,12 @@ fn executer<D>(enveloppe: &Option<Enveloppe<D>>, doc: &mut D, action: impl FnOnc
     }
 }
 
+/// Marque un element et tout ce qu'il contient comme recouvert par une modale.
+fn recouvrir(n: &mut UiNode) {
+    n.covered = true;
+    n.children.iter_mut().for_each(recouvrir);
+}
+
 /// Ce qui tourne : la description de la fenetre, les donnees, l'etat de l'interface.
 pub(crate) struct Moteur<D> {
     pub(crate) fenetre: Window<D>,
@@ -512,6 +549,8 @@ impl<D: 'static> Moteur<D> {
     pub(crate) fn mise_a_jour(&mut self, m: Msg) -> Task<Msg> {
         let chrono = chrono_actif().then(|| (std::time::Instant::now(), cause(&m)));
         let tache = self.traiter(m);
+        // Les demandes de l'application sur l'interface (`add_automation`).
+        let tache = Task::batch([tache, self.automatiser()]);
         // Un menu contextuel qui vient de s'ouvrir retient la souris.
         self.contextes();
         // Ce que les actions ont demande en plus (fichier, ecran, quitter...).
@@ -527,6 +566,136 @@ impl<D: 'static> Moteur<D> {
             chrono_action(debut, rang, cause);
         }
         taches
+    }
+
+    /// Traite les demandes de `add_automation`, tant que `poll` en rend
+    /// (16 au plus par mise a jour).
+    fn automatiser(&mut self) -> Task<Msg> {
+        let Some((poll, reply)) = self.fenetre.automatisation.clone() else { return Task::none() };
+        let mut taches = vec![];
+        for _ in 0..16 {
+            let Some(demande) = poll(&mut self.doc) else { break };
+            let (reponse, tache) = self.repondre(demande);
+            taches.push(tache);
+            reply(&mut self.doc, reponse);
+        }
+        Task::batch(taches)
+    }
+
+    /// Decrit l'interface, et fait l'action demandee sur l'element trouve.
+    /// La description remplit les panneaux comme un affichage : leurs
+    /// actions vont dans un registre a part, rendu ensuite a l'affichage en
+    /// cours (dont les widgets designent les leurs par leur rang).
+    fn repondre(&mut self, demande: UiRequest) -> (UiReply, Task<Msg>) {
+        let affichees = self.actions.take();
+        let decoupages = self.decoupages.take();
+        commencer_description();
+        let mut arbre = self.decrire();
+        let agir = finir_description();
+        let agir = renumeroter(&mut arbre, agir);
+        let reponse = match demande {
+            UiRequest::Describe => (UiReply::Tree(arbre), Task::none()),
+            UiRequest::Act { id, action } => match (arbre.get(id), agir.get(id)) {
+                (None, _) | (_, None) => (UiReply::NotFound, Task::none()),
+                (Some(n), _) if n.covered => (UiReply::Covered, Task::none()),
+                (Some(n), _) if !n.enabled => (UiReply::Disabled, Task::none()),
+                (Some(_), Some(a)) => match (a.clone(), action) {
+                    (Some(Agir::Clic(m)), UiAction::Click) => (UiReply::Done, self.traiter(m)),
+                    (Some(Agir::Coche(i)), UiAction::Check(v)) => (UiReply::Done, self.traiter(Msg::Toggle(i, v))),
+                    // Une case se clique aussi : elle change d'etat.
+                    (Some(Agir::Coche(i)), UiAction::Click) => {
+                        let coche = arbre.get(id).is_some_and(|n| n.selected);
+                        (UiReply::Done, self.traiter(Msg::Toggle(i, !coche)))
+                    }
+                    (Some(Agir::Texte(i)), UiAction::SetText(t)) => (UiReply::Done, self.traiter(Msg::Text(i, t))),
+                    _ => (UiReply::WrongAction, Task::none()),
+                },
+            },
+        };
+        *self.actions.borrow_mut() = affichees;
+        *self.decoupages.borrow_mut() = decoupages;
+        reponse
+    }
+
+    /// L'arbre de ce qui est affiche (pendant une description : voir `decrire.rsc`).
+    fn decrire(&self) -> UiNode {
+        let mut fenetre = noeud(UiKind::Window, self.titre(), None);
+        let (id, ecran) = &self.fenetre.ecrans[self.ecran()];
+        let (id, ecran): (&str, _) = (id, ecran.borrow());
+        let modales: Vec<usize> = (0..self.fenetre.modales.len()).filter(|&k| (self.fenetre.modales[k].0)(&self.doc)).collect();
+        let recouvert = !modales.is_empty();
+        if let Some(f) = &ecran.menu {
+            let mut barre = MenuBar::new(&self.actions);
+            f(id, &mut barre, &self.doc);
+            let mut n = noeud(UiKind::MenuBar, "", None);
+            fn entree(e: &crate::MenuItem<Msg>) -> UiNode {
+                let mut n = noeud(UiKind::MenuItem, e.label.to_string(), e.message.clone().map(Agir::Clic));
+                n.enabled = e.message.is_some() || !e.children.is_empty();
+                n.children = e.children.iter().map(entree).collect();
+                n
+            }
+            for m in &barre.menus {
+                let mut menu = noeud(UiKind::Menu, m.label.to_string(), None);
+                menu.children = m.items.iter().map(entree).collect();
+                n.children.push(menu);
+            }
+            for b in &barre.buttons {
+                let mut bouton = noeud(UiKind::Button, b.tooltip.as_deref().map(str::to_string).unwrap_or_else(|| format!("{:?}", b.icon)), b.message.clone().map(Agir::Clic));
+                bouton.enabled = b.message.is_some();
+                bouton.selected = b.active;
+                bouton.tooltip = b.tooltip.as_deref().map(str::to_string);
+                n.children.push(bouton);
+            }
+            fenetre.children.push(n);
+        }
+        let mut page = noeud(UiKind::Screen, id, None);
+        if let Some(f) = &ecran.toolbar {
+            let mut p = Panel::new(&self.actions, true);
+            f(id, &mut p, &self.doc);
+            page.children.push(decrire_panneau(&p, UiKind::Toolbar, ""));
+        }
+        page.children.extend(ecran.content.iter().filter_map(|n| self.decrire_place(n, id)));
+        if let Some(f) = &ecran.statusbar {
+            let mut p = Panel::new(&self.actions, true);
+            f(id, &mut p, &self.doc);
+            page.children.push(decrire_panneau(&p, UiKind::StatusBar, ""));
+        }
+        fenetre.children.push(page);
+        if recouvert {
+            for n in fenetre.children.iter_mut() {
+                recouvrir(n);
+            }
+        }
+        // Les modales, la plus haute (la derniere dessinee) d'abord.
+        for (rang, &k) in modales.iter().rev().enumerate() {
+            let mut p = Panel::new(&self.actions, false);
+            (self.fenetre.modales[k].1)(id, &mut p, &self.doc);
+            let mut m = decrire_panneau(&p, UiKind::Modal, "");
+            m.label = premier_texte(&m);
+            m.value = Some(k.to_string());
+            if rang > 0 {
+                recouvrir(&mut m);
+            }
+            fenetre.children.push(m);
+        }
+        fenetre
+    }
+
+    /// Une place de l'ecran, comme `place` : un panneau, ou un decoupage.
+    fn decrire_place(&self, n: &Node<D>, id: &str) -> Option<UiNode> {
+        match n {
+            Node::Panel(f) => {
+                let mut p = Panel::new(&self.actions, false);
+                f(id, &mut p, &self.doc);
+                (!p.cache).then(|| decrire_panneau(&p, UiKind::Panel, ""))
+            }
+            Node::Split(rc) => {
+                let s = rc.borrow();
+                let mut n = noeud(UiKind::Split, "", None);
+                n.children = s.children.iter().filter_map(|e| self.decrire_place(e, id)).collect();
+                Some(n)
+            }
+        }
     }
 
     fn traiter(&mut self, m: Msg) -> Task<Msg> {
@@ -1974,5 +2143,152 @@ mod tests {
             assert!(t.frames >= 1 && !t.update.is_zero() && !t.view.is_zero() && !t.layout.is_zero() && !t.draw.is_zero(), "{t:?}");
             assert!(t.latency.is_some());
         }
+    }
+
+    /// `add_automation` : decrire l'interface, puis cliquer, cocher, saisir
+    /// par identifiant, comme l'utilisateur (par `around_actions`).
+    #[derive(Default)]
+    struct DocAuto {
+        demandes: Vec<UiRequest>,
+        reponses: Vec<UiReply>,
+        export: bool,
+        confirmer: bool,
+        prepare: u32,
+        nom: String,
+        fin: bool,
+        onglet: usize,
+        actions: u32,
+    }
+
+    fn moteur_auto() -> Moteur<DocAuto> {
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        let e = w.add_screen("atelier");
+        e.add_menu(|_, m: &mut MenuBar<DocAuto>, _| {
+            m.menu("Fichier").item("Exporter pour impression", |d: &mut DocAuto| d.export = true).item_if("Fermer", false, |_| {});
+        });
+        e.add_panel(|_, p: &mut Panel<DocAuto>, d| {
+            p.add_title("Atelier");
+            p.add_line("Pieces", "3");
+            p.add_tabs(crate::TabsPosition::Top, &["Reglages", "Journal"], d.onglet, |d: &mut DocAuto, k| d.onglet = k, |p, k| {
+                if k == 0 {
+                    p.add_input("Nom", &d.nom, |d: &mut DocAuto, t| d.nom = t);
+                    p.add_checkbox("Finition", d.fin, |d: &mut DocAuto, v| d.fin = v);
+                }
+            });
+        });
+        w.add_modal(|d: &DocAuto| d.export, 400.0, |_, p: &mut Panel<DocAuto>, d| {
+            p.add_title("Exporter pour impression");
+            p.add_row(|r| {
+                r.add_button("Annuler", |d: &mut DocAuto| d.export = false);
+                r.add_button_if("Preparer...", !d.nom.is_empty(), |d: &mut DocAuto| d.prepare += 1).primary();
+            });
+        });
+        w.add_modal(|d: &DocAuto| d.confirmer, 300.0, |_, p: &mut Panel<DocAuto>, _| {
+            p.add_title("Confirmer");
+            p.add_button("OK", |d: &mut DocAuto| d.confirmer = false);
+        });
+        w.around_actions(|d: &mut DocAuto, action| {
+            d.actions += 1;
+            action(d);
+        });
+        w.add_automation(|d: &mut DocAuto| (!d.demandes.is_empty()).then(|| d.demandes.remove(0)), |d, r| d.reponses.push(r));
+        Moteur::new(w, DocAuto::default())
+    }
+
+    /// Demande `r` au moteur (apres un affichage, comme pour de vrai).
+    fn demander_ui(m: &mut Moteur<DocAuto>, r: UiRequest) -> UiReply {
+        let _ = m.vue();
+        m.doc.demandes.push(r);
+        let _ = m.mise_a_jour(Msg::Rien);
+        m.doc.reponses.pop().expect("une reponse")
+    }
+
+    fn arbre(m: &mut Moteur<DocAuto>) -> UiNode {
+        match demander_ui(m, UiRequest::Describe) {
+            UiReply::Tree(a) => a,
+            r => panic!("pas un arbre : {r:?}"),
+        }
+    }
+
+    fn agir(m: &mut Moteur<DocAuto>, id: usize, action: UiAction) -> UiReply {
+        demander_ui(m, UiRequest::Act { id, action })
+    }
+
+    #[test]
+    fn automatisation_decrit_et_agit() {
+        let mut m = moteur_auto();
+        let a = arbre(&mut m);
+        let texte = a.to_text();
+        for attendu in ["fenetre « Essai »", "menu « Fichier »", "entree « Fermer » grise", "ecran « atelier »", "texte « Atelier »", "ligne « Pieces » = « 3 »", "onglet « Reglages » choisi", "champ « Nom » = «  »", "case « Finition »"] {
+            assert!(texte.contains(attendu), "« {attendu} » manque :\n{texte}");
+        }
+        assert!(!texte.contains("modale"), "pas de modale ouverte :\n{texte}");
+        // Le meme arbre d'une fois a l'autre.
+        assert_eq!(arbre(&mut m), a);
+        // Numerote dans l'ordre de lecture, le contenu de l'onglet compris.
+        let ids: Vec<usize> = a.find_all(&|_| true).iter().map(|n| n.id).collect();
+        assert_eq!(ids, (0..ids.len()).collect::<Vec<_>>());
+
+        // Saisir, cocher, ouvrir la modale par le menu.
+        let id = |a: &UiNode, k: UiKind, l: &str| a.find(&|n| n.kind == k && n.label == l).unwrap_or_else(|| panic!("{l}")).id;
+        assert_eq!(agir(&mut m, id(&a, UiKind::Input, "Nom"), UiAction::SetText("robot".into())), UiReply::Done);
+        assert_eq!(agir(&mut m, id(&a, UiKind::CheckBox, "Finition"), UiAction::Check(true)), UiReply::Done);
+        assert_eq!(agir(&mut m, id(&a, UiKind::CheckBox, "Finition"), UiAction::SetText("x".into())), UiReply::WrongAction);
+        assert_eq!(agir(&mut m, id(&a, UiKind::MenuItem, "Fermer"), UiAction::Click), UiReply::Disabled);
+        assert_eq!(agir(&mut m, id(&a, UiKind::MenuItem, "Exporter pour impression"), UiAction::Click), UiReply::Done);
+        assert_eq!((m.doc.nom.as_str(), m.doc.fin, m.doc.export, m.doc.actions), ("robot", true, true, 3), "trois actions par around_actions");
+
+        // La modale : son bouton principal, actif puisque le nom est saisi ;
+        // l'ecran dessous est recouvert.
+        let a = arbre(&mut m);
+        let modale = a.find(&|n| n.kind == UiKind::Modal).expect("la modale");
+        assert_eq!((modale.label.as_str(), modale.value.as_deref(), modale.covered), ("Exporter pour impression", Some("0"), false));
+        let preparer = a.buttons_named("preparer");
+        assert_eq!(preparer.len(), 1);
+        assert!(preparer[0].primary && preparer[0].enabled);
+        assert_eq!(agir(&mut m, id(&a, UiKind::Input, "Nom"), UiAction::SetText("x".into())), UiReply::Covered);
+        assert_eq!(agir(&mut m, preparer[0].id, UiAction::Click), UiReply::Done);
+        assert_eq!(m.doc.prepare, 1);
+
+        // Deux modales : la plus haute d'abord, l'autre recouverte.
+        m.doc.confirmer = true;
+        let a = arbre(&mut m);
+        let modales = a.find_all(&|n| n.kind == UiKind::Modal);
+        assert_eq!(modales.iter().map(|n| (n.label.as_str(), n.covered)).collect::<Vec<_>>(), [("Confirmer", false), ("Exporter pour impression", true)]);
+        assert!(a.buttons_named("Preparer...").is_empty(), "recouvert");
+        let ok = a.buttons_named("OK")[0].id;
+        assert_eq!(agir(&mut m, id(&a, UiKind::Button, "Preparer..."), UiAction::Click), UiReply::Covered);
+        assert_eq!(agir(&mut m, ok, UiAction::Click), UiReply::Done);
+        assert!(!m.doc.confirmer);
+
+        // Un bouton grise ; un identifiant inconnu ; l'onglet.
+        m.doc.nom.clear();
+        let a = arbre(&mut m);
+        assert_eq!(agir(&mut m, a.buttons_named("Preparer...")[0].id, UiAction::Click), UiReply::Disabled);
+        assert_eq!(agir(&mut m, 10_000, UiAction::Click), UiReply::NotFound);
+        m.doc.export = false;
+        let a = arbre(&mut m);
+        assert_eq!(agir(&mut m, id(&a, UiKind::Tab, "Journal"), UiAction::Click), UiReply::Done);
+        assert_eq!(m.doc.onglet, 1);
+        assert!(arbre(&mut m).find(&|n| n.kind == UiKind::Input).is_none(), "l'onglet Journal n'a pas de champ");
+    }
+
+    /// Une description ne change pas les actions de l'affichage en cours :
+    /// un vrai clic arrive ensuite avec le rang que son widget connait.
+    #[test]
+    fn automatisation_garde_les_actions_affichees() {
+        let mut w = Window::new("Essai", 800.0, 600.0);
+        w.add_screen("a").add_panel(|_, p: &mut Panel<DocAuto>, _| {
+            p.add_button("plus", |d: &mut DocAuto| d.prepare += 1);
+            p.add_button("moins", |d: &mut DocAuto| d.prepare -= 1);
+        });
+        w.add_automation(|d: &mut DocAuto| (!d.demandes.is_empty()).then(|| d.demandes.remove(0)), |d, r| d.reponses.push(r));
+        let mut m = Moteur::new(w, DocAuto { prepare: 5, ..Default::default() });
+        let _ = m.vue();
+        m.doc.demandes = vec![UiRequest::Describe, UiRequest::Describe];
+        let _ = m.mise_a_jour(Msg::Rien);
+        assert_eq!(m.doc.reponses.len(), 2, "deux demandes en une mise a jour");
+        let _ = m.mise_a_jour(Msg::Action(1));
+        assert_eq!(m.doc.prepare, 4, "« moins », le rang 1 de l'affichage");
     }
 }

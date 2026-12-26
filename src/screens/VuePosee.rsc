@@ -30,6 +30,11 @@ pub(crate) class VuePosee<'a, D> {
         self.coins[corner as usize].get_or_insert_with(nouveau)
     }
 
+    /// Les panneaux poses dans les coins, dans l'ordre de `Corner`.
+    pub(crate) fn coins_poses(&self) -> impl Iterator<Item = &Panel<'a, D>> {
+        self.coins.iter().flatten()
+    }
+
     pub(crate) fn view(self) -> Element<'a, Msg> {
         let mut rang = 0;
         let coins = self.coins.map(|p| {

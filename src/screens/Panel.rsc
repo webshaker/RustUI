@@ -27,6 +27,7 @@ import { Tabs, TabsPosition } from "./Tabs.rsc";
 import { TableColumn } from "./TableColumn.rsc";
 import { Grid, GridClick, MARGE_PANNEAU } from "./Grid.rsc";
 import { nommer_cible } from "./chrono.rsc";
+import { decrire_elements, en_description } from "./decrire.rsc";
 import { ClicGrille } from "./LigneGrille.rsc";
 #[cfg(any(feature = "view3d", feature = "view2d"))]
 import { VuePosee } from "./VuePosee.rsc";
@@ -226,9 +227,23 @@ pub class Panel<'a, D> {
     pub(crate) pose: bool,
     /// Une colonne alignee a droite (un coin droit de la vue).
     pub(crate) a_droite: bool,
+    /// La sorte des widgets du panneau (rang dans `items`, sorte), pour sa
+    /// description (`Window::add_automation`) ; un element sans sorte
+    /// (separateur, espace) n'y figure pas.
+    pub(crate) genres: Vec<(usize, &'static str)>,
 
     pub(crate) fn new(actions: &'a Actions<D>, horizontal: bool) -> Self {
-        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false, mesure: None, pose: false, a_droite: false }
+        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false, mesure: None, pose: false, a_droite: false, genres: vec![] }
+    }
+
+    /// Donne au dernier element sa sorte, pour la description (remplace
+    /// celle que `add_widget` venait de lui donner).
+    fn nommer_dernier(&mut self, genre: &'static str) {
+        let k = self.items.len().saturating_sub(1);
+        match self.genres.last_mut() {
+            Some((i, g)) if *i == k => *g = genre,
+            _ => self.genres.push((k, genre)),
+        }
     }
 
     fn texte(&mut self, t: Text) -> &mut Text {
@@ -346,6 +361,7 @@ pub class Panel<'a, D> {
     /// Un curseur sur `range` ; `on_change` recoit la nouvelle valeur.
     pub fn add_slider(&mut self, range: std::ops::RangeInclusive<f32>, value: f32, on_change: impl Fn(&mut D, f32) + 'static) {
         self.add_widget(iced::widget::slider(range, value, |v| v), on_change);
+        self.nommer_dernier("curseur");
     }
 
     /// Un trait de separation.
@@ -482,7 +498,10 @@ pub class Panel<'a, D> {
         let mut p = Panel::new(self.actions, false);
         fill(&mut p, active);
         let modifies = vec![false; titles.len()];
-        self.items.push(Item::Tabs(Tabs { position, onglets, contenu: p.contenu(true), fermer: None, fermetures: None, modifies }));
+        // Le contenu devient un widget tout de suite : sa description, s'il
+        // en faut une, se fait maintenant.
+        let decrit = if en_description() { decrire_elements(&p) } else { vec![] };
+        self.items.push(Item::Tabs(Tabs { position, onglets, contenu: p.contenu(true), fermer: None, fermetures: None, modifies, decrit }));
         match self.items.last_mut() {
             Some(Item::Tabs(t)) => t,
             _ => unreachable!(),
@@ -529,6 +548,7 @@ pub class Panel<'a, D> {
             })),
         );
         self.items.push(Item::Element(g.view(columns, i)));
+        self.nommer_dernier("grille");
     }
 
     /// Un arbre repliable. `expanded` : les cles des noeuds ouverts ;
@@ -548,6 +568,7 @@ pub class Panel<'a, D> {
             Arbre::Clic(k) => on_click(d, k),
             Arbre::Coche(_) => {}
         });
+        self.nommer_dernier("arbre");
     }
 
     /// Un arbre avec des cases a cocher (`Node::checked`, `Node::check`) :
@@ -598,6 +619,7 @@ pub class Panel<'a, D> {
                 }
             }
         });
+        self.nommer_dernier("arbre a cases");
     }
 
     /// Un widget qui produit ses propres evenements (`E`) : `on_event` les
@@ -613,6 +635,7 @@ pub class Panel<'a, D> {
             })),
         );
         self.items.push(Item::Element(element.into().map(move |e| Msg::Event(i, Payload(Arc::new(e))))));
+        self.nommer_dernier("widget");
     }
 
     /// Une vue 3D (option `view3d`) sur toute la place. `view` : la vue du
@@ -837,6 +860,7 @@ pub class Panel<'a, D> {
         );
         enregistrer(self.actions, Action::Sonde { relever: Box::new(move |d| { lens(d).poll(); }), actif: chat.busy() });
         self.items.push(Item::Element(chat.view_with(boutons, move |m| Msg::Direct(direct, Payload(Arc::new(m))))));
+        self.nommer_dernier("discussion");
     }
 
     /// Un dessin (`canvas::Program`) qui occupe toute la place ; ses
@@ -846,18 +870,21 @@ pub class Panel<'a, D> {
         // Le calque rogne le dessin a sa place (un canvas iced deborde sinon).
         let dessin = crate::layer(iced::widget::canvas(program).width(Length::Fill).height(Length::Fill));
         self.add_widget(dessin, on_event);
+        self.nommer_dernier("dessin");
     }
 
     /// Une courbe, sur `height` pixels de haut.
     #[cfg(feature = "canvas")]
     pub fn add_curve(&mut self, curve: crate::Curve, height: f32) {
         self.items.push(Item::Element(curve.view(height)));
+        self.nommer_dernier("courbe");
     }
 
     /// Passerelle de migration : un element de l'interface a `Message`, dont les
     /// messages vont au gestionnaire declare par `Window::legacy`.
     pub fn add_legacy<M: Send + Sync + 'static>(&mut self, element: impl Into<Element<'a, M>>) {
         self.items.push(Item::Element(element.into().map(|m| Msg::Ancien(Payload(Arc::new(m))))));
+        self.nommer_dernier("ancien");
     }
 
     /// Marge interieure du panneau, en pixels (0 : le contenu touche les bords).

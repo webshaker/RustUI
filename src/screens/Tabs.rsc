@@ -14,6 +14,7 @@ use crate::colors::{TEXT, TEXT_MUTED, TEXT_SECONDARY};
 import { Msg } from "./Panel.rsc";
 import { Button, bulle_style } from "./items.rsc";
 import { OngletsDocuments, Onglet } from "./OngletsDocuments.rsc";
+import { UiNode } from "./UiNode.rsc";
 
 /// Ou se trouve la barre d'onglets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub class Tabs<'a> {
     pub(crate) fermer: Option<ActionParOnglet>,
     pub(crate) fermetures: Option<Vec<Option<Msg>>>,
     pub(crate) modifies: Vec<bool>,
+    /// Le contenu de l'onglet actif, decrit pendant une description (`Window::add_automation`).
+    pub(crate) decrit: Vec<UiNode>,
 
     /// Des onglets de documents, facon navigateur : une croix par onglet ; un
     /// clic sur elle (ou un clic du milieu sur l'onglet) appelle
