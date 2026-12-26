@@ -13,6 +13,8 @@ use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
 import { Msg } from "./Panel.rsc";
 import { chrono_actif, chrono_debut_dessin, chrono_entree, chrono_etape, chrono_fin_dessin } from "./chrono.rsc";
 import { Stage } from "./Timing.rsc";
+import { Arpenteur } from "./Arpenteur.rsc";
+import { evenements_du_clic, prendre_clics, ranger_rects, reperes_actifs } from "./reperes.rsc";
 
 pub(crate) class Pisteur<'a, Theme, Renderer> {
     contenu: Element<'a, Msg, Theme, Renderer>,
@@ -72,6 +74,32 @@ pub(crate) class Pisteur<'a, Theme, Renderer> {
                 self.souris.set(*position);
             }
             chrono_entree(event);
+            // Avec `add_automation`, a chaque image : les rectangles des
+            // elements, puis les clics demandes, joues comme la vraie souris.
+            if reperes_actifs() && matches!(event, Event::Window(iced::window::Event::RedrawRequested(_))) {
+                let mut a = Arpenteur::default();
+                self.contenu.as_widget_mut().operate(&mut tree.children[0], layout, renderer, &mut a);
+                ranger_rects(a.rects);
+                for c in prendre_clics() {
+                    self.souris.set(c.position);
+                    // Un shell par evenement, comme iced : un appui capture
+                    // ne doit pas faire ignorer le relache qui suit.
+                    for e in evenements_du_clic(&c) {
+                        let mut messages = vec![];
+                        let mut s = Shell::new(&mut messages);
+                        self.contenu.as_widget_mut().update(&mut tree.children[0], &e, layout, mouse::Cursor::Available(c.position), renderer, clipboard, &mut s, viewport);
+                        let (mise_en_page, widgets) = (s.is_layout_invalid(), s.are_widgets_invalid());
+                        if mise_en_page {
+                            shell.invalidate_layout();
+                        }
+                        if widgets {
+                            shell.invalidate_widgets();
+                        }
+                        messages.into_iter().for_each(|m| shell.publish(m));
+                    }
+                    shell.request_redraw();
+                }
+            }
             self.contenu.as_widget_mut().update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport)
         }
 

@@ -7,6 +7,10 @@ import { UiNode } from "./UiNode.rsc";
 pub enum UiReply {
     /// L'arbre de ce qui est affiche.
     Tree(UiNode),
+    /// Le clic est demande (il se joue a la prochaine image) ; l'element
+    /// sous le point, le plus profond (`None` : rien de connu, ou le fond
+    /// d'une modale, qui prend le clic).
+    Clicked(Option<UiNode>),
     /// L'action est faite (par `around_actions`).
     Done,
     /// L'element est grise.

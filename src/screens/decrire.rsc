@@ -12,6 +12,7 @@ import { Item, Msg, Panel } from "./Panel.rsc";
 import { Button, Kind } from "./items.rsc";
 import { UiKind } from "./UiKind.rsc";
 import { UiNode } from "./UiNode.rsc";
+import { rect_de } from "./reperes.rsc";
 
 /// Ce qu'une action fait a un element.
 #[derive(Clone)]
@@ -73,6 +74,7 @@ pub(crate) fn bouton(b: &Button, kind: UiKind) -> UiNode {
 pub(crate) fn decrire_panneau<D>(p: &Panel<'_, D>, kind: UiKind, label: impl Into<String>) -> UiNode {
     let mut n = noeud(kind, label, None);
     n.children = decrire_elements(p);
+    n.rect = rect_de(&p.chemin);
     n
 }
 
@@ -126,6 +128,8 @@ pub(crate) fn decrire_elements<D>(p: &Panel<'_, D>) -> Vec<UiNode> {
                 n
             }
         };
+        let mut n = n;
+        n.rect = rect_de(&p.chemin_de(k, ""));
         tous.push(n);
     }
     tous

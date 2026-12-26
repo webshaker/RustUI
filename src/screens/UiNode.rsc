@@ -26,12 +26,16 @@ pub struct UiNode {
     pub covered: bool,
     /// Il recoit une action (`UiAction`).
     pub actionable: bool,
+    /// Son rectangle a l'ecran a la derniere image, en pixels de la fenetre
+    /// (`None` : pas encore affiche, ou dans un widget qui ne le dit pas :
+    /// un onglet, une entree de menu).
+    pub rect: Option<iced::Rectangle>,
     pub children: Vec<UiNode>,
 }
 
 impl UiNode {
     pub(crate) fn new(kind: UiKind, label: impl Into<String>) -> Self {
-        UiNode { id: 0, kind, label: label.into(), value: None, enabled: true, selected: false, primary: false, tooltip: None, covered: false, actionable: false, children: vec![] }
+        UiNode { id: 0, kind, label: label.into(), value: None, enabled: true, selected: false, primary: false, tooltip: None, covered: false, actionable: false, rect: None, children: vec![] }
     }
 
     /// Le premier element (lui compris, en profondeur) qui verifie `pred`.
@@ -76,6 +80,26 @@ impl UiNode {
         boutons(&|l| simplifier(l) == cherche)
     }
 
+    /// L'element le plus profond sous le point (x, y) de la fenetre, a la
+    /// derniere image. Avec une modale ouverte, seulement dans la plus
+    /// haute (`None` hors d'elle : son fond prend le clic).
+    pub fn at(&self, x: f32, y: f32) -> Option<&UiNode> {
+        let p = iced::Point::new(x, y);
+        match self.children.iter().find(|c| c.kind == UiKind::Modal && !c.covered) {
+            Some(m) => m.sous(p),
+            None => self.sous(p),
+        }
+    }
+
+    fn sous(&self, p: iced::Point) -> Option<&UiNode> {
+        if let Some(r) = self.rect
+            && !r.contains(p)
+        {
+            return None;
+        }
+        self.children.iter().filter(|c| c.kind != UiKind::Modal).find_map(|c| c.sous(p)).or_else(|| self.rect.map(|_| self))
+    }
+
     /// L'arbre en texte, une ligne par element, en retrait selon la
     /// profondeur : `[12] bouton « Preparer... » primary`.
     pub fn to_text(&self) -> String {
@@ -97,6 +121,9 @@ impl UiNode {
             if oui {
                 let _ = write!(s, " {mot}");
             }
+        }
+        if let Some(r) = &self.rect {
+            let _ = write!(s, " @{},{} {}x{}", r.x.round(), r.y.round(), r.width.round(), r.height.round());
         }
         if let Some(t) = &self.tooltip {
             let _ = write!(s, " (bulle : {})", t.replace('\n', " "));

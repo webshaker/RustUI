@@ -28,6 +28,7 @@ import { TableColumn } from "./TableColumn.rsc";
 import { Grid, GridClick, MARGE_PANNEAU } from "./Grid.rsc";
 import { nommer_cible } from "./chrono.rsc";
 import { decrire_elements, en_description } from "./decrire.rsc";
+import { reperer } from "./reperes.rsc";
 import { ClicGrille } from "./LigneGrille.rsc";
 #[cfg(any(feature = "view3d", feature = "view2d"))]
 import { VuePosee } from "./VuePosee.rsc";
@@ -231,9 +232,18 @@ pub class Panel<'a, D> {
     /// description (`Window::add_automation`) ; un element sans sorte
     /// (separateur, espace) n'y figure pas.
     pub(crate) genres: Vec<(usize, &'static str)>,
+    /// Son chemin dans la fenetre, avec `add_automation` (vide sinon) : ses
+    /// elements sont reperes par `{chemin}/{rang}` (voir `reperes.rsc`).
+    pub(crate) chemin: String,
 
     pub(crate) fn new(actions: &'a Actions<D>, horizontal: bool) -> Self {
-        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false, mesure: None, pose: false, a_droite: false, genres: vec![] }
+        Self { items: vec![], actions, horizontal, marge: None, espacement: None, largeur: None, hauteur: None, taille_min: None, cache: false, defile: false, fond: None, centre: false, mesure: None, pose: false, a_droite: false, genres: vec![], chemin: String::new() }
+    }
+
+    /// Le chemin de l'element de rang `k`, suivi de `suite` (vide sans
+    /// `add_automation`).
+    pub(crate) fn chemin_de(&self, k: usize, suite: &str) -> String {
+        if self.chemin.is_empty() { String::new() } else { format!("{}/{k}{suite}", self.chemin) }
     }
 
     /// Donne au dernier element sa sorte, pour la description (remplace
@@ -388,6 +398,7 @@ pub class Panel<'a, D> {
     fn groupe(&mut self, horizontal: bool, defile: bool, fill: impl FnOnce(&mut Panel<'a, D>)) -> &mut Group<'a, D> {
         let mut p = Panel::new(self.actions, horizontal);
         p.pose = self.pose;
+        p.chemin = self.chemin_de(self.items.len(), "");
         fill(&mut p);
         self.items.push(Item::Group(Group { panel: p, fond: None, bordure: None, marge: 0, defile, en_bas: false, ligne: false }));
         match self.items.last_mut() {
@@ -496,6 +507,7 @@ pub class Panel<'a, D> {
             })
             .collect();
         let mut p = Panel::new(self.actions, false);
+        p.chemin = self.chemin_de(self.items.len(), "/t");
         fill(&mut p, active);
         let modifies = vec![false; titles.len()];
         // Le contenu devient un widget tout de suite : sa description, s'il
@@ -747,11 +759,14 @@ pub class Panel<'a, D> {
     #[cfg(any(feature = "view3d", feature = "view2d"))]
     pub fn add_overlay(&mut self, corner: Corner, fill: impl FnOnce(&mut Panel<'a, D>)) {
         let actions = self.actions;
-        let vue = self.items.iter_mut().rev().find_map(|i| if let Item::Vue(v) = i { Some(v) } else { None });
-        let vue = vue.expect("add_overlay : ajouter d'abord la vue (add_view3d ou add_view2d)");
+        let k = self.items.iter().rposition(|i| matches!(i, Item::Vue(_)));
+        let k = k.expect("add_overlay : ajouter d'abord la vue (add_view3d ou add_view2d)");
+        let chemin = self.chemin_de(k, &format!("/o{}", corner as usize));
+        let Item::Vue(vue) = &mut self.items[k] else { unreachable!() };
         fill(vue.coin(corner, || {
             let mut p = Panel::new(actions, false);
             p.pose = true;
+            p.chemin = chemin;
             p
         }));
     }
@@ -951,16 +966,18 @@ pub class Panel<'a, D> {
     }
 
     /// Les elements, en ligne ou en colonne ; une colonne `large` prend toute la largeur.
-    pub(crate) fn contenu(self, large: bool) -> Element<'a, Msg> {
+    pub(crate) fn contenu(mut self, large: bool) -> Element<'a, Msg> {
         let horizontal = self.horizontal;
         let espacement = self.espacement.unwrap_or(8);
         let centre = self.centre;
         let actions = self.actions;
         let (pose, a_droite) = (self.pose, self.a_droite);
+        let chemin = std::mem::take(&mut self.chemin);
         let items: Vec<(bool, Element<'a, Msg>)> = self
             .items
             .into_iter()
-            .map(|item: Item<'a, D>| {
+            .enumerate()
+            .map(|(k, item): (usize, Item<'a, D>)| {
                 let ligne = matches!(&item, Item::Group(g) if g.ligne);
                 // Pose sur une vue : l'element garde la souris pour lui. Un
                 // groupe sans cadre laisse passer entre ses elements, qui
@@ -989,7 +1006,9 @@ pub class Panel<'a, D> {
                 }
                 item => item.view(),
                 };
-                (ligne, if garde { iced::widget::opaque(e) } else { e })
+                let e = if garde { iced::widget::opaque(e) } else { e };
+                // Avec `add_automation` : son rectangle a l'ecran (`reperes.rsc`).
+                (ligne, if chemin.is_empty() { e } else { reperer(e, || format!("{chemin}/{k}")) })
             })
             .collect();
         if horizontal {

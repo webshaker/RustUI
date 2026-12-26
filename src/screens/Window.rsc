@@ -30,6 +30,7 @@ import { UiKind } from "./UiKind.rsc";
 import { UiNode } from "./UiNode.rsc";
 import { UiAction, UiRequest } from "./UiRequest.rsc";
 import { UiReply } from "./UiReply.rsc";
+import { ClicSimule, activer_reperes, demander_clic, reperer } from "./reperes.rsc";
 import { Direction, Fill, Node, Screen, ScreenDef, SplitDef } from "./Screen.rsc";
 import { Place, Poignees } from "./Poignees.rsc";
 import { ContextMenu } from "./ContextMenu.rsc";
@@ -595,6 +596,10 @@ impl<D: 'static> Moteur<D> {
         let agir = renumeroter(&mut arbre, agir);
         let reponse = match demande {
             UiRequest::Describe => (UiReply::Tree(arbre), Task::none()),
+            UiRequest::Click { x, y, button, double, modifiers } => {
+                demander_clic(ClicSimule { position: iced::Point::new(x, y), bouton: button, double, touches: modifiers });
+                (UiReply::Clicked(arbre.at(x, y).cloned()), Task::none())
+            }
             UiRequest::Act { id, action } => match (arbre.get(id), agir.get(id)) {
                 (None, _) | (_, None) => (UiReply::NotFound, Task::none()),
                 (Some(n), _) if n.covered => (UiReply::Covered, Task::none()),
@@ -617,9 +622,20 @@ impl<D: 'static> Moteur<D> {
         reponse
     }
 
+    /// Un panneau a remplir ; avec `add_automation`, il porte son chemin
+    /// dans la fenetre (`chemin`), qui repere ses elements (`reperes.rsc`).
+    fn panneau(&self, horizontal: bool, chemin: &str) -> Panel<'_, D> {
+        let mut p = Panel::new(&self.actions, horizontal);
+        if self.fenetre.automatisation.is_some() {
+            p.chemin = chemin.to_string();
+        }
+        p
+    }
+
     /// L'arbre de ce qui est affiche (pendant une description : voir `decrire.rsc`).
     fn decrire(&self) -> UiNode {
         let mut fenetre = noeud(UiKind::Window, self.titre(), None);
+        fenetre.rect = Some(iced::Rectangle::with_size(self.taille.get()));
         let (id, ecran) = &self.fenetre.ecrans[self.ecran()];
         let (id, ecran): (&str, _) = (id, ecran.borrow());
         let modales: Vec<usize> = (0..self.fenetre.modales.len()).filter(|&k| (self.fenetre.modales[k].0)(&self.doc)).collect();
@@ -650,13 +666,13 @@ impl<D: 'static> Moteur<D> {
         }
         let mut page = noeud(UiKind::Screen, id, None);
         if let Some(f) = &ecran.toolbar {
-            let mut p = Panel::new(&self.actions, true);
+            let mut p = self.panneau(true, "b");
             f(id, &mut p, &self.doc);
             page.children.push(decrire_panneau(&p, UiKind::Toolbar, ""));
         }
-        page.children.extend(ecran.content.iter().filter_map(|n| self.decrire_place(n, id)));
+        page.children.extend(ecran.content.iter().enumerate().filter_map(|(i, n)| self.decrire_place(n, id, &format!("c{i}"))));
         if let Some(f) = &ecran.statusbar {
-            let mut p = Panel::new(&self.actions, true);
+            let mut p = self.panneau(true, "s");
             f(id, &mut p, &self.doc);
             page.children.push(decrire_panneau(&p, UiKind::StatusBar, ""));
         }
@@ -668,7 +684,7 @@ impl<D: 'static> Moteur<D> {
         }
         // Les modales, la plus haute (la derniere dessinee) d'abord.
         for (rang, &k) in modales.iter().rev().enumerate() {
-            let mut p = Panel::new(&self.actions, false);
+            let mut p = self.panneau(false, &format!("m{k}"));
             (self.fenetre.modales[k].1)(id, &mut p, &self.doc);
             let mut m = decrire_panneau(&p, UiKind::Modal, "");
             m.label = premier_texte(&m);
@@ -682,17 +698,17 @@ impl<D: 'static> Moteur<D> {
     }
 
     /// Une place de l'ecran, comme `place` : un panneau, ou un decoupage.
-    fn decrire_place(&self, n: &Node<D>, id: &str) -> Option<UiNode> {
+    fn decrire_place(&self, n: &Node<D>, id: &str, chemin: &str) -> Option<UiNode> {
         match n {
             Node::Panel(f) => {
-                let mut p = Panel::new(&self.actions, false);
+                let mut p = self.panneau(false, chemin);
                 f(id, &mut p, &self.doc);
                 (!p.cache).then(|| decrire_panneau(&p, UiKind::Panel, ""))
             }
             Node::Split(rc) => {
                 let s = rc.borrow();
                 let mut n = noeud(UiKind::Split, "", None);
-                n.children = s.children.iter().filter_map(|e| self.decrire_place(e, id)).collect();
+                n.children = s.children.iter().enumerate().filter_map(|(k, e)| self.decrire_place(e, id, &format!("{chemin}.{k}"))).collect();
                 Some(n)
             }
         }
@@ -892,6 +908,8 @@ impl<D: 'static> Moteur<D> {
     fn vue_sans_chrono(&self) -> Element<'_, Msg> {
         // Les actions de l'affichage precedent ne servent plus.
         self.actions.borrow_mut().clear();
+        // Avec `add_automation`, chaque element est repere (son rectangle).
+        activer_reperes(self.fenetre.automatisation.is_some());
         self.decoupages.borrow_mut().clear();
         let (id, ecran) = &self.fenetre.ecrans[self.ecran()];
         let (id, ecran): (&str, _) = (id, ecran.borrow());
@@ -915,25 +933,25 @@ impl<D: 'static> Moteur<D> {
             page = page.push(crate::menu_bar_with_buttons(&menus, &boutons, self.menu_ouvert, Msg::OpenMenu));
         }
         if let Some(f) = &ecran.toolbar {
-            let mut p = Panel::new(&self.actions, true);
+            let mut p = self.panneau(true, "b");
             f(id, &mut p, &self.doc);
-            page = page.push(p.into_element(PANEL_BG)).push(crate::horizontal_separator());
+            page = page.push(reperer(p.into_element(PANEL_BG), || "b".into())).push(crate::horizontal_separator());
         }
-        let contenu: Vec<Element<'_, Msg>> = ecran.content.iter().filter_map(|n| self.place(n, id)).map(|(e, ..)| e).collect();
+        let contenu: Vec<Element<'_, Msg>> = ecran.content.iter().enumerate().filter_map(|(i, n)| self.place(n, id, &format!("c{i}"))).map(|(e, ..)| e).collect();
         page = page.push(column(contenu).height(Length::Fill));
         if let Some(f) = &ecran.statusbar {
-            let mut p = Panel::new(&self.actions, true);
+            let mut p = self.panneau(true, "s");
             p.espacement = Some(12);
             f(id, &mut p, &self.doc);
-            page = page.push(crate::horizontal_separator()).push(p.into_element(MENU_BG));
+            page = page.push(crate::horizontal_separator()).push(reperer(p.into_element(MENU_BG), || "s".into()));
         }
         let deroulant = crate::menu_dropdown_sub(&menus, self.menu_ouvert, self.sous_menu, Msg::CloseMenus, Msg::OpenSubmenu);
         let mut couches = stack![page.width(Length::Fill).height(Length::Fill), deroulant];
-        for (quand, f, largeur) in &self.fenetre.modales {
+        for (k, (quand, f, largeur)) in self.fenetre.modales.iter().enumerate() {
             if quand(&self.doc) {
-                let mut p = Panel::new(&self.actions, false);
+                let mut p = self.panneau(false, &format!("m{k}"));
                 f(id, &mut p, &self.doc);
-                couches = couches.push(crate::modal(p.into_content(), *largeur, Msg::Rien));
+                couches = couches.push(crate::modal(reperer(p.into_content(), || format!("m{k}")), *largeur, Msg::Rien));
             }
         }
         // Les menus contextuels, par-dessus tout.
@@ -963,16 +981,16 @@ impl<D: 'static> Moteur<D> {
     /// largeur et la hauteur fixes, et la taille minimale, demandees par le
     /// panneau. `None` : cache.
     #[allow(clippy::type_complexity)]
-    fn place(&self, n: &Node<D>, id: &str) -> Option<(Element<'_, Msg>, Option<f32>, Option<f32>, Option<f32>)> {
+    fn place(&self, n: &Node<D>, id: &str, chemin: &str) -> Option<(Element<'_, Msg>, Option<f32>, Option<f32>, Option<f32>)> {
         match n {
             Node::Panel(f) => {
-                let mut p = Panel::new(&self.actions, false);
+                let mut p = self.panneau(false, chemin);
                 f(id, &mut p, &self.doc);
                 if p.cache {
                     return None;
                 }
                 let (largeur, hauteur, min) = (p.largeur, p.hauteur, p.taille_min);
-                Some((p.into_element(PANEL_BG), largeur, hauteur, min))
+                Some((reperer(p.into_element(PANEL_BG), || chemin.to_string()), largeur, hauteur, min))
             }
             Node::Split(rc) => {
                 let rang = {
@@ -984,7 +1002,7 @@ impl<D: 'static> Moteur<D> {
                 let mut parts: Vec<Element<'_, Msg>> = vec![];
                 let mut places: Vec<Place> = vec![];
                 for (k, enfant) in s.children.iter().enumerate() {
-                    let Some((e, largeur, hauteur, min)) = self.place(enfant, id) else { continue };
+                    let Some((e, largeur, hauteur, min)) = self.place(enfant, id, &format!("{chemin}.{k}")) else { continue };
                     let fixe = match s.direction {
                         Direction::Horizontal => largeur.is_some(),
                         Direction::Vertical => hauteur.is_some(),
@@ -1263,7 +1281,7 @@ mod tests {
         assert_eq!(m.doc.compteur, 4);
         let ecran = m.fenetre.ecrans[0].1.clone();
         let ecran = ecran.borrow();
-        let (_, largeur, ..) = m.place(&ecran.content[0], "a").unwrap();
+        let (_, largeur, ..) = m.place(&ecran.content[0], "a", "c0").unwrap();
         assert_eq!(largeur, None, "seul le second panneau reste : pas de largeur fixe");
     }
 
@@ -2290,5 +2308,65 @@ mod tests {
         assert_eq!(m.doc.reponses.len(), 2, "deux demandes en une mise a jour");
         let _ = m.mise_a_jour(Msg::Action(1));
         assert_eq!(m.doc.prepare, 4, "« moins », le rang 1 de l'affichage");
+    }
+
+    /// Une image de la fenetre (800 x 600) : la mise en page, puis l'evenement
+    /// `RedrawRequested`, qui releve les rectangles et joue les clics
+    /// demandes ; rend les messages produits.
+    #[cfg(feature = "testing")]
+    fn image<D: 'static>(m: &Moteur<D>) -> Vec<Msg> {
+        use iced::advanced::{Shell, clipboard, layout, widget::Tree};
+        use iced::{Event, Rectangle, Size, mouse};
+        let renderer = crate::testing::capture::moteur();
+        let mut vue = m.vue();
+        let mut arbre = Tree::new(&vue);
+        let taille = Size::new(800.0, 600.0);
+        let racine = vue.as_widget_mut().layout(&mut arbre, &renderer, &layout::Limits::new(Size::ZERO, taille));
+        let mut messages = vec![];
+        let mut shell = Shell::new(&mut messages);
+        let e = Event::Window(iced::window::Event::RedrawRequested(std::time::Instant::now()));
+        vue.as_widget_mut().update(&mut arbre, &e, layout::Layout::new(&racine), mouse::Cursor::Unavailable, &renderer, &mut clipboard::Null, &mut shell, &Rectangle::with_size(taille));
+        messages
+    }
+
+    /// Les rectangles a l'ecran, et le clic a une position, joue comme la
+    /// vraie souris a l'image suivante.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn automatisation_rectangles_et_clic() {
+        let mut m = moteur_auto();
+        m.doc.nom = "robot".into();
+        m.doc.export = true;
+        let _ = image(&m);
+        let a = arbre(&mut m);
+        let modale = a.find(&|n| n.kind == UiKind::Modal).expect("la modale").clone();
+        let preparer = a.buttons_named("Preparer...")[0].clone();
+        let (rm, rb) = (modale.rect.expect("rectangle de la modale"), preparer.rect.expect("rectangle du bouton"));
+        assert!(rb.width > 20.0 && rb.height > 10.0, "{rb:?}");
+        assert!(rm.contains(rb.center()) && rm.width < 800.0, "le bouton dans la modale : {rm:?} {rb:?}");
+        assert!(a.to_text().contains(&format!("bouton « Preparer... » primary @{},{}", rb.x.round(), rb.y.round())), "{}", a.to_text());
+        // Le champ, sous la modale, a aussi son rectangle (dans l'onglet).
+        assert!(a.find(&|n| n.kind == UiKind::Input).and_then(|n| n.rect).is_some());
+
+        // Un clic au milieu du bouton : la reponse dit ce qui est dessous ;
+        // l'image suivante le joue, et son message fait l'action.
+        let c = rb.center();
+        let clic = UiRequest::Click { x: c.x, y: c.y, button: iced::mouse::Button::Left, double: false, modifiers: iced::keyboard::Modifiers::empty() };
+        match demander_ui(&mut m, clic.clone()) {
+            UiReply::Clicked(Some(n)) => assert_eq!((n.kind, n.label.as_str()), (UiKind::Button, "Preparer...")),
+            r => panic!("{r:?}"),
+        }
+        assert_eq!(m.doc.prepare, 0, "pas encore joue");
+        let messages = image(&m);
+        assert!(!messages.is_empty(), "le clic produit un message");
+        for msg in messages {
+            let _ = m.mise_a_jour(msg);
+        }
+        assert_eq!(m.doc.prepare, 1);
+        assert!(image(&m).is_empty(), "joue une seule fois");
+
+        // Hors de la modale : son fond prend le clic.
+        let dehors = UiRequest::Click { x: 5.0, y: 595.0, button: iced::mouse::Button::Left, double: false, modifiers: iced::keyboard::Modifiers::empty() };
+        assert_eq!(demander_ui(&mut m, dehors), UiReply::Clicked(None));
     }
 }
