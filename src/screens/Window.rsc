@@ -25,7 +25,7 @@ use crate::colors::*;
 import { Action, Actions, MenuBar, Msg, Panel, Payload, enregistrer } from "./Panel.rsc";
 import { Choix, Effet, SuiteRang } from "./effects.rsc";
 import { attendre_ouverture } from "./ouvrir_avec_liste.rsc";
-import { Agir, commencer_description, decrire_panneau, finir_description, noeud, premier_texte, renumeroter } from "./decrire.rsc";
+import { Agir, commencer_description, decrire_panneau, finir_description, libelle_court, noeud, premier_texte, renumeroter } from "./decrire.rsc";
 import { UiKind } from "./UiKind.rsc";
 import { UiNode } from "./UiNode.rsc";
 import { UiAction, UiRequest } from "./UiRequest.rsc";
@@ -656,7 +656,7 @@ impl<D: 'static> Moteur<D> {
                 n.children.push(menu);
             }
             for b in &barre.buttons {
-                let mut bouton = noeud(UiKind::Button, b.tooltip.as_deref().map(str::to_string).unwrap_or_else(|| format!("{:?}", b.icon)), b.message.clone().map(Agir::Clic));
+                let mut bouton = noeud(UiKind::Button, b.tooltip.as_deref().map(libelle_court).unwrap_or_else(|| format!("{:?}", b.icon)), b.message.clone().map(Agir::Clic));
                 bouton.enabled = b.message.is_some();
                 bouton.selected = b.active;
                 bouton.tooltip = b.tooltip.as_deref().map(str::to_string);

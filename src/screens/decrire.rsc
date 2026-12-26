@@ -61,7 +61,7 @@ pub(crate) fn noeud(kind: UiKind, label: impl Into<String>, agir: Option<Agir>) 
 
 /// Un bouton (ou un onglet) : grise sans message.
 pub(crate) fn bouton(b: &Button, kind: UiKind) -> UiNode {
-    let libelle = if b.label.is_empty() { b.tooltip.clone().unwrap_or_default() } else { b.label.clone() };
+    let libelle = if b.label.is_empty() { b.tooltip.as_deref().map(libelle_court).unwrap_or_default() } else { b.label.clone() };
     let mut n = noeud(kind, libelle, b.msg.clone().map(Agir::Clic));
     n.enabled = b.msg.is_some();
     n.selected = b.selected;
@@ -154,4 +154,25 @@ pub(crate) fn renumeroter(arbre: &mut UiNode, mut agir: Vec<Option<Agir>>) -> Ve
     let mut nouveau = Vec::with_capacity(agir.len());
     parcourir(arbre, &mut agir, &mut nouveau);
     nouveau
+}
+
+/// Le libelle d'un bouton sans texte, tire de son infobulle : ce qui precede
+/// le raccourci (« Arreter (retour au debut)   Echap » -> « Arreter (retour
+/// au debut) »), c'est-a-dire le premier retour a la ligne, tabulation ou
+/// double espace ; la bulle entiere reste dans `tooltip`.
+pub(crate) fn libelle_court(bulle: &str) -> String {
+    let fin = [bulle.find("  "), bulle.find('\t'), bulle.find('\n')].into_iter().flatten().min().unwrap_or(bulle.len());
+    bulle[..fin].trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn libelle_court_d_une_bulle() {
+        assert_eq!(libelle_court("Arreter (retour au debut)   Echap"), "Arreter (retour au debut)");
+        assert_eq!(libelle_court("Lecture\tEspace"), "Lecture");
+        assert_eq!(libelle_court("Zoom"), "Zoom");
+    }
 }
