@@ -2509,7 +2509,7 @@ impl iced::widget::shader::Pipeline for Gpu {
     }
 }
 
-#[cfg(all(test, feature = "view3d"))]
+#[cfg(all(any(test, feature = "testing"), feature = "view3d"))]
 pub(crate) fn attendre_les_preparations(gpu: &mut Gpu, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, place: [f32; 4]) -> (f64, f64) {
     let debut = std::time::Instant::now();
     let mut pire: f64 = 0.0;
@@ -2760,7 +2760,7 @@ pub(crate) fn mesurer_les_passes(vues: &[View3d], largeur: u32, hauteur: u32, lo
 /// par image, le compte d'echantillons, sa duree (ms, attente du GPU
 /// comprise) et l'image elle-meme pour celles que `lire` demande (lue apres
 /// la mesure).
-#[cfg(all(test, feature = "view3d"))]
+#[cfg(all(any(test, feature = "testing"), feature = "view3d"))]
 pub(crate) fn mesurer_un_geste(vue: &View3d, largeur: u32, hauteur: u32, cameras: &[super::Camera], lire: &dyn Fn(usize) -> bool) -> Result<Vec<(u32, f64, Option<Image>)>, String> {
     let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
     let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))

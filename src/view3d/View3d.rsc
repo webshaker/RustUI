@@ -1415,6 +1415,26 @@ pub class View3d {
         self.rendre(width, height, view, samples)
     }
 
+    /// Option `testing` : un geste rejoue sans fenetre, par le meme chemin
+    /// que le widget a l'ecran (preparation, rendu progressif, debruiteur des
+    /// gestes, `RayTracedRt` compris), la camera de l'image `i` etant
+    /// `cameras[i]` (repeter la derniere pour l'arret). Rend, par image, les
+    /// echantillons accumules, sa duree (ms, attente du GPU comprise) et
+    /// l'image elle-meme si `read(i)` (lue apres la mesure). Pour chercher un
+    /// defaut qui ne se voit que pendant un geste.
+    ///
+    /// ```ignore
+    /// let mut cameras = vec![vue.camera(); 40];
+    /// for (i, c) in cameras.iter_mut().enumerate().take(32) { c.yaw += i as f32; }
+    /// for (i, (n, ms, image)) in vue.record_gesture(1600, 1000, &cameras, &|_| true)?.into_iter().enumerate() {
+    ///     if let Some(image) = image { image.save_png(format!("geste_{i}.png"))?; }
+    /// }
+    /// ```
+    #[cfg(feature = "testing")]
+    pub fn record_gesture(&self, width: u32, height: u32, cameras: &[Camera], read: &dyn Fn(usize) -> bool) -> Result<Vec<(u32, f64, Option<Image>)>, String> {
+        super::gpu::mesurer_un_geste(self, width, height, cameras, read)
+    }
+
     /// Ce qui change le rendu `RayTraced` (l'accumulation repart de zero) :
     /// camera, fond, coupe, sol, et pour chaque piece sa geometrie, ses
     /// couleurs, son instance et sa matiere.
