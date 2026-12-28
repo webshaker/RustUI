@@ -184,6 +184,98 @@ fn empiler<'a, Message: Clone + 'a>(
     }
 }
 
+/// L'etat affiche et la taille du sous-arbre de chaque noeud, dans l'ordre
+/// du parcours (le noeud, puis ses enfants) : les cases derivees d'un arbre
+/// partage, sans le recopier.
+pub(crate) type Derivees = Vec<(Option<Check>, usize)>;
+
+/// Les cases derivees (`deriver_coches`) de tout l'arbre, a plat, sans le
+/// modifier.
+pub(crate) fn deriver_a_plat<M>(racines: &[Node<M>]) -> Derivees {
+    fn un<M>(n: &Node<M>, sortie: &mut Derivees) -> Option<Check> {
+        let ici = sortie.len();
+        sortie.push((None, 1));
+        let mut tous = true;
+        let mut aucun = true;
+        let mut un_enfant = false;
+        for e in &n.children {
+            if let Some(c) = un(e, sortie) {
+                un_enfant = true;
+                tous &= c == Check::Checked;
+                aucun &= c == Check::Unchecked;
+            }
+        }
+        let etat = match n.check {
+            Some(_) if un_enfant => Some(if tous {
+                Check::Checked
+            } else if aucun {
+                Check::Unchecked
+            } else {
+                Check::Mixed
+            }),
+            c => c,
+        };
+        sortie[ici] = (etat, sortie.len() - ici);
+        etat
+    }
+    let mut sortie = Vec::new();
+    for n in racines {
+        un(n, &mut sortie);
+    }
+    sortie
+}
+
+/// Comme [`tree`], mais sur un arbre emprunte : seules les lignes ouvertes
+/// sont parcourues et converties (`convertir` rend le noeud de la ligne, sans
+/// ses enfants, avec l'etat de case donne). `derivees` : les cases derivees
+/// (`deriver_a_plat`), ou `None` pour celles des noeuds.
+pub(crate) fn tree_emprunte<'a, K, Message: Clone + 'a>(
+    noeuds: &[Node<K>],
+    ouverts: &Expanded,
+    derivees: Option<&Derivees>,
+    convertir: &impl Fn(&Node<K>, Option<Check>) -> Node<Message>,
+    bascule: impl Fn(&str) -> Message,
+) -> Element<'a, Message> {
+    let mut lignes = Vec::new();
+    let mut choisie = None;
+    let mut rang = 0;
+    for n in noeuds {
+        empiler_emprunte(&mut lignes, &mut choisie, &mut rang, n, ouverts, derivees, 0, convertir, &bascule);
+    }
+    crate::widgets::SuiviSelection::new(column(lignes).spacing(1), choisie).into()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn empiler_emprunte<'a, K, Message: Clone + 'a>(
+    lignes: &mut Vec<Element<'a, Message>>,
+    choisie: &mut Option<(String, usize)>,
+    rang: &mut usize,
+    n: &Node<K>,
+    ouverts: &Expanded,
+    derivees: Option<&Derivees>,
+    niveau: u16,
+    convertir: &impl Fn(&Node<K>, Option<Check>) -> Node<Message>,
+    bascule: &impl Fn(&str) -> Message,
+) {
+    let ici = *rang;
+    let (etat, taille) = derivees.and_then(|d| d.get(ici).copied()).unwrap_or((n.check, 1));
+    if n.selected && choisie.is_none() {
+        *choisie = Some((n.key.clone(), lignes.len()));
+    }
+    let ouvert = ouverts.contains(&n.key);
+    let a_des_enfants = !n.children.is_empty();
+    lignes.push(ligne(&convertir(n, etat), ouvert, a_des_enfants, niveau, bascule));
+    *rang += 1;
+    if ouvert {
+        for enfant in &n.children {
+            empiler_emprunte(lignes, choisie, rang, enfant, ouverts, derivees, niveau + 1, convertir, bascule);
+        }
+    } else if derivees.is_some() {
+        // Le sous-arbre replie n'est pas parcouru : on saute ses rangs.
+        *rang = ici + taille;
+    }
+}
+
 /// Ce que la ligne envoie, et ce que le chevron envoie.
 ///
 /// Extrait de la construction du widget **parce que c'est la seule partie qui
@@ -586,6 +678,61 @@ mod coches {
         // Un noeud sans case n'est pas touche, ses enfants si.
         let a = vec![Node::<()>::new("groupe", "Groupe").children(vec![Node::new("x", "x").checked(false), Node::new("y", "y").checked(true)])];
         assert_eq!(trier(changements_coches(&a, "x", true)), paires(&[("x", true)]));
+    }
+
+    /// Les cases derivees a plat sont celles de `deriver_coches`, et les
+    /// tailles permettent de sauter un sous-arbre replie.
+    #[test]
+    fn derivees_a_plat_comme_deriver_coches() {
+        for (r, g, p) in [(true, false, false), (true, true, true), (false, false, true), (false, false, false)] {
+            let a = arbre(r, g, p);
+            let plat = deriver_a_plat(&a);
+            let mut b = a.clone();
+            b.iter_mut().for_each(|n| {
+                deriver_coches(n);
+            });
+            fn preordre(n: &[Node<()>], s: &mut Vec<Option<Check>>) {
+                for x in n {
+                    s.push(x.check);
+                    preordre(&x.children, s);
+                }
+            }
+            let mut attendu = vec![];
+            preordre(&b, &mut attendu);
+            assert_eq!(plat.iter().map(|d| d.0).collect::<Vec<_>>(), attendu);
+        }
+        let tailles: Vec<usize> = deriver_a_plat(&arbre(false, false, false)).iter().map(|d| d.1).collect();
+        assert_eq!(tailles, vec![5, 3, 1, 1, 1, 1]);
+    }
+
+    /// L'arbre emprunte ne convertit que les lignes ouvertes, et retrouve
+    /// l'etat derive des noeuds apres un sous-arbre replie.
+    #[test]
+    fn l_arbre_emprunte_ne_convertit_que_l_ouvert() {
+        use std::cell::RefCell;
+        let a = arbre(true, false, true);
+        let derivees = deriver_a_plat(&a);
+        let vus = RefCell::new(vec![]);
+        let convertir = |n: &Node<()>, c: Option<Check>| {
+            vus.borrow_mut().push((n.key.clone(), c));
+            Node::<()> { check: c, children: vec![], ..n.clone() }
+        };
+        // « fruits » ouvert, « pommes » replie : fruits, pommes, poires, legumes.
+        let ouverts: Expanded = ["fruits".to_string()].into_iter().collect();
+        let _ = tree_emprunte(&a, &ouverts, Some(&derivees), &convertir, |_| ());
+        assert_eq!(
+            *vus.borrow(),
+            vec![
+                ("fruits".to_string(), Some(Check::Mixed)),
+                ("pommes".to_string(), Some(Check::Mixed)),
+                ("poires".to_string(), Some(Check::Checked)),
+                ("legumes".to_string(), Some(Check::Unchecked)),
+            ]
+        );
+        // Sans derivees : l'etat des noeuds tel quel.
+        vus.borrow_mut().clear();
+        let _ = tree_emprunte(&a, &Expanded::new(), None, &convertir, |_| ());
+        assert_eq!(*vus.borrow(), vec![("fruits".to_string(), Some(Check::Unchecked)), ("legumes".to_string(), Some(Check::Unchecked))]);
     }
 
     #[test]

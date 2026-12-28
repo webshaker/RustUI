@@ -634,6 +634,54 @@ pub class Panel<'a, D> {
         self.nommer_dernier("arbre a cases");
     }
 
+    /// Comme `add_check_tree`, sur un arbre partage que l'application garde
+    /// d'une image a l'autre : rien n'est recopie, seules les lignes ouvertes
+    /// sont parcourues et construites (un sous-arbre replie ne coute rien).
+    /// Avec `propagate`, l'etat affiche des parents est calcule en un
+    /// parcours de l'arbre, sans le recopier ; le calcul des cases qui
+    /// changent n'est fait qu'au clic d'une case.
+    ///
+    /// ```ignore
+    /// // doc.arbre : Arc<Vec<Node<Cle>>>, refait seulement quand le modele change.
+    /// p.add_check_tree_shared(&doc.arbre, &doc.ouverts, false, |d, cle| d.basculer(cle), |d, k| d.voir(k),
+    ///     |d, changes| for (cle, oui) in changes { d.coches.insert(cle, oui); });
+    /// ```
+    pub fn add_check_tree_shared<K: Clone + Send + Sync + 'static>(
+        &mut self,
+        nodes: &Arc<Vec<Node<K>>>,
+        expanded: &Expanded,
+        propagate: bool,
+        on_toggle: impl Fn(&mut D, String) + 'static,
+        on_click: impl Fn(&mut D, K) + 'static,
+        on_check: impl Fn(&mut D, Vec<(String, bool)>) + 'static,
+    ) {
+        let derivees = propagate.then(|| crate::widgets::tree::deriver_a_plat(nodes));
+        let convertir = |n: &Node<K>, check: Option<crate::tree::Check>| Node {
+            key: n.key.clone(),
+            label: n.label.clone(),
+            detail: n.detail.clone(),
+            on_click: n.on_click.clone().map(Arbre::Clic),
+            selected: n.selected,
+            progress: n.progress,
+            check,
+            on_check: check.map(|_| Arbre::Coche(n.key.clone())),
+            children: vec![],
+        };
+        let arbre = crate::widgets::tree::tree_emprunte(nodes, expanded, derivees.as_ref(), &convertir, |cle| Arbre::Deplier(cle.to_string()));
+        let cases = Arc::clone(nodes);
+        self.add_widget(arbre, move |d, a| match a {
+            Arbre::Deplier(cle) => on_toggle(d, cle),
+            Arbre::Clic(k) => on_click(d, k),
+            Arbre::Coche(cle) => {
+                let changes = crate::widgets::tree::changements_coches(&cases, &cle, propagate);
+                if !changes.is_empty() {
+                    on_check(d, changes);
+                }
+            }
+        });
+        self.nommer_dernier("arbre a cases");
+    }
+
     /// Un widget qui produit ses propres evenements (`E`) : `on_event` les
     /// recoit. Pour un widget de RustUI qui n'a pas sa methode ici (l'editeur
     /// de code, une courbe...).
