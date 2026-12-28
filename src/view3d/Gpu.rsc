@@ -2612,6 +2612,54 @@ pub(crate) fn mesurer_des_images(vue: &View3d, largeur: u32, hauteur: u32, image
     Ok((preparation, durees))
 }
 
+/// Mesure d'un geste a l'ecran, sans fenetre (tests, a la main) : `bouger`
+/// est applique a la vue a chacune des `images` premieres images, puis la vue
+/// reste immobile jusqu'a `rt_max` echantillons (au plus 400 images). Rend,
+/// par image, sa duree (ms, attente du GPU comprise) et les echantillons
+/// accumules apres elle.
+#[cfg(all(test, feature = "view3d"))]
+pub(crate) fn mesurer_des_changements(vue: &View3d, largeur: u32, hauteur: u32, images: usize, bouger: impl Fn(&mut View3d, usize)) -> Result<Vec<(f64, u32)>, String> {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+    let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None }))
+        .map_err(|_| "view3d : aucun adaptateur graphique")?;
+    let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: adaptateur.limits(), ..Default::default() }))
+        .map_err(|e| e.to_string())?;
+    let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: largeur, height: hauteur, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT_IMAGE,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let cible = texture.create_view(&Default::default());
+    gpu.profondeur(&device, largeur, hauteur);
+    let place = [0.0, 0.0, largeur as f32, hauteur as f32];
+    attendre_les_preparations(&mut gpu, &device, &queue, vue, 1, place);
+    let mut v = vue.clone();
+    let mut sortie = vec![];
+    for i in 0..images + 400 {
+        if i < images {
+            bouger(&mut v, i);
+        }
+        let t = std::time::Instant::now();
+        gpu.preparer(&device, &queue, &v, 1, place, 1.0);
+        let mut e = device.create_command_encoder(&Default::default());
+        gpu.passe(&mut e, &cible, 1, [0, 0, largeur, hauteur], Some(wgpu::Color::BLACK));
+        queue.submit([e.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let n = v.rt_compteur.load(std::sync::atomic::Ordering::Relaxed);
+        sortie.push((t.elapsed().as_secs_f64() * 1000.0, n));
+        if i >= images && n >= v.rt_max {
+            break;
+        }
+    }
+    Ok(sortie)
+}
+
 /// Preparations hors fenetre (ms), a l'ecran (jusqu'aux pieces pretes, plus long
 /// `preparer`), ms par echantillon selon le lot, debruiteur, affichage.
 #[cfg(all(test, feature = "view3d"))]

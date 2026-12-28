@@ -41,6 +41,12 @@ const SOURCE_AFFICHAGE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), 
 const PAR_IMAGE: u32 = 2;
 #[cfg(feature = "view3d")]
 const BUDGET_IMAGE_MS: f64 = 14.0;
+/// Le budget d'une image ou seule la camera a bouge (orbite, zoom,
+/// panoramique) : l'image a 60 Hz passe avant la qualite pendant le geste,
+/// l'accumulation reprend au budget plein des que la camera s'arrete
+/// (mesure sur 3 millions de triangles : mediane 16,2 -> 8,1 ms par image).
+#[cfg(feature = "view3d")]
+const BUDGET_NAVIGATION_MS: f64 = 5.0;
 /// A l'ecran, la duree des echantillons est mesuree (le GPU attendu) une
 /// image sur tant ; les autres sont envoyees sans attendre.
 #[cfg(feature = "view3d")]
@@ -180,6 +186,10 @@ struct VueRt {
     tlas: Option<wgpu::Tlas>,
     u: UniformeRt,
     signature: u64,
+    /// La meme sans la camera : inchangee quand seule la camera bouge.
+    signature_scene: u64,
+    /// La camera seule a change a cette image (navigation) : budget reduit.
+    navigation: bool,
     /// Echantillons accumules, et a ajouter a cette image.
     n: u32,
     a_faire: u32,
@@ -386,6 +396,12 @@ pub(crate) class Traceur {
             (vue.signature_rt(), l, h, srgb, &pretes).hash(&mut s);
             s.finish()
         };
+        let signature_scene = {
+            use std::hash::{Hash, Hasher};
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            (vue.signature_scene_rt(), l, h, srgb, &pretes).hash(&mut s);
+            s.finish()
+        };
         let vrt = self.vues.entry(cle).or_insert_with(|| VueRt {
             scene: None,
             uniforme: device.create_buffer(&wgpu::BufferDescriptor { label: Some("view3d rendu"), size: std::mem::size_of::<UniformeRt>() as u64, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false }),
@@ -406,6 +422,8 @@ pub(crate) class Traceur {
             tlas: None,
             u: bytemuck::Zeroable::zeroed(),
             signature: signature.wrapping_add(1),
+            signature_scene: signature_scene.wrapping_add(1),
+            navigation: false,
             n: 0,
             cout: 0.0,
             report: 0.0,
@@ -417,6 +435,10 @@ pub(crate) class Traceur {
         });
         vrt.vu = image;
         let change = vrt.signature != signature;
+        // Seule la camera a bouge (ni la scene, ni la taille, ni les pieces
+        // pretes) : une navigation, a l'ecran.
+        vrt.navigation = change && !hors_ecran && vrt.signature_scene == signature_scene;
+        vrt.signature_scene = signature_scene;
         if change || hors_ecran {
             vrt.signature = signature;
             vrt.n = 0;
@@ -671,7 +693,8 @@ pub(crate) class Traceur {
             // retard : cette image mesure (et attend), le travail ne s'empile pas.
             let en_retard = !device.poll(wgpu::PollType::Poll).is_ok_and(|s| s.is_queue_empty());
             let k = if vrt.cout > 0.0 {
-                let possible = BUDGET_IMAGE_MS / vrt.cout + vrt.report;
+                let budget = if vrt.navigation { BUDGET_NAVIGATION_MS } else { BUDGET_IMAGE_MS };
+                let possible = budget / vrt.cout + vrt.report;
                 // Au plus le double de l'image precedente (une duree perimee
                 // ne lance pas d'un coup un enorme envoi).
                 let k = (possible as u32).clamp(1, MAX_PAR_IMAGE).min(vrt.dernier_k.max(PAR_IMAGE) * 2);

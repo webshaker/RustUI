@@ -1421,7 +1421,16 @@ pub class View3d {
     pub(crate) fn signature_rt(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}{:?}{:?}{}{}{}{}", self.camera, self.fond, self.coupe, self.sol, self.hauteur_sol, self.opacite_sol, self.opacite_coupe).hash(&mut h);
+        (format!("{:?}", self.camera), self.signature_scene_rt()).hash(&mut h);
+        h.finish()
+    }
+
+    /// `signature_rt` sans la camera : quand elle seule change, c'est une
+    /// navigation (le traceur y prend un budget reduit).
+    pub(crate) fn signature_scene_rt(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{:?}{:?}{}{}{}{}", self.fond, self.coupe, self.sol, self.hauteur_sol, self.opacite_sol, self.opacite_coupe).hash(&mut h);
         for (id, m) in &self.maillages {
             (id.0, m.version, m.version_couleurs).hash(&mut h);
             format!("{:?}{:?}", m.instance, m.materiau).hash(&mut h);
@@ -3243,6 +3252,81 @@ mod tests {
             let mut triees = images[5..].to_vec();
             triees.sort_by(f64::total_cmp);
             println!("{style:?} : {triangles} triangles, preparation {preparation:.0} ms, image mediane {:.1} ms, pire {:.1} ms", triees[triees.len() / 2], triees[triees.len() - 1]);
+        }
+    }
+
+    /// Une navigation (budget reduit du trace) : la camera seule change.
+    /// Coupe, sol, fond, couleur ou position d'une piece : la scene change.
+    #[test]
+    fn la_camera_seule_est_une_navigation() {
+        let mut v = View3d::new();
+        let id = v.add_mesh(cube());
+        v.set_instance(id, Instance::default());
+        let (rt, scene) = (v.signature_rt(), v.signature_scene_rt());
+        v.camera.yaw += 1.0;
+        v.camera.distance *= 0.9;
+        assert_ne!(v.signature_rt(), rt, "la camera relance l'accumulation");
+        assert_eq!(v.signature_scene_rt(), scene, "la camera seule : une navigation");
+        let changements: [fn(&mut View3d, MeshId); 4] = [
+            |v, id| v.set_instance(id, Instance { color: [0.1, 0.9, 0.1, 1.0], ..Default::default() }),
+            |v, id| v.set_instance(id, Instance { transform: Mat4::from_translation(Vec3::X).to_cols_array_2d(), ..Default::default() }),
+            |v, _| v.set_section(Some(Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], cap_color: None })),
+            |v, _| v.set_background([0.5, 0.5, 0.5, 1.0]),
+        ];
+        for (k, changer) in changements.iter().enumerate() {
+            let scene = v.signature_scene_rt();
+            changer(&mut v, id);
+            assert_ne!(v.signature_scene_rt(), scene, "changement {k} : la scene change, pas une navigation");
+        }
+    }
+
+    /// Mesure (a la main, en release) : 3,1 millions de triangles en
+    /// `RayTraced`, 1600 x 1000, la camera tourne d'un degre par image sur 32
+    /// images puis s'arrete ; puis la couleur d'une piece change a chaque
+    /// image (budget plein). Duree mediane des images en mouvement,
+    /// echantillons par image, temps jusqu'a 256 echantillons apres l'arret.
+    /// `cargo test --release --features "view3d testing" --lib mesure_du_trace_en_navigation -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_du_trace_en_navigation() {
+        let mut v = View3d::new();
+        let n = 512usize;
+        let mut ids = vec![];
+        for k in 0..6 {
+            let positions = (0..=n).flat_map(|j| (0..=n).map(move |i| {
+                let (x, y) = (i as f32 / n as f32, j as f32 / n as f32);
+                [x, y, 0.05 * (x * 40.0).sin() * (y * 30.0).cos()]
+            })).collect();
+            let id = v.add_mesh(MeshData { positions, indices: grille(n, n), normals: None, colors: None });
+            let (x, y) = ((k % 3) as f32 * 1.2, (k / 3) as f32 * 1.2);
+            v.set_instance(id, Instance { color: [0.8, 0.6, 0.3, 1.0], transform: Mat4::from_translation(Vec3::new(x, y, 0.0)).to_cols_array_2d(), ..Default::default() });
+            ids.push(id);
+        }
+        let triangles: usize = v.maillages.values().map(|m| m.geometrie.indices.len() / 3).sum();
+        v.set_view(StdView::Iso);
+        v.set_render_style(RenderStyle::RayTraced);
+        v.set_raytrace_during_gestures(true);
+        let premier = ids[0];
+        type Bouger = Box<dyn Fn(&mut View3d, usize)>;
+        let gestes: [(&str, Bouger); 2] = [
+            ("camera (navigation)", Box::new(|v: &mut View3d, _| v.camera.yaw += 1.0)),
+            ("couleur d'une piece", Box::new(move |v: &mut View3d, i| v.set_instance(premier, Instance { color: [0.8, 0.6, 0.3 + 0.01 * (i % 2) as f32, 1.0], ..v.maillages[&premier].instance }))),
+        ];
+        for (nom, bouger) in &gestes {
+            let images = super::super::gpu::mesurer_des_changements(&v, 1600, 1000, 32, bouger).unwrap();
+            let mut ms: Vec<f64> = images[3..32].iter().map(|x| x.0).collect();
+            ms.sort_by(f64::total_cmp);
+            let mut ech: Vec<u32> = images[3..32].iter().map(|x| x.1).collect();
+            ech.sort();
+            let lents = images[3..32].iter().filter(|x| x.0 > 16.67).count();
+            let retour: f64 = images[32..].iter().map(|x| x.0).sum();
+            let (_, fin) = images.last().copied().unwrap();
+            println!(
+                "{nom} : {triangles} triangles, image mediane {:.2} ms, {lents}/29 au-dela de 16,67 ms, {} echantillons par image (mediane), {fin} echantillons {retour:.0} ms apres l'arret ({} images)",
+                ms[ms.len() / 2],
+                ech[ech.len() / 2],
+                images.len() - 32
+            );
         }
     }
 
