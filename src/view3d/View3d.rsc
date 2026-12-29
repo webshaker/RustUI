@@ -777,6 +777,8 @@ pub class View3d {
     pub(crate) hauteur_sol: f32,
     /// L'opacite du sol et de la grille (`set_ground_opacity`).
     pub(crate) opacite_sol: f32,
+    /// Rendu : la graine du hasard (`set_raytrace_seed`).
+    pub(crate) graine: u32,
     /// Rendu : debruiter tant que les echantillons sont peu nombreux.
     pub(crate) debruiteur: bool,
     /// Rendu : tracer aussi pendant les gestes (sinon `Shaded`).
@@ -840,6 +842,7 @@ pub class View3d {
             sol: true,
             hauteur_sol: 0.0,
             opacite_sol: 1.0,
+            graine: 0,
             debruiteur: true,
             rt_gestes: false,
             legende: None,
@@ -1245,6 +1248,19 @@ pub class View3d {
         self.rt_max = samples.max(1);
     }
 
+    /// Rendu `RayTraced` : la graine du hasard (0 par defaut). La meme graine
+    /// donne la meme image, grain compris ; une autre, la meme image avec un
+    /// autre grain. Pour une video, en changer a chaque image (son numero) :
+    /// sinon le grain reste colle a l'ecran. En changer relance
+    /// l'accumulation : dans une fenetre, la laisser fixe.
+    pub fn set_raytrace_seed(&mut self, seed: u32) {
+        self.graine = seed;
+    }
+
+    pub fn raytrace_seed(&self) -> u32 {
+        self.graine
+    }
+
     /// Rendus `Shadowed` et `RayTraced` : le sol (a z = 0, ou `set_ground_height`), qui ne montre que les ombres des
     /// pieces (oui par defaut ; vu d'en dessous, il n'y est pas).
     pub fn set_ground_shadows(&mut self, on: bool) {
@@ -1451,6 +1467,7 @@ pub class View3d {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!("{:?}{:?}{}{}{}{}", self.fond, self.coupe, self.sol, self.hauteur_sol, self.opacite_sol, self.opacite_coupe).hash(&mut h);
+        self.graine.hash(&mut h);
         for (id, m) in &self.maillages {
             (id.0, m.version, m.version_couleurs).hash(&mut h);
             format!("{:?}{:?}", m.instance, m.materiau).hash(&mut h);
@@ -3287,11 +3304,12 @@ mod tests {
         v.camera.distance *= 0.9;
         assert_ne!(v.signature_rt(), rt, "la camera relance l'accumulation");
         assert_eq!(v.signature_scene_rt(), scene, "la camera seule : une navigation");
-        let changements: [fn(&mut View3d, MeshId); 4] = [
+        let changements: [fn(&mut View3d, MeshId); 5] = [
             |v, id| v.set_instance(id, Instance { color: [0.1, 0.9, 0.1, 1.0], ..Default::default() }),
             |v, id| v.set_instance(id, Instance { transform: Mat4::from_translation(Vec3::X).to_cols_array_2d(), ..Default::default() }),
             |v, _| v.set_section(Some(Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], cap_color: None })),
             |v, _| v.set_background([0.5, 0.5, 0.5, 1.0]),
+            |v, _| v.set_raytrace_seed(7),
         ];
         for (k, changer) in changements.iter().enumerate() {
             let scene = v.signature_scene_rt();
@@ -3516,6 +3534,44 @@ mod tests {
         assert!(p[0] > 120 && p[1] < 60 && p[2] < 60, "la coupe en rouge : {p:?}");
         v.set_section(None);
         v.render_sheet(512).unwrap().save_png(dossier.join("rendu_planche.png")).unwrap();
+    }
+
+    /// `set_raytrace_seed` : la meme graine, la meme image ; deux graines
+    /// (meme voisines, meme 0), la meme image avec un grain sans rapport,
+    /// dans les deux traces.
+    #[test]
+    fn graine_du_trace() {
+        let mut v = scene_miroir();
+        v.set_background_preset(BackgroundPreset::LightGrey);
+        v.set_view(StdView::Iso);
+        v.set_raytrace_denoise(false);
+        for style in [RenderStyle::RayTraced, RenderStyle::RayTracedRt] {
+            v.set_render_style(style);
+            let mut rendre = |graine: u32, spp: u32| {
+                v.set_raytrace_seed(graine);
+                v.render_with_samples(480, 360, None, spp)
+            };
+            let reference = match rendre(0, 512) {
+                Ok(i) => i,
+                Err(e) if e.contains("adaptateur") => return eprintln!("pas de GPU, test saute : {e}"),
+                Err(e) => panic!("{e}"),
+            };
+            // Quatre echantillons : un seul envoi, la meme image au bit pres.
+            let images: Vec<Image> = [0, 1, 2, 2].iter().map(|&g| rendre(g, 4).unwrap()).collect();
+            assert!(images[2].rgba == images[3].rgba, "{style:?} : la meme graine, la meme image");
+            // Le grain : l'ecart a la reference, la ou elle n'est pas saturee.
+            let grain = |i: &Image| -> Vec<f64> { i.rgba.iter().zip(&reference.rgba).map(|(a, r)| if (30..225).contains(r) { *a as f64 - *r as f64 } else { 0.0 }).collect() };
+            let moyenne = |i: &Image| i.rgba.iter().map(|c| *c as f64).sum::<f64>() / i.rgba.len() as f64;
+            for (a, b) in [(0, 1), (1, 2), (0, 2)] {
+                let (ga, gb) = (grain(&images[a]), grain(&images[b]));
+                let p = |x: &[f64], y: &[f64]| x.iter().zip(y).map(|(a, b)| a * b).sum::<f64>();
+                let correlation = p(&ga, &gb) / (p(&ga, &ga) * p(&gb, &gb)).sqrt();
+                eprintln!("{style:?}, graines {a} et {b} : correlation du grain {correlation:.3}");
+                // Pas 0 tout a fait : ACES decale un peu la moyenne d'un pixel bruite.
+                assert!(correlation.abs() < 0.15, "{style:?}, graines {a} et {b} : correlation {correlation:.3}");
+                assert!((moyenne(&images[a]) - moyenne(&images[b])).abs() < 0.5, "la meme image au grain pres");
+            }
+        }
     }
 
     /// Mesure (a lancer a la main, en release) : le temps jusqu'a une image
@@ -4583,6 +4639,38 @@ mod tests {
             let d: Vec<i32> = x.rgba.iter().zip(&y.rgba).map(|(p, q)| (*p as i32 - *q as i32).abs()).collect();
             let au_dela = d.chunks(4).filter(|p| p[..3].iter().any(|c| *c > 2)).count();
             eprintln!("{nom:32} ecart max {:3}, {au_dela:6} pixels a plus de 2", d.iter().max().unwrap());
+        }
+    }
+
+    /// Outil (a la main) : les images d'aujourd'hui, a comparer au pixel
+    /// pres apres un changement qui ne doit rien changer par defaut
+    /// (`comparer_les_images` : ecart max 0). Quatre echantillons : un seul
+    /// envoi, le resultat ne depend pas du decoupage des envois.
+    /// `RUSTUI_ETIQUETTE=avant cargo test --features "view3d testing" --lib images_temoins -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn images_temoins() {
+        let etiquette = std::env::var("RUSTUI_ETIQUETTE").unwrap_or_else(|_| "avant".into());
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests/justesse");
+        std::fs::create_dir_all(&dossier).unwrap();
+        let mut coupe = scene_miroir();
+        coupe.set_section(Some(Plane { point: [0.0; 3], normal: [0.0, -1.0, 0.0], cap_color: None }));
+        coupe.set_section_cap_opacity(0.5);
+        let mut fondu = scene_vitre();
+        fondu.set_ground_opacity(0.4);
+        let mut ortho = scene_vitre();
+        ortho.camera.ortho = true;
+        for (nom, mut v) in [("miroir", scene_miroir()), ("vitre", scene_vitre()), ("coupe", coupe), ("fondu", fondu), ("ortho", ortho)] {
+            v.set_background_preset(BackgroundPreset::LightGrey);
+            v.set_view(StdView::Iso);
+            for (style, nom_style) in [(RenderStyle::RayTraced, "shader"), (RenderStyle::RayTracedRt, "coeurs")] {
+                v.set_render_style(style);
+                for debruite in [false, true] {
+                    v.set_raytrace_denoise(debruite);
+                    let i = v.render_with_samples(960, 720, None, 4).unwrap();
+                    i.save_png(dossier.join(format!("{etiquette}_temoin_{nom}_{nom_style}{}.png", if debruite { "_debruite" } else { "" }))).unwrap();
+                }
+            }
         }
     }
 

@@ -78,6 +78,19 @@ struct UniformeRt {
     tailles: [u32; 4],
     // La face de coupe : x son opacite (`set_section_cap_opacity`).
     remplissage: [f32; 4],
+    // y : la graine de l'image, melangee (0 : la suite d'origine).
+    reglages: [u32; 4],
+}
+
+/// La graine d'une image (`View3d::set_raytrace_seed`) telle que le shader la
+/// melange a celle de chaque pixel : 0 seulement pour 0 (l'image d'origine) ;
+/// deux graines voisines donnent des nombres sans rapport (la fin de murmur3).
+#[cfg(feature = "view3d")]
+pub(crate) fn melanger_graine(graine: u32) -> u32 {
+    let mut h = graine;
+    h = (h ^ (h >> 16)).wrapping_mul(0x85eb_ca6b);
+    h = (h ^ (h >> 13)).wrapping_mul(0xc2b2_ae35);
+    h ^ (h >> 16)
 }
 
 /// L'image d'ou vient l'historique du debruiteur (`debruiteur.wgsl`).
@@ -655,6 +668,7 @@ pub(crate) class Traceur {
                 compte: [0, 0, 0, drapeaux],
                 tailles: [instances.len() as u32, 0, 0, verre as u32],
                 remplissage: [vue.opacite_coupe, 0.0, 0.0, 0.0],
+                reglages: [0, melanger_graine(vue.graine), 0, 0],
             };
         }
         // L'historique du debruiteur (`rt_gestes`) : une image de geste lit

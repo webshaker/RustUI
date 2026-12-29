@@ -32,6 +32,8 @@ struct Rt {
     // La face de coupe : x son opacite (0 : la matiere coupee vue par l'envers
     // du fond ; 1 : la face pleine sur le plan ; entre les deux, au hasard).
     remplissage: vec4<f32>,
+    // y : la graine de l'image (`set_raytrace_seed`), melangee ; 0 : la suite d'origine.
+    reglages: vec4<u32>,
 };
 
 struct Noeud {
@@ -743,7 +745,10 @@ fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     for (var k = 0u; k < rt.compte.y; k = k + 1u) {
         graine = melanger(i ^ melanger(rt.compte.x + k + 1u));
-        g_strate = f32(melanger(i * 7919u + 17u) & 0xffffffu) / 16777216.0 + f32(rt.compte.x + k) * 0.618034;
+        if rt.reglages.y != 0u {
+            graine = melanger(graine ^ rt.reglages.y);
+        }
+        g_strate = f32(melanger((i * 7919u + 17u) ^ rt.reglages.y) & 0xffffffu) / 16777216.0 + f32(rt.compte.x + k) * 0.618034;
         let px = vec2<f32>(f32(id.x) + hasard(), f32(id.y) + hasard());
         let e = echantillon(px, rt.compte.x == 0u && k == 0u);
         if rt.compte.x == 0u && k == 0u {
