@@ -22,7 +22,7 @@ use iced::wgpu;
 use wgpu::util::DeviceExt;
 
 #[cfg(feature = "view3d")]
-use super::{Bvh, Geometrie, MeshId, NoeudGpu, Style, View3d};
+use super::{Bvh, Geometrie, MeshId, NoeudGpu, RectLight, Style, View3d};
 
 #[cfg(feature = "view3d")]
 const SOURCE: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/view3d/rendu.wgsl"));
@@ -78,8 +78,60 @@ struct UniformeRt {
     tailles: [u32; 4],
     // La face de coupe : x son opacite (`set_section_cap_opacity`).
     remplissage: [f32; 4],
-    // y : la graine de l'image, melangee (0 : la suite d'origine).
+    // x : lumieres ; y : la graine de l'image, melangee (0 : la suite d'origine).
     reglages: [u32; 4],
+    // La lentille : rayon, mise au point, plan proche (le long du regard).
+    optique: [f32; 4],
+    // Le regard ; la droite et le haut de l'image, longs du rayon de la lentille.
+    avant: [f32; 4],
+    lentille_u: [f32; 4],
+    lentille_v: [f32; 4],
+    lampes: [LampeRt; LAMPES],
+}
+
+/// Les lumieres que le shader connait (la taille de `Rt::lampes`).
+#[cfg(feature = "view3d")]
+pub(crate) const LAMPES: usize = 32;
+
+/// Une lumiere rectangulaire (`rendu.wgsl`, `Lampe`).
+#[cfg(feature = "view3d")]
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct LampeRt {
+    centre: [f32; 4],
+    normale: [f32; 4],
+    u: [f32; 4],
+    v: [f32; 4],
+    du: [f32; 4],
+    dv: [f32; 4],
+    couleur: [f32; 4],
+}
+
+#[cfg(feature = "view3d")]
+impl LampeRt {
+    /// `None` : rien a eclairer (eteinte, sans surface, valeurs non finies).
+    fn de(l: &RectLight, exposition: f32) -> Option<Self> {
+        let (c, u, v) = (Vec3::from(l.center), Vec3::from(l.half_u), Vec3::from(l.half_v));
+        let n = u.cross(v);
+        let aire = 4.0 * n.length();
+        let n = n.normalize_or_zero();
+        let couleur = l.color.map(|x| x.clamp(0.0, 1.0).powf(2.2) * l.intensity * exposition);
+        let y = 0.2126 * couleur[0] + 0.7152 * couleur[1] + 0.0722 * couleur[2];
+        if !c.is_finite() || !u.is_finite() || !v.is_finite() || n == Vec3::ZERO || !aire.is_finite() || !y.is_finite() || y <= 0.0 {
+            return None;
+        }
+        let (du, dv) = (v.cross(n), n.cross(u));
+        let (du, dv) = (du / du.dot(u), dv / dv.dot(v));
+        Some(LampeRt {
+            centre: c.extend(aire).into(),
+            normale: n.extend(l.two_sided as u32 as f32).into(),
+            u: u.extend(0.0).into(),
+            v: v.extend(0.0).into(),
+            du: du.extend(0.0).into(),
+            dv: dv.extend(0.0).into(),
+            couleur: [couleur[0], couleur[1], couleur[2], y],
+        })
+    }
 }
 
 /// La graine d'une image (`View3d::set_raytrace_seed`) telle que le shader la
@@ -652,7 +704,16 @@ pub(crate) class Traceur {
                 }
                 None => ([0.0; 4], [0.0; 4], false),
             };
-            let soleil = camera.soleil();
+            let soleil = vue.soleil_dir.unwrap_or_else(|| camera.soleil());
+            // L'exposition multiplie les sources, pas l'image : le fond et
+            // le sol gardent leur couleur, le plafond des lucioles la suit.
+            let e = vue.exposition;
+            let mut lampes = [bytemuck::Zeroable::zeroed(); LAMPES];
+            let allumees: Vec<LampeRt> = vue.lumieres.values().filter_map(|l| LampeRt::de(l, e)).take(LAMPES).collect();
+            lampes[..allumees.len()].copy_from_slice(&allumees);
+            let lentille = vue.lentille.unwrap_or(super::Lens { radius: 0.0, focus_distance: 1.0 });
+            let (pres, _) = camera.plans(centre, rayon);
+            let axe = |a: Vec3| (a * lentille.radius).extend(0.0).into();
             let diagonale = vue.boite().map(|(a, b)| (b - a).length()).unwrap_or(rayon * 2.0).max(1e-6);
             // Bits 8 a 23 : l'opacite du sol (`set_ground_opacity`), sur 65535.
             let opacite = (vue.opacite_sol.clamp(0.0, 1.0) * 65535.0).round() as u32;
@@ -664,11 +725,16 @@ pub(crate) class Traceur {
                 section,
                 cap,
                 soleil: [soleil.x, soleil.y, soleil.z, 2.5f32.to_radians().cos()],
-                scene: [diagonale * 2e-5, 0.85, 2.8, 0.9],
+                scene: [diagonale * 2e-5, 0.85, 2.8 * vue.soleil_force * e, 0.9 * vue.ciel_force * e],
                 compte: [0, 0, 0, drapeaux],
                 tailles: [instances.len() as u32, 0, 0, verre as u32],
                 remplissage: [vue.opacite_coupe, 0.0, 0.0, 0.0],
-                reglages: [0, melanger_graine(vue.graine), 0, 0],
+                reglages: [allumees.len() as u32, melanger_graine(vue.graine), 0, 0],
+                optique: [lentille.radius, lentille.focus_distance, pres, 0.0],
+                avant: camera.avant().extend(0.0).into(),
+                lentille_u: axe(camera.droite()),
+                lentille_v: axe(camera.haut()),
+                lampes,
             };
         }
         // L'historique du debruiteur (`rt_gestes`) : une image de geste lit

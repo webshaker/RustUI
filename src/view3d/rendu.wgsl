@@ -32,8 +32,32 @@ struct Rt {
     // La face de coupe : x son opacite (0 : la matiere coupee vue par l'envers
     // du fond ; 1 : la face pleine sur le plan ; entre les deux, au hasard).
     remplissage: vec4<f32>,
-    // y : la graine de l'image (`set_raytrace_seed`), melangee ; 0 : la suite d'origine.
+    // x : lumieres ; y : la graine de l'image (`set_raytrace_seed`), melangee ; 0 : la suite d'origine.
     reglages: vec4<u32>,
+    // La lentille : x son rayon (0 : aucune) ; y la distance de mise au
+    // point ; z celle du plan proche, d'ou partent les rayons (le long du regard).
+    optique: vec4<f32>,
+    // Le regard ; la droite et le haut de l'image, longs du rayon de la lentille.
+    avant: vec4<f32>,
+    lentille_u: vec4<f32>,
+    lentille_v: vec4<f32>,
+    lampes: array<Lampe, 32>,
+};
+
+// Une lumiere rectangulaire (`RectLight`).
+struct Lampe {
+    // w : son aire.
+    centre: vec4<f32>,
+    // Vers ce qu'elle eclaire ; w : 1, les deux cotes.
+    normale: vec4<f32>,
+    // Les demi-cotes, et de quoi trouver un point dessus : dot(q, du) et
+    // dot(q, dv) vont de -1 a 1 sur la lumiere (q : depuis le centre).
+    u: vec4<f32>,
+    v: vec4<f32>,
+    du: vec4<f32>,
+    dv: vec4<f32>,
+    // Sa radiance (lineaire, exposition comprise) ; w : sa luminance.
+    couleur: vec4<f32>,
 };
 
 struct Noeud {
@@ -326,6 +350,146 @@ fn passe(o: vec3<f32>, d: vec3<f32>) -> vec3<f32> {
     return g_passe;
 }
 
+// Le poids d'une lumiere dans le tirage, pour un point `p` de normale `n` :
+// sa puissance, attenuee par la distance a son point le plus proche. Jamais 0
+// si un de ses points peut eclairer p (sinon l'image serait trop sombre) : 0
+// seulement derriere elle, ou si elle est entiere sous l'horizon de p.
+fn poids_lampe(k: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let q = p - rt.lampes[k].centre.xyz;
+    let aire = rt.lampes[k].centre.w;
+    let u = rt.lampes[k].u.xyz;
+    let v = rt.lampes[k].v.xyz;
+    if rt.lampes[k].normale.w < 0.5 && dot(q, rt.lampes[k].normale.xyz) <= 0.0 {
+        return 0.0;
+    }
+    if abs(dot(n, u)) + abs(dot(n, v)) - dot(n, q) <= 0.0 {
+        return 0.0;
+    }
+    let r = q - u * clamp(dot(q, rt.lampes[k].du.xyz), -1.0, 1.0) - v * clamp(dot(q, rt.lampes[k].dv.xyz), -1.0, 1.0);
+    return rt.lampes[k].couleur.w * aire / (dot(r, r) + aire);
+}
+
+struct Choix {
+    // 0xffffffff : aucune.
+    lampe: u32,
+    // La densite du tirage de la direction (par angle solide).
+    densite: f32,
+    distance: f32,
+    d: vec3<f32>,
+};
+
+// La densite par angle solide d'un point de la lumiere k, a la distance t
+// dans la direction d, la lumiere etant tiree avec la probabilite prob.
+fn densite_lampe(k: u32, prob: f32, d: vec3<f32>, t: f32) -> f32 {
+    return prob * t * t / (rt.lampes[k].centre.w * max(abs(dot(d, rt.lampes[k].normale.xyz)), 1e-9));
+}
+
+// Une seule lumiere par impact, tiree selon son poids, puis un point dessus :
+// le cout ne grandit presque pas avec leur nombre.
+fn tirer_lampe(p: vec3<f32>, n: vec3<f32>) -> Choix {
+    var c = Choix(0xffffffffu, 0.0, 0.0, n);
+    var total = 0.0;
+    var poids = 0.0;
+    var x = hasard();
+    let s = hasard() * 2.0 - 1.0;
+    let r = hasard() * 2.0 - 1.0;
+    for (var k = 0u; k < rt.reglages.x; k = k + 1u) {
+        let w = poids_lampe(k, p, n);
+        if w <= 0.0 {
+            continue;
+        }
+        total = total + w;
+        let part = w / total;
+        if x < part {
+            c.lampe = k;
+            poids = w;
+            x = x / part;
+        } else {
+            x = (x - part) / (1.0 - part);
+        }
+    }
+    if c.lampe == 0xffffffffu {
+        return c;
+    }
+    let q = rt.lampes[c.lampe].centre.xyz + rt.lampes[c.lampe].u.xyz * s + rt.lampes[c.lampe].v.xyz * r - p;
+    c.distance = length(q);
+    c.d = q / max(c.distance, 1e-20);
+    if rt.lampes[c.lampe].normale.w < 0.5 && dot(c.d, rt.lampes[c.lampe].normale.xyz) >= 0.0 {
+        c.lampe = 0xffffffffu;
+        return c;
+    }
+    c.densite = densite_lampe(c.lampe, poids / total, c.d, c.distance);
+    return c;
+}
+
+// La densite qu'aurait donnee tirer_lampe(p, n) a la direction d, qui
+// rencontre la lumiere k a la distance t.
+fn densite_du_tirage(k: u32, p: vec3<f32>, n: vec3<f32>, d: vec3<f32>, t: f32) -> f32 {
+    var total = 0.0;
+    for (var j = 0u; j < rt.reglages.x; j = j + 1u) {
+        total = total + poids_lampe(j, p, n);
+    }
+    return densite_lampe(k, poids_lampe(k, p, n) / max(total, 1e-30), d, t);
+}
+
+struct Vue {
+    t: f32,
+    lampe: u32,
+};
+
+// La premiere lumiere le long du rayon, entre tmin et tmax.
+fn toucher_lampes(o: vec3<f32>, d: vec3<f32>, tmin: f32, tmax: f32) -> Vue {
+    var vue = Vue(tmax, 0xffffffffu);
+    for (var k = 0u; k < rt.reglages.x; k = k + 1u) {
+        let nl = rt.lampes[k].normale;
+        let c = dot(d, nl.xyz);
+        if abs(c) < 1e-9 || (nl.w < 0.5 && c > 0.0) {
+            continue;
+        }
+        let t = dot(rt.lampes[k].centre.xyz - o, nl.xyz) / c;
+        if t <= tmin || t >= vue.t {
+            continue;
+        }
+        let q = o + d * t - rt.lampes[k].centre.xyz;
+        if abs(dot(q, rt.lampes[k].du.xyz)) <= 1.0 && abs(dot(q, rt.lampes[k].dv.xyz)) <= 1.0 {
+            vue = Vue(t, k);
+        }
+    }
+    return vue;
+}
+
+// Ce qui arrive en p de la lumiere tiree : 0 si une piece ou une autre
+// lumiere la cache, attenue par les verres traverses.
+fn passe_lampe(p: vec3<f32>, c: Choix) -> vec3<f32> {
+    // Une lumiere posee contre une paroi n'est pas cachee par elle.
+    let tmax = c.distance - 2.0 * rt.scene.x;
+    if toucher_lampes(p, c.d, rt.scene.x, tmax).lampe != 0xffffffffu {
+        return vec3<f32>(0.0);
+    }
+    g_passe = vec3<f32>(1.0);
+    if lancer(p, c.d, tmax, true).instance != 0xffffffffu {
+        return vec3<f32>(0.0);
+    }
+    return g_passe;
+}
+
+// La densite (par angle solide) du reflet tire par vndf, de normale h.
+fn densite_reflet(n: vec3<f32>, v: vec3<f32>, h: vec3<f32>, a: f32) -> f32 {
+    let nh = max(dot(n, h), 0.0);
+    let nv = max(dot(n, v), 1e-4);
+    let a2 = a * a;
+    let dd = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * dd * dd) / ((1.0 + lambda_(nv, a)) * 4.0 * nv);
+}
+
+// Deux tirages peuvent trouver une lumiere : celui des lumieres et celui du
+// rebond. La part de celui de densite x quand l'autre a la densite y (les
+// deux parts font 1 : rien n'est compte deux fois).
+fn part_du_tirage(x: f32, y: f32) -> f32 {
+    let r = y / max(x, 1e-30);
+    return 1.0 / (1.0 + min(r * r, 1e30));
+}
+
 // Smith (GGX) : Lambda pour une direction de cosinus c a la normale.
 fn lambda_(c: f32, a: f32) -> f32 {
     let c2 = max(c * c, 1e-8);
@@ -429,6 +593,31 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
     let b = rt.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
     var o = a.xyz / a.w;
     var d = normalize(b.xyz / b.w - o);
+    // Le recul du plan proche a l'oeil, le long du rayon.
+    var recul = 0.0;
+    if rt.reglages.x > 0u {
+        recul = rt.optique.z / dot(d, rt.avant.xyz);
+    }
+    // La lentille : le rayon part d'un point de son disque et passe la ou
+    // celui du centre traverse le plan de mise au point. Celui des guides du
+    // debruiteur passe par le centre (des guides nets).
+    if rt.optique.x > 0.0 && !guide {
+        let ca = dot(d, rt.avant.xyz);
+        let foyer = o + d * ((rt.optique.y - rt.optique.z) / ca);
+        let r = sqrt(hasard());
+        let phi = 2.0 * PI * hasard();
+        let oeil = o - d * (rt.optique.z / ca) + rt.lentille_u.xyz * (r * cos(phi)) + rt.lentille_v.xyz * (r * sin(phi));
+        d = normalize(foyer - oeil);
+        recul = rt.optique.z / dot(d, rt.avant.xyz);
+        o = oeil + d * recul;
+    }
+    // Les lumieres : la densite du dernier rebond, s'il part d'un point ou
+    // une lumiere a deja ete tiree (celle qu'il touche se partage alors
+    // entre les deux tirages) ; -1 : aucune ne l'a ete depuis l'oeil (elle
+    // compte entiere) ; 0 : deja comptee, au travers du verre. Et la normale
+    // de ce point.
+    var densite = -1.0;
+    var n_depart = vec3<f32>(0.0, 0.0, 1.0);
     var lumiere = vec3<f32>(0.0);
     var poids = vec3<f32>(1.0);
     // La rugosite minimale du chemin (regularisation) : elle ne fait que
@@ -453,6 +642,15 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         // ni une vitre ; les passages par le verre n'y comptent pas.
         let apparent = rebond - miroirs - passages;
         let t = lancer(o, d, 1e30, false);
+        var vue = Vue(1e30, 0xffffffffu);
+        if rt.reglages.x > 0u {
+            var tmin = eps;
+            if rebond == 0 {
+                // Depuis l'oeil : le plan proche ne serre que les pieces.
+                tmin = min(eps, eps - recul);
+            }
+            vue = toucher_lampes(o, d, tmin, min(t.t + 2.0 * eps, 1e30));
+        }
         // Le sol (premier rayon, ou vu dans un miroir) : il ne recoit que les
         // ombres. Translucide (en fondu) : le rayon s'y arrete avec la
         // probabilite de son opacite, sinon il passe ; l'accumulation donne
@@ -466,7 +664,7 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         }
         if au_sol {
             let ts = (rt.fond.w - o.z) / d.z;
-            if ts < t.t {
+            if ts < t.t && ts < vue.t {
                 let p = o + d * ts;
                 let z = vec3<f32>(0.0, 0.0, 1.0);
                 let ls = dans_le_cone(rt.soleil.xyz, rt.soleil.w);
@@ -477,7 +675,18 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
                 let vu_c = passe(p + z * eps, lc);
                 let ciel_vu = max(vu_c.x, max(vu_c.y, vu_c.z));
                 let wc = rt.scene.w * 1.2;
-                let part = (ws * soleil_vu + wc * ciel_vu) / max(ws + wc, 1e-6);
+                var eclaire = ws * soleil_vu + wc * ciel_vu;
+                var possible = ws + wc;
+                if rt.reglages.x > 0u {
+                    let c = tirer_lampe(p + z * eps, z);
+                    if c.lampe != 0xffffffffu && c.d.z > 0.0 {
+                        let wl = rt.lampes[c.lampe].couleur.w * c.d.z / c.densite;
+                        let vu_l = passe_lampe(p + z * eps, c);
+                        eclaire = eclaire + wl * max(vu_l.x, max(vu_l.y, vu_l.z));
+                        possible = possible + wl;
+                    }
+                }
+                let part = eclaire / max(possible, 1e-6);
                 let sol = aces_inverse(rt.fond.rgb * mix(1.0, part, rt.scene.y));
                 if miroirs == 0 {
                     g_t = ts;
@@ -488,6 +697,17 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
                 g_albedo = poids * rt.fond.rgb;
                 return lumiere + poids * sol;
             }
+        }
+        if vue.lampe != 0xffffffffu {
+            // Une lumiere : le chemin s'arrete. C'est l'eclairage direct du
+            // point d'avant : plafonne comme lui.
+            var part = 1.0;
+            if densite == 0.0 {
+                part = 0.0;
+            } else if densite > 0.0 {
+                part = part_du_tirage(densite, densite_du_tirage(vue.lampe, o, n_depart, d, vue.t));
+            }
+            return lumiere + plafond(poids * rt.lampes[vue.lampe].couleur.rgb * part, max(apparent - 1, 0));
         }
         if t.instance == 0xffffffffu {
             if rebond == 0 {
@@ -663,13 +883,18 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             } else {
                 passages = passages + 1;
             }
+            if densite > 0.0 {
+                // Les ombres traversent le verre : la lumiere tiree au point
+                // d'avant est deja comptee.
+                densite = 0.0;
+            }
             continue;
         }
         // Le soleil (pas sur un miroir : il s'y voit en disque).
         let l = dans_le_cone(rt.soleil.xyz, rt.soleil.w);
         let nl = dot(n, l);
         var vu = vec3<f32>(0.0);
-        if !miroir && !traversant && nl > 0.0 {
+        if !miroir && !traversant && nl > 0.0 && rt.scene.z > 0.0 {
             vu = passe(po, l);
         }
         if vu.x > 0.0 || vu.y > 0.0 || vu.z > 0.0 {
@@ -690,6 +915,31 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         if metal > 0.0 {
             ps = mix(fv, 1.0, metal);
         }
+        // Les lumieres : une seule, tiree pour ce point.
+        let tirage = rt.reglages.x > 0u && !miroir && !traversant;
+        if tirage {
+            let c = tirer_lampe(po, n);
+            let nc = dot(n, c.d);
+            if c.lampe != 0xffffffffu && nc > 0.0 {
+                let vu_l = passe_lampe(po, c);
+                if vu_l.x > 0.0 || vu_l.y > 0.0 || vu_l.z > 0.0 {
+                    let h = normalize(v + c.d);
+                    var speculaire = vec3<f32>(ggx(n, v, c.d, a, f0));
+                    if metal > 0.0 {
+                        speculaire = mix(speculaire, ggx(n, v, c.d, a, 1.0) * fresnel3(albedo, dot(v, h)), metal);
+                    }
+                    var diffus = albedo * ((1.0 - ps) / PI);
+                    // Le rebond pourrait aussi la trouver : chacun sa part
+                    // (sauf au dernier impact, sans rebond, et au travers du verre).
+                    if apparent < 2 && rebond + 1 < 3 + MIROIRS_MAX && vu_l.x >= 1.0 && vu_l.y >= 1.0 && vu_l.z >= 1.0 {
+                        speculaire = speculaire * part_du_tirage(c.densite, ps * densite_reflet(n, v, h, a));
+                        diffus = diffus * part_du_tirage(c.densite, (1.0 - ps) * nc / PI);
+                    }
+                    lumiere = lumiere + plafond(poids * (speculaire + diffus) * vu_l * rt.lampes[c.lampe].couleur.rgb * (nc / c.densite), apparent);
+                }
+            }
+            n_depart = n;
+        }
         if hasard() < ps {
             // Une normale visible (VNDF) : f cos / pdf = F G2 / G1 ; divise
             // par la probabilite du choix.
@@ -700,6 +950,9 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             // Sous la surface : G2 = 0, le chemin ne porte plus rien.
             if nl2 <= 0.0 {
                 break;
+            }
+            if tirage {
+                densite = max(ps * densite_reflet(n, v, h, a), 1e-20);
             }
             let nv = max(dot(n, v), 1e-4);
             let f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
@@ -719,6 +972,9 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             }
         } else {
             d = cosinus_hemisphere(n);
+            if tirage {
+                densite = max((1.0 - ps) * dot(n, d) / PI, 1e-20);
+            }
             poids = poids * albedo;
             rugosite_min = max(rugosite_min, 0.5);
         }

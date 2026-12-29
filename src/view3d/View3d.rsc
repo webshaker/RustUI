@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use glam::{Mat3, Mat4, Vec3};
 
 #[cfg(feature = "view3d")]
-use super::{Camera, Gpu, Image};
+use super::{Camera, Gpu, Image, Lens, LightId, RectLight};
 #[cfg(feature = "view3d")]
 import { ArbreRayons } from "./ArbreRayons.rsc";
 #[cfg(feature = "view3d")]
@@ -779,6 +779,16 @@ pub class View3d {
     pub(crate) opacite_sol: f32,
     /// Rendu : la graine du hasard (`set_raytrace_seed`).
     pub(crate) graine: u32,
+    /// Rendu : les lumieres (`add_light`).
+    pub(crate) lumieres: BTreeMap<LightId, RectLight>,
+    prochaine_lumiere: u64,
+    /// Rendu : le soleil (force, direction fixe), le ciel, l'exposition.
+    pub(crate) soleil_force: f32,
+    pub(crate) soleil_dir: Option<Vec3>,
+    pub(crate) ciel_force: f32,
+    pub(crate) exposition: f32,
+    /// Rendu : la profondeur de champ (`set_lens`).
+    pub(crate) lentille: Option<Lens>,
     /// Rendu : debruiter tant que les echantillons sont peu nombreux.
     pub(crate) debruiteur: bool,
     /// Rendu : tracer aussi pendant les gestes (sinon `Shaded`).
@@ -843,6 +853,13 @@ pub class View3d {
             hauteur_sol: 0.0,
             opacite_sol: 1.0,
             graine: 0,
+            lumieres: BTreeMap::new(),
+            prochaine_lumiere: 1,
+            soleil_force: 1.0,
+            soleil_dir: None,
+            ciel_force: 1.0,
+            exposition: 1.0,
+            lentille: None,
             debruiteur: true,
             rt_gestes: false,
             legende: None,
@@ -1261,6 +1278,102 @@ pub class View3d {
         self.graine
     }
 
+    /// Rendus traces (`RayTraced`, `RayTracedRt`) : ajoute une lumiere
+    /// rectangulaire ; elle se voit et eclaire, avec des ombres douces. Une
+    /// seule est tiree par impact : le temps de rendu depend peu de leur
+    /// nombre. Au plus `MAX_LIGHTS` allumees (les premieres ajoutees). Une
+    /// lumiere eteinte ou sans surface ne compte pas. Les autres styles les
+    /// ignorent, le cadrage (`fit_all`, `bounds`) aussi.
+    pub fn add_light(&mut self, light: RectLight) -> LightId {
+        let id = LightId(self.prochaine_lumiere);
+        self.prochaine_lumiere += 1;
+        self.lumieres.insert(id, light);
+        id
+    }
+
+    /// Change une lumiere (rien si elle a ete retiree).
+    pub fn set_light(&mut self, id: LightId, light: RectLight) {
+        if let Some(l) = self.lumieres.get_mut(&id) {
+            *l = light;
+        }
+    }
+
+    pub fn light(&self, id: LightId) -> Option<RectLight> {
+        self.lumieres.get(&id).copied()
+    }
+
+    pub fn lights(&self) -> Vec<LightId> {
+        self.lumieres.keys().copied().collect()
+    }
+
+    pub fn remove_light(&mut self, id: LightId) {
+        self.lumieres.remove(&id);
+    }
+
+    /// Les lumieres allumees que les rendus traces prennent, au plus.
+    pub const MAX_LIGHTS: usize = super::LAMPES;
+
+    /// Rendus traces : la force du soleil (1 par defaut ; 0 : eteint).
+    /// Negative ou non finie : 0 et 1.
+    pub fn set_sun_intensity(&mut self, k: f32) {
+        self.soleil_force = Self::force(k);
+    }
+
+    pub fn sun_intensity(&self) -> f32 {
+        self.soleil_force
+    }
+
+    /// Rendus traces : la direction vers le soleil, fixe dans la scene.
+    /// `None` (par defaut), nulle ou non finie : derriere l'epaule gauche de
+    /// l'observateur, il tourne avec la camera (comme en `Shadowed`, que ce
+    /// reglage ne change pas).
+    pub fn set_sun_direction(&mut self, toward_sun: Option<[f32; 3]>) {
+        self.soleil_dir = toward_sun.and_then(|d| Vec3::from(d).try_normalize());
+    }
+
+    /// Unitaire.
+    pub fn sun_direction(&self) -> Option<[f32; 3]> {
+        self.soleil_dir.map(Into::into)
+    }
+
+    /// Rendus traces : la force du ciel, la lumiere qui vient de partout
+    /// (1 par defaut ; 0 : eteint). Il ne change pas le fond (`set_background`).
+    pub fn set_sky_intensity(&mut self, k: f32) {
+        self.ciel_force = Self::force(k);
+    }
+
+    pub fn sky_intensity(&self) -> f32 {
+        self.ciel_force
+    }
+
+    /// Rendus traces : l'exposition, un facteur sur toute la lumiere (soleil,
+    /// ciel, lumieres) avant la courbe ACES ; 1 par defaut, 2 : un cran de
+    /// plus. Le fond et la couleur du sol, qui ne sont pas eclaires, n'en
+    /// changent pas.
+    pub fn set_exposure(&mut self, k: f32) {
+        self.exposition = Self::force(k);
+    }
+
+    pub fn exposure(&self) -> f32 {
+        self.exposition
+    }
+
+    fn force(k: f32) -> f32 {
+        if k.is_finite() { k.max(0.0) } else { 1.0 }
+    }
+
+    /// Rendus traces : la profondeur de champ (`None` par defaut : tout est
+    /// net). Les traits, reperes et etiquettes, dessines par-dessus, restent
+    /// nets. Un rayon nul ou une distance hors de portee (nulle, negative,
+    /// non finie) : comme `None`.
+    pub fn set_lens(&mut self, lens: Option<Lens>) {
+        self.lentille = lens.filter(|l| l.radius.is_finite() && l.radius > 0.0 && l.focus_distance.is_finite() && l.focus_distance > 0.0);
+    }
+
+    pub fn lens(&self) -> Option<Lens> {
+        self.lentille
+    }
+
     /// Rendus `Shadowed` et `RayTraced` : le sol (a z = 0, ou `set_ground_height`), qui ne montre que les ombres des
     /// pieces (oui par defaut ; vu d'en dessous, il n'y est pas).
     pub fn set_ground_shadows(&mut self, on: bool) {
@@ -1468,6 +1581,7 @@ pub class View3d {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         format!("{:?}{:?}{}{}{}{}", self.fond, self.coupe, self.sol, self.hauteur_sol, self.opacite_sol, self.opacite_coupe).hash(&mut h);
         self.graine.hash(&mut h);
+        format!("{:?}{:?}{}{}{}{:?}", self.lumieres, self.soleil_dir, self.soleil_force, self.ciel_force, self.exposition, self.lentille).hash(&mut h);
         for (id, m) in &self.maillages {
             (id.0, m.version, m.version_couleurs).hash(&mut h);
             format!("{:?}{:?}", m.instance, m.materiau).hash(&mut h);
@@ -3304,12 +3418,18 @@ mod tests {
         v.camera.distance *= 0.9;
         assert_ne!(v.signature_rt(), rt, "la camera relance l'accumulation");
         assert_eq!(v.signature_scene_rt(), scene, "la camera seule : une navigation");
-        let changements: [fn(&mut View3d, MeshId); 5] = [
+        let changements: [fn(&mut View3d, MeshId); 11] = [
             |v, id| v.set_instance(id, Instance { color: [0.1, 0.9, 0.1, 1.0], ..Default::default() }),
             |v, id| v.set_instance(id, Instance { transform: Mat4::from_translation(Vec3::X).to_cols_array_2d(), ..Default::default() }),
             |v, _| v.set_section(Some(Plane { point: [0.0; 3], normal: [1.0, 0.0, 0.0], cap_color: None })),
             |v, _| v.set_background([0.5, 0.5, 0.5, 1.0]),
             |v, _| v.set_raytrace_seed(7),
+            |v, _| _ = v.add_light(RectLight::default()),
+            |v, _| v.set_sun_intensity(0.5),
+            |v, _| v.set_sun_direction(Some([1.0, 0.0, 1.0])),
+            |v, _| v.set_sky_intensity(0.0),
+            |v, _| v.set_exposure(2.0),
+            |v, _| v.set_lens(Some(Lens { radius: 0.1, focus_distance: 3.0 })),
         ];
         for (k, changer) in changements.iter().enumerate() {
             let scene = v.signature_scene_rt();
@@ -3570,6 +3690,360 @@ mod tests {
                 // Pas 0 tout a fait : ACES decale un peu la moyenne d'un pixel bruite.
                 assert!(correlation.abs() < 0.15, "{style:?}, graines {a} et {b} : correlation {correlation:.3}");
                 assert!((moyenne(&images[a]) - moyenne(&images[b])).abs() < 0.5, "la meme image au grain pres");
+            }
+        }
+    }
+
+    /// Un plafonnier tourne vers le bas, de demi-cotes `x` et `y`.
+    fn plafonnier(c: [f32; 3], x: f32, y: f32, intensity: f32) -> RectLight {
+        RectLight { center: c, half_u: [0.0, y, 0.0], half_v: [x, 0.0, 0.0], intensity, ..Default::default() }
+    }
+
+    /// La luminance lineaire moyenne d'un carre de 5 x 5 pixels : l'inverse
+    /// de ce que fait l'affichage (ACES, puis sRGB).
+    fn radiance(i: &Image, x: u32, y: u32) -> f32 {
+        let mut s = 0.0;
+        for k in 0..25 {
+            let c = i.pixel(x + k % 5 - 2, y + k / 5 - 2)[1] as f32 / 255.0;
+            let c = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            let (a, b) = (2.43 * c - 2.51, 0.59 * c - 0.03);
+            s += (-b - (b * b - 4.0 * a * 0.14 * c).sqrt()) / (2.0 * a);
+        }
+        s / 25.0
+    }
+
+    /// Sans soleil, ni ciel, ni sol, brut, sur fond noir.
+    fn dans_le_noir(v: &mut View3d) {
+        v.set_sun_intensity(0.0);
+        v.set_sky_intensity(0.0);
+        v.set_ground_shadows(false);
+        v.set_raytrace_denoise(false);
+        v.set_background([0.0, 0.0, 0.0, 1.0]);
+    }
+
+    fn sans_carte() -> bool {
+        match View3d::new().render(16, 16, None) {
+            Err(e) if e.contains("adaptateur") => {
+                eprintln!("pas de GPU, test saute : {e}");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    const TRACES: [RenderStyle; 2] = [RenderStyle::RayTraced, RenderStyle::RayTracedRt];
+
+    /// `RectLight` : l'eclairement d'un plan mat est celui de la formule
+    /// exacte (facteur de forme d'un rectangle parallele), que la lumiere soit
+    /// large, fine, tres proche, d'un bloc ou en quatre morceaux ; et un metal
+    /// blanc sous une lumiere immense lui renvoie sa radiance (la lumiere
+    /// tiree et celle trouvee par le rebond comptent pour une, pas deux).
+    #[test]
+    fn lumiere_juste() {
+        if sans_carte() {
+            return;
+        }
+        // Vu de dessus, au travers du dos de la lumiere (invisible).
+        let plan = |matiere: Material, couleur: f32| {
+            let mut v = View3d::new();
+            poser_cube(&mut v, [0.0, 0.0, -0.1], [4.0, 4.0, 0.1], [couleur, couleur, couleur, 1.0], matiere);
+            dans_le_noir(&mut v);
+            v.set_view(StdView::Top);
+            let mut c = v.camera();
+            c.ortho = true;
+            v.set_camera(c);
+            v
+        };
+        let forme = |x: f32, y: f32| {
+            let (p, q) = ((1.0 + x * x).sqrt(), (1.0 + y * y).sqrt());
+            4.0 / std::f32::consts::TAU * (x / p * (y / p).atan() + y / q * (x / q).atan())
+        };
+        for style in TRACES {
+            for (x, y, h, l) in [(0.5, 0.5, 1.0, 2.0), (2.0, 2.0, 0.5, 0.6), (0.02, 1.5, 1.0, 30.0), (0.5, 0.5, 0.05, 0.6)] {
+                let attendu = 0.8f32.powf(2.2) * l * forme(x / h, y / h);
+                let mut un = plan(MAT, 0.8);
+                un.set_render_style(style);
+                let mut quatre = un.clone();
+                un.add_light(plafonnier([0.0, 0.0, h], x, y, l));
+                for (i, j) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+                    quatre.add_light(plafonnier([i * x, j * y, h], x * 0.5, y * 0.5, l));
+                }
+                for (nom, v) in [("une", un), ("quatre", quatre)] {
+                    let vu = radiance(&v.render_with_samples(200, 200, None, 256).unwrap(), 100, 100);
+                    eprintln!("{style:?} {nom:6} {x} x {y} a {h} : {vu:.4} pour {attendu:.4}");
+                    assert!((vu / attendu - 1.0).abs() < 0.03, "{style:?}, {nom}, {x} x {y} a {h} : {vu} pour {attendu}");
+                }
+            }
+            for rugosite in [0.12, 0.3, 0.5] {
+                let mut v = plan(Material { roughness: rugosite, metallic: 1.0, ..Default::default() }, 1.0);
+                v.set_render_style(style);
+                v.add_light(plafonnier([0.0, 0.0, 1.0], 200.0, 200.0, 0.4));
+                let vu = radiance(&v.render_with_samples(200, 200, None, 256).unwrap(), 100, 100);
+                eprintln!("{style:?} metal {rugosite} : {vu:.4} pour 0.4");
+                // Un peu moins que tout : les microfacettes se cachent entre elles.
+                assert!(vu < 0.41 && vu > 0.4 * (0.98 - 0.12 * rugosite), "{style:?}, metal de rugosite {rugosite} : {vu}");
+            }
+        }
+    }
+
+    /// Une boite fermee, vue de l'interieur, sans soleil ni ciel : noire sans
+    /// lumiere ; un bandeau au plafond l'eclaire, et l'ombre d'une plaque a
+    /// un bord d'autant plus doux que la plaque est loin du fond. L'exposition
+    /// dose l'ensemble. Les deux traces donnent la meme image.
+    #[test]
+    fn lumiere_dans_une_boite_fermee() {
+        if sans_carte() {
+            return;
+        }
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        std::fs::create_dir_all(&dossier).unwrap();
+        let boite = |hauteur: f32| {
+            let mut v = View3d::new();
+            poser_cube(&mut v, [0.0, 0.0, 2.0], [3.0, 3.0, 2.0], [0.8, 0.8, 0.8, 1.0], MAT);
+            poser_cube(&mut v, [-1.0, 0.0, hauteur], [1.0, 1.2, 0.02], ROUGE, MAT);
+            dans_le_noir(&mut v);
+            v.set_camera(Camera { target: [0.0, 0.0, 0.0], distance: 3.8, yaw: -90.0, pitch: 89.0, fov: 70.0, ortho: false });
+            v
+        };
+        // La largeur du bord de l'ombre, a droite de la plaque (pixels) :
+        // de 20 a 80 % entre l'ombre et la lumiere, sur des colonnes moyennees.
+        let bord = |i: &Image| {
+            let colonne = |x: u32| (0..61).map(|k| i.pixel(x, i.height / 2 - 30 + k)[1] as f32).sum::<f32>() / 61.0;
+            let c: Vec<f32> = (i.width / 2 + 1..i.width / 2 + 60).map(colonne).collect();
+            let (bas, haut) = (c.iter().copied().fold(f32::MAX, f32::min), c.iter().copied().fold(0.0, f32::max));
+            c.iter().filter(|x| **x > bas + 0.2 * (haut - bas) && **x < bas + 0.8 * (haut - bas)).count()
+        };
+        let mut rendus = vec![];
+        for style in TRACES {
+            let mut v = boite(0.1);
+            v.set_render_style(style);
+            let noire = v.render_with_samples(480, 360, None, 16).unwrap();
+            assert!(noire.rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]), "{style:?} : sans lumiere, tout est noir");
+            let mut bords = vec![];
+            for (nom, h) in [("pres", 0.1), ("loin", 0.8)] {
+                let mut v = boite(h);
+                v.set_render_style(style);
+                v.add_light(plafonnier([-1.6, 0.0, 3.99], 0.3, 1.5, 6.0));
+                let i = v.render_with_samples(480, 360, None, 512).unwrap();
+                i.save_png(dossier.join(format!("lumiere_{nom}_{style:?}.png"))).unwrap();
+                assert!(i.pixel(400, 180)[1] > 60, "{style:?} : le fond est eclaire, {:?}", i.pixel(400, 180));
+                bords.push(bord(&i));
+                if h < 0.5 {
+                    v.set_exposure(0.25);
+                    let sombre = v.render_with_samples(480, 360, None, 512).unwrap();
+                    let k = radiance(&i, 400, 180) / radiance(&sombre, 400, 180);
+                    assert!((k - 4.0).abs() < 0.25, "{style:?} : quatre fois moins expose, {k}");
+                }
+                rendus.push(i);
+            }
+            eprintln!("{style:?} : bord de l'ombre, plaque pres du fond {} pixels, loin {}", bords[0], bords[1]);
+            assert!(bords[1] >= bords[0] * 2 && bords[1] >= 4, "{style:?} : le bord s'adoucit avec la hauteur, {bords:?}");
+        }
+        for k in 0..2 {
+            let d = rendus[k].rgba.iter().zip(&rendus[k + 2].rgba).map(|(a, b)| (*a as f64 - *b as f64).abs()).sum::<f64>() / rendus[k].rgba.len() as f64;
+            assert!(d < 0.5, "la meme image avec et sans coeurs RT : ecart moyen {d}");
+        }
+    }
+
+    /// Un cylindre d'acier sous un bandeau : un reflet clair et allonge, sans
+    /// points isoles ; le bandeau lui-meme se voit, blanc.
+    #[test]
+    fn reflet_d_un_bandeau_sur_l_acier() {
+        if sans_carte() {
+            return;
+        }
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        std::fs::create_dir_all(&dossier).unwrap();
+        for style in TRACES {
+            let mut v = View3d::new();
+            poser_cube(&mut v, [0.0, 0.0, 2.0], [3.0, 3.0, 2.0], [0.8, 0.8, 0.8, 1.0], MAT);
+            // Couche sur X : le cote du cylindre vers le bandeau.
+            let c = v.add_mesh(cylindre_lisse(96));
+            v.set_instance(c, Instance { color: [0.75, 0.76, 0.78, 1.0], transform: (Mat4::from_translation(Vec3::new(0.0, 0.0, 1.0)) * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2) * Mat4::from_scale(Vec3::new(0.5, 0.5, 1.5))).to_cols_array_2d(), ..Default::default() });
+            v.set_instance_material(c, Material { roughness: 0.2, metallic: 1.0, ..Default::default() });
+            dans_le_noir(&mut v);
+            v.set_render_style(style);
+            v.add_light(plafonnier([0.0, 0.0, 3.9], 1.5, 0.04, 40.0));
+            v.set_camera(Camera { target: [0.0, 0.0, 1.9], distance: 2.9, yaw: -90.0, pitch: 0.0, fov: 75.0, ortho: false });
+            let i = v.render_with_samples(480, 360, None, 384).unwrap();
+            i.save_png(dossier.join(format!("lumiere_acier_{style:?}.png"))).unwrap();
+            // Le bandeau (vu de biais, fin) et la ligne la plus claire du cylindre.
+            let clair = |lignes: std::ops::Range<u32>| lignes.map(|y| (0..61).map(|k| i.pixel(210 + k, y)[1] as f32).sum::<f32>() / 61.0).fold(0.0, f32::max);
+            let bandeau_y = pixel_de(&v, 480.0, 360.0, Vec3::new(0.0, 0.0, 3.9)).1;
+            let blanc = clair(bandeau_y.saturating_sub(4)..bandeau_y + 5);
+            assert!(blanc > 240.0, "{style:?} : le bandeau se voit, {blanc}");
+            let (haut, bas) = (pixel_de(&v, 480.0, 360.0, Vec3::new(0.0, -0.3, 1.45)).1, pixel_de(&v, 480.0, 360.0, Vec3::new(0.0, -0.45, 0.8)).1);
+            let (reflet, corps) = (clair(haut.saturating_sub(12)..haut + 12), clair(bas..bas + 1));
+            eprintln!("{style:?} : bandeau {blanc:.0}, reflet {reflet:.0}, corps {corps:.0}");
+            assert!(reflet > corps + 40.0, "{style:?} : un reflet clair, {reflet} contre {corps}");
+            let y = |x: u32, z: u32| i.pixel(x, z)[..3].iter().map(|c| *c as i32).sum::<i32>() / 3;
+            let isoles = (1..359).flat_map(|z| (1..479).map(move |x| (x, z))).filter(|&(x, z)| y(x, z) > (0..9).filter(|k| *k != 4).map(|k| y(x + k % 3 - 1, z + k / 3 - 1)).max().unwrap() + 40).count();
+            assert_eq!(isoles, 0, "{style:?} : des points isoles");
+        }
+    }
+
+    /// Ou tombe le point `p` dans une image de `l` x `h`.
+    fn pixel_de(v: &View3d, l: f32, h: f32, p: Vec3) -> (u32, u32) {
+        let (centre, rayon) = v.sphere();
+        let c = v.camera.projection(l / h, centre, rayon) * v.camera.vue() * p.extend(1.0);
+        (((c.x / c.w + 1.0) * 0.5 * l) as u32, ((1.0 - c.y / c.w) * 0.5 * h) as u32)
+    }
+
+    /// Le cote d'un cylindre de rayon 1, de z = -1 a 1, et ses bouts ;
+    /// normales lisses sur le cote.
+    fn cylindre_lisse(n: u32) -> MeshData {
+        let (mut positions, mut normals, mut indices) = (vec![], vec![], vec![]);
+        for k in 0..=n {
+            let (s, c) = (k as f32 / n as f32 * std::f32::consts::TAU).sin_cos();
+            for (z, normale) in [(-1.0, [c, s, 0.0]), (1.0, [c, s, 0.0]), (-1.0, [0.0, 0.0, -1.0]), (1.0, [0.0, 0.0, 1.0])] {
+                positions.push([c, s, z]);
+                normals.push(normale);
+            }
+        }
+        for k in 0..n {
+            let (a, b) = (4 * k, 4 * (k + 1));
+            indices.extend([a, b, a + 1, a + 1, b, b + 1]);
+            if k > 0 {
+                indices.extend([2, b + 2, a + 2, 3, a + 3, b + 3]);
+            }
+        }
+        MeshData { positions, indices, normals: Some(normals), colors: None }
+    }
+
+    /// `set_lens` : des trois plaques, celle a la distance de mise au point
+    /// est nette, les autres floues, en perspective et en orthographique ;
+    /// une lentille minuscule ne change presque rien ; une lentille au rayon
+    /// nul est refusee.
+    #[test]
+    fn profondeur_de_champ() {
+        if sans_carte() {
+            return;
+        }
+        let dossier = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/view3d-tests");
+        std::fs::create_dir_all(&dossier).unwrap();
+        for style in TRACES {
+            for ortho in [false, true] {
+                let mut v = View3d::new();
+                // A 6, 10 et 16 de l'oeil (en y = -10), cote a cote a l'image.
+                let distances = [6.0f32, 10.0, 16.0];
+                for (k, d) in distances.iter().enumerate() {
+                    let e = if ortho { 1.0 } else { d / 10.0 };
+                    poser_cube(&mut v, [(k as f32 - 1.0) * 2.2 * e, d - 10.0 + 0.01, 0.0], [0.7 * e, 0.01, 0.7 * e], [0.9, 0.9, 0.9, 1.0], MAT);
+                }
+                v.set_background([0.0, 0.0, 0.0, 1.0]);
+                v.set_ground_shadows(false);
+                v.set_raytrace_denoise(false);
+                v.set_sun_direction(Some([0.0, -1.0, 0.3]));
+                v.set_render_style(style);
+                v.set_camera(Camera { target: [0.0; 3], distance: 10.0, yaw: -90.0, pitch: 0.0, fov: 30.0, ortho });
+                // Les pixels ni noirs ni pleins le long du bord gauche de chaque plaque.
+                let flous = |v: &View3d| {
+                    let i = v.render_with_samples(720, 480, None, 256).unwrap();
+                    [0.0f32, 1.0, 2.0].map(|k| {
+                        let x = pixel_de(v, 720.0, 480.0, Vec3::new((k - 1.0) * 2.2 - 0.7, 0.0, 0.0)).0;
+                        let plein = i.pixel(x + 47, 240)[1] as f32;
+                        (x - 40..x + 40).filter(|&x| (0.1 * plein..0.9 * plein).contains(&(i.pixel(x, 240)[1] as f32))).count()
+                    })
+                };
+                let net = flous(&v);
+                assert!(net.iter().all(|n| *n <= 2), "{style:?} : sans lentille, tout est net : {net:?}");
+                for (k, d) in distances.iter().enumerate() {
+                    v.set_lens(Some(Lens { radius: 0.25, focus_distance: *d }));
+                    let f = flous(&v);
+                    eprintln!("{style:?}, ortho {ortho}, net a {d} : {f:?}");
+                    assert!((0..3).all(|j| if j == k { f[j] <= 2 } else { f[j] >= 5 }), "{style:?}, ortho {ortho}, net a {d} : {f:?}");
+                }
+                v.set_lens(Some(Lens { radius: 0.25, focus_distance: 10.0 }));
+                v.render_with_samples(720, 480, None, 256).unwrap().save_png(dossier.join(format!("lentille_{style:?}_{ortho}.png"))).unwrap();
+            }
+        }
+        let mut v = View3d::new();
+        v.set_lens(Some(Lens { radius: 0.0, focus_distance: 1.0 }));
+        assert_eq!(v.lens(), None);
+        v.set_lens(Some(Lens { radius: 1.0, focus_distance: f32::NAN }));
+        assert_eq!(v.lens(), None);
+    }
+
+    /// Une lumiere au travers d'une vitre : attenuee, comptee une seule fois.
+    /// Et seule au-dessus du sol : il garde la couleur du fond la ou rien ne
+    /// la cache, et porte l'ombre d'un cube.
+    #[test]
+    fn lumiere_au_travers_du_verre_et_sur_le_sol() {
+        if sans_carte() {
+            return;
+        }
+        for style in TRACES {
+            let mut v = View3d::new();
+            poser_cube(&mut v, [0.0, 0.0, -0.1], [4.0, 4.0, 0.1], [0.8, 0.8, 0.8, 1.0], MAT);
+            dans_le_noir(&mut v);
+            v.set_render_style(style);
+            v.set_view(StdView::Top);
+            v.add_light(plafonnier([0.0, 0.0, 1.0], 0.5, 0.5, 2.0));
+            // A cote : au centre, on verrait le reflet de la lumiere dans la vitre.
+            let (x, y) = pixel_de(&v, 200.0, 200.0, Vec3::new(1.6, 0.0, 0.0));
+            let sans = radiance(&v.render_with_samples(200, 200, None, 512).unwrap(), x, y);
+            poser_cube(&mut v, [0.0, 0.0, 0.5], [3.9, 3.9, 0.02], [1.0; 4], VITRE);
+            let avec = radiance(&v.render_with_samples(200, 200, None, 512).unwrap(), x, y);
+            eprintln!("{style:?} : au travers de la vitre (aller et retour) {:.3}", avec / sans);
+            // Quatre faces a 4 % ou un peu plus, moins ce qui revient par reflets.
+            assert!((0.75..0.95).contains(&(avec / sans)), "{style:?} : {avec} contre {sans}");
+
+            let mut v = View3d::new();
+            poser_cube(&mut v, [0.0, 0.0, 0.5], [0.5; 3], ROUGE, MAT);
+            v.set_background_preset(BackgroundPreset::LightGrey);
+            v.set_sun_intensity(0.0);
+            v.set_sky_intensity(0.0);
+            v.set_raytrace_denoise(false);
+            v.set_render_style(style);
+            v.add_light(plafonnier([-2.0, 0.0, 3.0], 0.3, 0.3, 10.0));
+            v.set_camera(Camera { target: [0.0; 3], distance: 10.0, yaw: -90.0, pitch: 89.0, fov: 35.0, ortho: false });
+            let i = v.render_with_samples(480, 360, None, 256).unwrap();
+            let (libre, ombre) = (pixel_de(&v, 480.0, 360.0, Vec3::new(0.0, 2.0, 0.0)), pixel_de(&v, 480.0, 360.0, Vec3::new(0.7, 0.0, 0.0)));
+            let (libre, ombre) = (i.pixel(libre.0, libre.1), i.pixel(ombre.0, ombre.1));
+            assert!((libre[0] as i32 - 204).abs() <= 3 && (libre[2] as i32 - 212).abs() <= 3, "{style:?} : le sol eclaire a la couleur du fond, {libre:?}");
+            assert!(ombre[0] < 130, "{style:?} : l'ombre du cube, {ombre:?}");
+        }
+    }
+
+    /// Mesure (a la main, en release) : le temps d'une image de 64
+    /// echantillons (1280 x 720, 250 000 triangles dans une boite fermee)
+    /// selon le nombre de lumieres. Au mieux de cinq, a tour de role (une
+    /// autre charge de la carte touche tous les cas pareil).
+    /// `cargo test --release --features "view3d testing" --lib mesure_des_lumieres -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn mesure_des_lumieres() {
+        let mut v = View3d::new();
+        v.add_mesh(sphere_250k());
+        let (a, b) = v.bounds().unwrap();
+        let r = (b[0] - a[0]) * 0.5;
+        poser_cube(&mut v, [0.0, 0.0, 0.0], [4.0 * r, 4.0 * r, 2.0 * r], [0.8, 0.8, 0.8, 1.0], MAT);
+        v.set_ground_shadows(false);
+        v.set_camera(Camera { target: [0.0; 3], distance: 3.5 * r, yaw: -80.0, pitch: 10.0, fov: 50.0, ortho: false });
+        for style in TRACES {
+            v.set_render_style(style);
+            let nombres = [0usize, 1, 4, 8, 32];
+            let vues: Vec<View3d> = nombres
+                .iter()
+                .map(|&n| {
+                    let mut v = v.clone();
+                    v.set_sun_intensity(if n == 0 { 1.0 } else { 0.0 });
+                    for k in 0..n {
+                        v.add_light(plafonnier([(k as f32 + 0.5) / n as f32 * 6.0 * r - 3.0 * r, 0.0, 1.98 * r], 0.05 * r, 2.0 * r, 10.0));
+                    }
+                    v
+                })
+                .collect();
+            let mut temps = [f64::MAX; 5];
+            for _ in 0..5 {
+                for (v, t) in vues.iter().zip(&mut temps) {
+                    let debut = std::time::Instant::now();
+                    v.render_with_samples(1280, 720, None, 64).unwrap();
+                    *t = t.min(debut.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            for (n, t) in nombres.iter().zip(temps) {
+                eprintln!("{style:?}, {n:2} lumieres{} : {t:.0} ms", if *n == 0 { " (soleil)" } else { "" });
             }
         }
     }
