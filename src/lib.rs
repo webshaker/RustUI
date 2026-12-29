@@ -84,7 +84,7 @@ pub use application::{AppResult, AppWindow, Application, exit, new_app};
 
 // Application decrite par ecrans : fenetre, ecrans, decoupages, panneaux remplis
 // par des fonctions, actions qui modifient directement les donnees.
-pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, ImageMenu, Input, MenuBar, MenuBuilder, MenuButton, Panel, Screen, Splitter, SubMenu, Grid, GridButton, GridClick, GridRow, RowStyle, TableCell, TableColumn, Tabs, TabsPosition, Text, Window};
+pub use screens::{Button, CheckBox, ContextMenu, Direction, Group, ImageMenu, Input, MenuBar, MenuBuilder, MenuButton, Panel, Screen, Splitter, SubMenu, Switch, Grid, GridButton, GridClick, GridRow, RowStyle, TableCell, TableColumn, Tabs, TabsPosition, Text, Window};
 #[cfg(any(feature = "view3d", feature = "view2d"))]
 pub use screens::Corner;
 pub use screens::{Stage, Timing, TimingKind, View3dTiming};

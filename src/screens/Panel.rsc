@@ -23,6 +23,7 @@ use crate::colors::*;
 use crate::tree::{Expanded, Node};
 import { Button, CheckBox, Input, Text } from "./items.rsc";
 import { Mesure } from "./Mesure.rsc";
+import { Switch } from "./Switch.rsc";
 import { Tabs, TabsPosition } from "./Tabs.rsc";
 import { TableColumn } from "./TableColumn.rsc";
 import { Grid, GridClick, MARGE_PANNEAU } from "./Grid.rsc";
@@ -122,6 +123,7 @@ pub(crate) enum Item<'a, D> {
     Button(Button),
     Input(Input),
     Check(CheckBox),
+    Switch(Switch),
     Group(Group<'a, D>),
     Tabs(Tabs<'a>),
     Element(Element<'a, Msg>),
@@ -144,6 +146,7 @@ impl<'a, D> Item<'a, D> {
             Item::Button(b) => b.view(),
             Item::Input(i) => i.view(),
             Item::Check(c) => c.view(),
+            Item::Switch(s) => s.view(),
             Item::Group(g) => g.view(),
             Item::Tabs(t) => t.view(),
             Item::Element(e) => e,
@@ -364,6 +367,22 @@ pub class Panel<'a, D> {
         self.items.push(Item::Check(CheckBox { label, checked, action: i, text_size: 13 }));
         match self.items.last_mut() {
             Some(Item::Check(c)) => c,
+            _ => unreachable!(),
+        }
+    }
+
+    /// Un interrupteur entre deux choix, un texte de chaque cote d'une pilule ;
+    /// `on_right` : celui de droite est choisi. Cliquer un texte choisit son
+    /// cote, cliquer la pilule bascule ; `on_change` recoit vrai pour la
+    /// droite. Un texte vide n'est pas affiche : l'interrupteur devient un
+    /// marche / arret (pilule grise a gauche), et son seul texte bascule.
+    pub fn add_switch(&mut self, left: impl Into<String>, right: impl Into<String>, on_right: bool, on_change: impl Fn(&mut D, bool) + 'static) -> &mut Switch {
+        let i = enregistrer(self.actions, Action::Toggle(Box::new(on_change)));
+        let s = Switch::new(left.into(), right.into(), on_right, i);
+        nommer_cible(i, || format!("interrupteur « {} »", s.libelle()));
+        self.items.push(Item::Switch(s));
+        match self.items.last_mut() {
+            Some(Item::Switch(s)) => s,
             _ => unreachable!(),
         }
     }

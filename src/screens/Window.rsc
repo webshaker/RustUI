@@ -2174,6 +2174,7 @@ mod tests {
         prepare: u32,
         nom: String,
         fin: bool,
+        groupes: bool,
         onglet: usize,
         actions: u32,
     }
@@ -2191,6 +2192,8 @@ mod tests {
                 if k == 0 {
                     p.add_input("Nom", &d.nom, |d: &mut DocAuto, t| d.nom = t);
                     p.add_checkbox("Finition", d.fin, |d: &mut DocAuto, v| d.fin = v);
+                    p.add_switch("Separes", "Groupes", d.groupes, |d: &mut DocAuto, v| d.groupes = v);
+                    p.add_switch("", "Grille", false, |_, _| panic!("grise")).enabled(false);
                 }
             });
         });
@@ -2226,6 +2229,24 @@ mod tests {
             UiReply::Tree(a) => a,
             r => panic!("pas un arbre : {r:?}"),
         }
+    }
+
+    /// L'interrupteur : son etat dans l'arbre, le choisir, le basculer.
+    #[test]
+    fn automatisation_d_un_interrupteur() {
+        let mut m = moteur_auto();
+        let a = arbre(&mut m);
+        let texte = a.to_text();
+        assert!(texte.contains("interrupteur « Separes / Groupes » = « Separes »"), "{texte}");
+        let id = |l: &str| a.find(&|n| n.kind == UiKind::Switch && n.label == l).expect("l'interrupteur").id;
+        let (choix, grise) = (id("Separes / Groupes"), id("Grille"));
+        assert_eq!(agir(&mut m, choix, UiAction::Check(true)), UiReply::Done);
+        assert!(m.doc.groupes);
+        let n = arbre(&mut m).get(choix).cloned().expect("le meme");
+        assert_eq!((n.value.as_deref(), n.selected), (Some("Groupes"), true));
+        assert_eq!(agir(&mut m, choix, UiAction::Click), UiReply::Done);
+        assert!(!m.doc.groupes);
+        assert_eq!(agir(&mut m, grise, UiAction::Click), UiReply::Disabled);
     }
 
     fn agir(m: &mut Moteur<DocAuto>, id: usize, action: UiAction) -> UiReply {

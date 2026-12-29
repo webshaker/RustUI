@@ -35,6 +35,10 @@ pub enum UiKind {
     Input,
     /// Une case a cocher (`selected` : cochee).
     CheckBox,
+    /// Un interrupteur entre deux choix (libelle : « gauche / droite » ;
+    /// valeur : le texte choisi ; `selected` : a droite). Un cote sans texte :
+    /// un marche / arret, sans valeur.
+    Switch,
     /// Des onglets : un `Tab` par onglet, puis le contenu de l'onglet actif.
     Tabs,
     /// Un onglet (`selected` : l'onglet actif).
@@ -65,6 +69,7 @@ impl UiKind {
             UiKind::Button => "bouton",
             UiKind::Input => "champ",
             UiKind::CheckBox => "case",
+            UiKind::Switch => "interrupteur",
             UiKind::Tabs => "onglets",
             UiKind::Tab => "onglet",
             UiKind::View => "vue",

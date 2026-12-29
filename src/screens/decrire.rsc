@@ -21,7 +21,7 @@ pub(crate) enum Agir {
     Clic(Msg),
     /// L'action (`Msg::Text`) d'un champ.
     Texte(usize),
-    /// L'action (`Msg::Toggle`) d'une case.
+    /// L'action (`Msg::Toggle`) d'une case ou d'un interrupteur.
     Coche(usize),
 }
 
@@ -103,6 +103,14 @@ pub(crate) fn decrire_elements<D>(p: &Panel<'_, D>) -> Vec<UiNode> {
             Item::Check(c) => {
                 let mut n = noeud(UiKind::CheckBox, c.label.clone(), Some(Agir::Coche(c.action)));
                 n.selected = c.checked;
+                n
+            }
+            Item::Switch(s) => {
+                let mut n = noeud(UiKind::Switch, s.libelle(), s.actif.then_some(Agir::Coche(s.action)));
+                n.value = s.choisi();
+                n.selected = s.on_right;
+                n.enabled = s.actif;
+                n.tooltip = s.tooltip.clone();
                 n
             }
             Item::Group(g) => {

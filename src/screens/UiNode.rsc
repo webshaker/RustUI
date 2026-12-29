@@ -17,7 +17,7 @@ pub struct UiNode {
     pub value: Option<String>,
     /// Faux : grise, refuse les actions.
     pub enabled: bool,
-    /// Coche, onglet actif, outil choisi.
+    /// Coche, onglet actif, outil choisi, interrupteur a droite.
     pub selected: bool,
     /// Le bouton principal (`Button::primary`).
     pub primary: bool,

@@ -20,9 +20,11 @@ pub enum UiRequest {
 /// Ce que l'on fait a un element.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UiAction {
-    /// Cliquer un bouton, un onglet, une entree de menu.
+    /// Cliquer un bouton, un onglet, une entree de menu ; basculer une case,
+    /// un interrupteur.
     Click,
-    /// Cocher (vrai) ou decocher une case.
+    /// Cocher (vrai) ou decocher une case ; choisir la droite (vrai) ou la
+    /// gauche d'un interrupteur.
     Check(bool),
     /// Remplacer le texte d'un champ.
     SetText(String),
