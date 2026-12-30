@@ -19,6 +19,8 @@ import { TexteCoupe } from "./TexteCoupe.rsc";
 import { BulleSiCoupe } from "./BulleSiCoupe.rsc";
 #[cfg(feature = "image")]
 import { EntreeImage } from "./ImageMenu.rsc";
+#[cfg(feature = "image")]
+import { icone } from "../widgets/Icone.rsc";
 import { nommer_cible } from "./chrono.rsc";
 
 /// Un texte.
@@ -346,18 +348,6 @@ impl Button {
             return crate::widgets::Deroulant::new(e, panneau_d_images(colonnes, entrees)).into();
         }
         e
-    }
-}
-
-/// L'image `chemin` en carre de `cote` pixels ; une place vide si le fichier
-/// n'existe pas. Le moteur logiciel d'iced 0.14 (tiny-skia : tests, machine
-/// sans GPU) panique au second dessin d'une image qu'il n'a pas pu lire.
-#[cfg(feature = "image")]
-fn icone<'a>(chemin: std::path::PathBuf, cote: u32, opacite: f32) -> Element<'a, Msg> {
-    if chemin.is_file() {
-        iced::widget::image(chemin).width(cote).height(cote).opacity(opacite).into()
-    } else {
-        Space::new().width(cote).height(cote).into()
     }
 }
 

@@ -32,6 +32,7 @@
 //! ne le signale.
 
 use std::borrow::Cow;
+use std::path::{Path, PathBuf};
 
 use iced::widget::container::Style;
 use iced::widget::{Space, button, column, container, mouse_area, row, text, tooltip};
@@ -41,6 +42,8 @@ use crate::separator::horizontal_separator;
 
 import { Chevron, LARGEUR_CHEVRON } from "./Chevron.rsc";
 import { Icone, MenuIcon } from "./Icone.rsc";
+#[cfg(feature = "image")]
+import { icone } from "./Icone.rsc";
 
 /// Hauteur de la barre : padding 4 + bouton (5 + texte 14 + 5) + 4 + separateur.
 const HAUTEUR_BARRE: f32 = 36.0;
@@ -61,25 +64,36 @@ pub class MenuItem<Message> {
     pub message: Option<Message>,
     /// Sous-menu : s'ouvre a droite au survol.
     pub children: Vec<MenuItem<Message>>,
+    /// Image devant le libelle (`MenuItem::icon`).
+    pub icon: Option<PathBuf>,
 
     pub fn new(label: impl Into<Cow<'static, str>>, message: Message) -> Self {
-        Self { label: label.into(), message: Some(message), children: vec![] }
+        Self { label: label.into(), message: Some(message), children: vec![], icon: None }
     }
 
     /// Un sous-menu ; grise s'il est vide.
     pub fn submenu(label: impl Into<Cow<'static, str>>, children: Vec<MenuItem<Message>>) -> Self {
-        Self { label: label.into(), message: None, children }
+        Self { label: label.into(), message: None, children, icon: None }
     }
 
     /// Actif seulement si la condition tient. Remplace les fermetures
     /// `si_projet(...)` que chaque appelant reecrivait.
     pub fn when(label: impl Into<Cow<'static, str>>, condition: bool, message: Message) -> Self {
-        Self { label: label.into(), message: condition.then_some(message), children: vec![] }
+        Self { label: label.into(), message: condition.then_some(message), children: vec![], icon: None }
+    }
+
+    /// Une image devant le libelle, en carre de 16 pixels, estompee si
+    /// l'entree est grisee. Des qu'une entree du menu en a une, les libelles
+    /// de toutes s'alignent apres la colonne des icones. Option `image`.
+    #[cfg(feature = "image")]
+    pub fn icon(mut self, path: impl Into<PathBuf>) -> Self {
+        self.icon = Some(path.into());
+        self
     }
 
     /// Un trait fin entre deux groupes d'entrees, sans action.
     pub fn separator() -> Self {
-        Self { label: Cow::Borrowed(SEPARATEUR), message: None, children: vec![] }
+        Self { label: Cow::Borrowed(SEPARATEUR), message: None, children: vec![], icon: None }
     }
 
     /// Vrai pour un separateur (`MenuItem::separator`).
@@ -139,6 +153,28 @@ pub(crate) fn texte_item<'a, Message: 'a>(label: &str, actif: bool) -> Element<'
     }
 }
 
+/// Cote de l'icone d'une entree : une ligne de texte, l'entree garde sa hauteur.
+pub(crate) const COTE_ICONE: f32 = 16.0;
+
+/// Ecart entre l'icone et le libelle.
+pub(crate) const ECART_ICONE: f32 = 8.0;
+
+/// Vrai si une entree a une icone : la colonne est alors reservee pour toutes.
+pub(super) fn colonne_icones<Message>(items: &[MenuItem<Message>]) -> bool {
+    items.iter().any(|i| i.icon.is_some())
+}
+
+/// L'icone d'une entree en carre de `cote`, a 35 % si elle est grisee (comme
+/// un bouton a image) ; sans icone, sa place vide.
+pub(crate) fn icone_item<'a, Message: 'a>(chemin: Option<&Path>, cote: f32, actif: bool) -> Element<'a, Message> {
+    #[cfg(feature = "image")]
+    if let Some(c) = chemin {
+        return icone(c.to_path_buf(), cote as u32, if actif { 1.0 } else { 0.35 });
+    }
+    let _ = (chemin, actif);
+    Space::new().width(cote).height(cote).into()
+}
+
 /// Largeur du texte d'une entree et de sa fleche, si elle ouvre un sous-menu.
 fn largeur_entree<Message>(item: &MenuItem<Message>) -> f32 {
     let fleche = if item.children.is_empty() { 0.0 } else { ECART_RACCOURCI + LARGEUR_CHEVRON };
@@ -149,28 +185,32 @@ fn largeur_entree<Message>(item: &MenuItem<Message>) -> f32 {
 ///
 /// Partage entre les deux parce qu'ils rendaient le **meme** bouton a un
 /// padding pres, et qu'une divergence de style entre le menu et le clic droit
-/// se serait vue sans qu'on sache pourquoi.
+/// se serait vue sans qu'on sache pourquoi. `icones` : voir `colonne_icones`.
 pub(super) fn item_button<'a, Message: Clone + 'a>(
     item: &MenuItem<Message>,
+    icones: bool,
     padding: [u16; 2],
 ) -> Element<'a, Message> {
-    bouton_entree(&item.label, item.message.clone(), !item.children.is_empty(), padding)
+    bouton_entree(item, item.message.clone(), icones, padding)
 }
 
-/// `fleche` : l'entree a un sous-menu, un chevron contre le bord droit.
+/// `item_button` avec un autre `message` que celui de l'entree (un sous-menu
+/// s'ouvre). Une entree a sous-menu porte un chevron contre le bord droit.
 fn bouton_entree<'a, Message: Clone + 'a>(
-    label: &str,
+    item: &MenuItem<Message>,
     message: Option<Message>,
-    fleche: bool,
+    icones: bool,
     padding: [u16; 2],
 ) -> Element<'a, Message> {
     let actif = message.is_some();
-    let texte = texte_item(label, actif);
-    let contenu = if fleche {
-        row![container(texte).width(Length::Fill), Chevron::new()].spacing(ECART_RACCOURCI).align_y(Alignment::Center).into()
-    } else {
-        texte
-    };
+    let mut contenu = texte_item(&item.label, actif);
+    if !item.children.is_empty() {
+        contenu = row![container(contenu).width(Length::Fill), Chevron::new()].spacing(ECART_RACCOURCI).align_y(Alignment::Center).into();
+    }
+    if icones {
+        let icone = icone_item(item.icon.as_deref(), COTE_ICONE, actif);
+        contenu = row![icone, container(contenu).width(Length::Fill)].spacing(ECART_ICONE).align_y(Alignment::Center).into();
+    }
     let mut b = button(contenu)
         .width(Length::Fill)
         .padding(padding)
@@ -398,19 +438,27 @@ fn hauteur_entree<Message>(item: &MenuItem<Message>) -> f32 {
 /// entree de deroulant.
 const MARGES_ITEM: f32 = 42.0;
 
+/// `MARGES_ITEM`, et la colonne des icones s'il y en a une.
+fn marges_item(icones: bool) -> f32 {
+    MARGES_ITEM + if icones { COTE_ICONE + ECART_ICONE } else { 0.0 }
+}
+
 /// Largeur du deroulant d'un menu : 230, ou plus pour loger une entree a
-/// raccourci ou a sous-menu. Les autres ne l'elargissent pas (comme avant).
+/// raccourci ou a sous-menu, et toutes dans un menu a icones. Sinon, les
+/// autres ne l'elargissent pas (comme avant).
 fn largeur_deroulant<Message>(items: &[MenuItem<Message>]) -> f32 {
+    let icones = colonne_icones(items);
     items
         .iter()
-        .filter(|c| (c.label.contains('\t') || !c.children.is_empty()) && !c.is_separator())
-        .map(|c| largeur_entree(c) + MARGES_ITEM)
+        .filter(|c| (icones || c.label.contains('\t') || !c.children.is_empty()) && !c.is_separator())
+        .map(|c| largeur_entree(c) + marges_item(icones))
         .fold(LARGEUR_DEROULANT, f32::max)
 }
 
 /// Largeur d'un sous-menu : 230, ou plus pour loger la plus longue entree.
 fn largeur_sous_menu<Message>(items: &[MenuItem<Message>]) -> f32 {
-    items.iter().filter(|c| !c.is_separator()).map(|c| largeur_entree(c) + MARGES_ITEM).fold(LARGEUR_DEROULANT, f32::max)
+    let marges = marges_item(colonne_icones(items));
+    items.iter().filter(|c| !c.is_separator()).map(|c| largeur_entree(c) + marges).fold(LARGEUR_DEROULANT, f32::max)
 }
 
 /// Comme `menu_dropdown`, avec des sous-menus : survoler l'entree `k`, quelle
@@ -428,6 +476,7 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
         return Space::new().width(0).height(0).into();
     };
 
+    let icones = colonne_icones(&menus[i].items);
     let boutons: Vec<Element<'a, Message>> = menus[i]
         .items
         .iter()
@@ -440,19 +489,19 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
             if item.children.is_empty() {
                 // Son survol ferme le sous-menu ouvert : `ouvrir_sous(k)` pour
                 // une entree sans sous-menu n'en montre aucun.
-                return mouse_area(item_button(item, [8, 20])).on_enter(ouvrir_sous(k)).into();
+                return mouse_area(item_button(item, icones, [8, 20])).on_enter(ouvrir_sous(k)).into();
             }
             // Entree a sous-menu : active si une de ses entrees l'est, ouverte au survol.
             let actif = item.children.iter().any(|c| c.message.is_some());
-            let tete = bouton_entree(&item.label, actif.then(|| ouvrir_sous(k)), true, [8, 20]);
+            let tete = bouton_entree(item, actif.then(|| ouvrir_sous(k)), icones, [8, 20]);
             mouse_area(tete).on_enter(ouvrir_sous(k)).into()
         })
         .collect();
     let mut groupes = row![boite_menu(boutons, largeur_deroulant(&menus[i].items))];
     if let Some(k) = sous.filter(|k| menus[i].items.get(*k).is_some_and(|it| !it.children.is_empty())) {
         let enfants = &menus[i].items[k].children;
-        let largeur = largeur_sous_menu(enfants);
-        let boutons = enfants.iter().map(|c| if c.is_separator() { trait_separateur() } else { item_button(c, [8, 20]) }).collect();
+        let (largeur, icones) = (largeur_sous_menu(enfants), colonne_icones(enfants));
+        let boutons = enfants.iter().map(|c| if c.is_separator() { trait_separateur() } else { item_button(c, icones, [8, 20]) }).collect();
         // Colle au deroulant, en face de son entree (les separateurs au-dessus
         // sont moins hauts) : le passage de la souris ne rencontre aucune zone de fermeture.
         let haut: f32 = menus[i].items[..k].iter().map(hauteur_entree).sum();
@@ -537,7 +586,7 @@ mod tests {
         assert!((largeur_deroulant(&long) - attendu).abs() < 1e-3 && attendu > LARGEUR_DEROULANT);
         assert!((largeur_sous_menu(&long) - attendu).abs() < 1e-3);
         // Le rendu se construit, grise ou non.
-        let _ = item_button(&MenuItem::when("Nouveau\tCtrl+N", false, Essai(0)), [8, 20]);
+        let _ = item_button(&MenuItem::when("Nouveau\tCtrl+N", false, Essai(0)), false, [8, 20]);
         let m = vec![Menu::new("Fichier", long)];
         let _ = menu_dropdown(&m, Some(0), Essai(1));
     }
@@ -592,6 +641,77 @@ mod tests {
         let raccourci = fleche(0);
         assert!((raccourci.0.1 as f32 - droite).abs() <= 2.0, "la colonne des raccourcis : {:?}", raccourci.0);
         assert_eq!(fleche(3).2, 0, "pas de fleche sans sous-menu");
+    }
+
+    /// Des qu'une entree a une icone, la colonne est reservee pour toutes :
+    /// icones centrees en hauteur, estompees si l'entree est grisee, libelles
+    /// alignes ; un sous-menu sans icone garde son aspect. Lu dans le rendu.
+    #[cfg(all(feature = "testing", feature = "image"))]
+    #[test]
+    fn la_colonne_des_icones() {
+        // Un carre rouge plein, ecrit pour le test.
+        let chemin = std::env::temp_dir().join(format!("rustui_icone_{}.png", std::process::id()));
+        let mut rouge = tiny_skia::Pixmap::new(32, 32).unwrap();
+        rouge.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        rouge.save_png(&chemin).unwrap();
+        let menu = |icones: bool| {
+            let mettre = |i: MenuItem<Essai>| if icones { i.icon(&chemin) } else { i };
+            vec![Menu::new("Fichier", vec![
+                mettre(MenuItem::new("Lire\tCtrl+O", Essai(0))),
+                MenuItem::new("Lire", Essai(1)),
+                mettre(MenuItem::when("Lire", false, Essai(2))),
+                mettre(MenuItem::submenu("Lire", vec![MenuItem::new("Lire", Essai(3)), MenuItem::new("Lire", Essai(4)).icon(&chemin)])),
+            ])]
+        };
+        let dessiner = |icones: bool, nom: &str| {
+            let m = menu(icones);
+            let mut vue = menu_dropdown_sub(&m, Some(0), Some(3), Essai(9), Essai);
+            let image = crate::testing::capture::rendre(&mut vue, 500, 220);
+            if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+                image.save_png(std::path::Path::new(&d).join(nom)).unwrap();
+            }
+            image
+        };
+        let (avec, sans) = (dessiner(true, "menu_icones.png"), dessiner(false, "menu_sans_icones.png"));
+        std::fs::remove_file(&chemin).ok();
+        let h = 16.0 + 13.0 * 1.3;
+        let rvb = |image: &tiny_skia::Pixmap, x: u32, y: u32| {
+            let p = image.pixel(x, y).unwrap();
+            [p.red() as i32, p.green() as i32, p.blue() as i32]
+        };
+        // Colonne : decalage 4, bordure 1, padding 20.
+        let gauche = 25;
+        let lignes = |k: usize| (HAUTEUR_BARRE + k as f32 * h + 2.0) as u32..(HAUTEUR_BARRE + (k + 1) as f32 * h - 2.0) as u32;
+        let rougeur = |k: usize| {
+            let ys: Vec<u32> = lignes(k).filter(|&y| { let c = rvb(&avec, gauche + 8, y); c[0] - c[1] > 40 }).collect();
+            let milieu = HAUTEUR_BARRE + (k as f32 + 0.5) * h;
+            ys.first().map(|a| (ys.len(), (*a + ys[ys.len() - 1] + 1) as f32 / 2.0 - milieu, rvb(&avec, gauche + 8, milieu as u32)[0]))
+        };
+        for k in [0, 2, 3] {
+            let (n, ecart, _) = rougeur(k).unwrap();
+            assert!((15..=17).contains(&n) && ecart.abs() <= 1.0, "entree {k} : 16 px, centree ({n}, {ecart})");
+        }
+        assert!(rougeur(1).is_none(), "sans icone, la place reste vide");
+        let (vive, grisee) = (rougeur(0).unwrap().2, rougeur(2).unwrap().2);
+        assert!(vive > 240 && grisee < 150, "estompee : {vive} puis {grisee}");
+        // Le premier point clair d'un libelle, apres la colonne.
+        let debut = |image: &tiny_skia::Pixmap, k: usize, x0: u32| (x0..x0 + 150).find(|&x| lignes(k).any(|y| rvb(image, x, y)[1] > 90)).unwrap();
+        for k in 0..4 {
+            assert_eq!(debut(&avec, k, gauche + 17), debut(&sans, 0, gauche) + 24, "libelle {k} aligne");
+        }
+        // Le sous-menu du menu sans icones a la sienne : les colonnes sont independantes.
+        assert_eq!(debut(&sans, 1, gauche), debut(&sans, 0, gauche));
+        let sous = 4 + LARGEUR_DEROULANT as u32 + 21;
+        assert_eq!(debut(&sans, 3, sous) - sous, debut(&sans, 0, gauche) - gauche + 24);
+    }
+
+    /// Un menu a icones loge toutes ses entrees, colonne comprise.
+    #[cfg(feature = "image")]
+    #[test]
+    fn la_colonne_des_icones_compte_dans_la_largeur() {
+        let items = vec![MenuItem::new("Enregistrer sous un autre nom de fichier", Essai(0)), MenuItem::new("Lire", Essai(1)).icon("lire.png")];
+        let attendu = 40.0 * LARGEUR_CARACTERE + MARGES_ITEM + 24.0;
+        assert!((largeur_deroulant(&items) - attendu).abs() < 1e-3 && (largeur_sous_menu(&items) - attendu).abs() < 1e-3);
     }
 
     /// Un long libelle a sous-menu elargit le deroulant : la fleche ne le recouvre pas.

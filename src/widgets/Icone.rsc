@@ -101,3 +101,15 @@ impl<'a, Message, Theme, Renderer: iced::advanced::Renderer> From<Icone> for Ele
         Element::new(i)
     }
 }
+
+/// L'image `chemin` en carre de `cote` pixels ; une place vide si le fichier
+/// n'existe pas. Le moteur logiciel d'iced 0.14 (tiny-skia : tests, machine
+/// sans GPU) panique au second dessin d'une image qu'il n'a pas pu lire.
+#[cfg(feature = "image")]
+pub(crate) fn icone<'a, Message: 'a>(chemin: std::path::PathBuf, cote: u32, opacite: f32) -> Element<'a, Message> {
+    if chemin.is_file() {
+        iced::widget::image(chemin).width(cote).height(cote).opacity(opacite).into()
+    } else {
+        iced::widget::Space::new().width(cote).height(cote).into()
+    }
+}

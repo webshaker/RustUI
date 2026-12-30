@@ -17,7 +17,7 @@ use iced::widget::container::Style;
 use iced::widget::{Space, column, container, mouse_area};
 use iced::{Border, Element, Length, Padding, Point};
 use crate::colors::*;
-use crate::menu::{HAUTEUR_SEPARATEUR, MenuItem, item_button, largeur_texte, trait_separateur};
+use crate::menu::{HAUTEUR_SEPARATEUR, COTE_ICONE, ECART_ICONE, MenuItem, colonne_icones, item_button, largeur_texte, trait_separateur};
 
 /// Largeur de la boite ; plus, pour loger une entree a raccourci.
 pub(crate) const LARGEUR: f32 = 250.0;
@@ -44,11 +44,12 @@ pub fn context_menu<'a, Message: Clone + 'a>(
     fermer: Message,
 ) -> Element<'a, Message> {
     let hauteur = items.iter().map(|i| if i.is_separator() { HAUTEUR_SEPARATEUR } else { HAUTEUR_ITEM }).sum();
+    let icones = colonne_icones(&items);
     let boutons: Vec<Element<'a, Message>> =
-        items.iter().map(|item| if item.is_separator() { trait_separateur() } else { item_button(item, [7, 16]) }).collect();
-    // Les entrees sans tabulation n'elargissent pas la boite (comme avant).
-    let texte = items.iter().filter(|i| i.label.contains('\t') && !i.is_separator()).map(|i| largeur_texte(&i.label)).fold(0.0, f32::max);
-    poser(position, taille_fenetre, boutons, hauteur, largeur_boite(texte, 32.0), fermer, None)
+        items.iter().map(|item| if item.is_separator() { trait_separateur() } else { item_button(item, icones, [7, 16]) }).collect();
+    // Sans icones, les entrees sans tabulation n'elargissent pas la boite (comme avant).
+    let texte = items.iter().filter(|i| (icones || i.label.contains('\t')) && !i.is_separator()).map(|i| largeur_texte(&i.label)).fold(0.0, f32::max);
+    poser(position, taille_fenetre, boutons, hauteur, largeur_boite(texte, 32.0 + if icones { COTE_ICONE + ECART_ICONE } else { 0.0 }), fermer, None)
 }
 
 /// La boite des `lignes` (hauteur totale `hauteur`, sans les marges ; large

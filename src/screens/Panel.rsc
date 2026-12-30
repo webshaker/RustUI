@@ -1301,6 +1301,17 @@ pub class MenuBuilder<'b, 'a, D> {
         self
     }
 
+    /// Une image devant la derniere entree ajoutee (sous-menu compris), en
+    /// carre de 16 pixels, estompee si l'entree est grisee. Des qu'une entree
+    /// du menu en a une, tous les libelles s'alignent. Option `image`.
+    #[cfg(feature = "image")]
+    pub fn icon(self, path: impl Into<std::path::PathBuf>) -> Self {
+        if let Some(i) = self.bar.menus.last_mut().and_then(|m| m.items.last_mut()) {
+            i.icon = Some(path.into());
+        }
+        self
+    }
+
     /// Un sous-menu, ouvert a droite au survol ; `fill` y ajoute ses entrees.
     pub fn submenu(mut self, label: impl Into<std::borrow::Cow<'static, str>>, fill: impl FnOnce(&mut SubMenu<'a, D>)) -> Self {
         let mut s = SubMenu { items: vec![], actions: self.bar.actions };
@@ -1347,6 +1358,15 @@ pub class SubMenu<'a, D> {
         let label = label.into();
         nommer_cible(i, || format!("menu « {label} »"));
         self.items.push(crate::MenuItem::when(label, enabled, Msg::Action(i)));
+    }
+
+    /// Une image devant la derniere entree ajoutee : `s.item(..); s.icon(..);`
+    /// (voir `MenuBuilder::icon`). Option `image`.
+    #[cfg(feature = "image")]
+    pub fn icon(&mut self, path: impl Into<std::path::PathBuf>) {
+        if let Some(i) = self.items.last_mut() {
+            i.icon = Some(path.into());
+        }
     }
 
     /// Un trait fin entre deux groupes d'entrees (inerte).
