@@ -39,6 +39,7 @@ use iced::{Alignment, Border, Color, Element, Length, Padding};
 use crate::colors::*;
 use crate::separator::horizontal_separator;
 
+import { Chevron, LARGEUR_CHEVRON } from "./Chevron.rsc";
 import { Icone, MenuIcon } from "./Icone.rsc";
 
 /// Hauteur de la barre : padding 4 + bouton (5 + texte 14 + 5) + 4 + separateur.
@@ -138,6 +139,12 @@ pub(crate) fn texte_item<'a, Message: 'a>(label: &str, actif: bool) -> Element<'
     }
 }
 
+/// Largeur du texte d'une entree et de sa fleche, si elle ouvre un sous-menu.
+fn largeur_entree<Message>(item: &MenuItem<Message>) -> f32 {
+    let fleche = if item.children.is_empty() { 0.0 } else { ECART_RACCOURCI + LARGEUR_CHEVRON };
+    largeur_texte(&item.label) + fleche
+}
+
 /// Le bouton d'un item, pour un deroulant comme pour un menu contextuel.
 ///
 /// Partage entre les deux parce qu'ils rendaient le **meme** bouton a un
@@ -147,8 +154,24 @@ pub(super) fn item_button<'a, Message: Clone + 'a>(
     item: &MenuItem<Message>,
     padding: [u16; 2],
 ) -> Element<'a, Message> {
-    let actif = item.message.is_some();
-    let mut b = button(texte_item(&item.label, actif))
+    bouton_entree(&item.label, item.message.clone(), !item.children.is_empty(), padding)
+}
+
+/// `fleche` : l'entree a un sous-menu, un chevron contre le bord droit.
+fn bouton_entree<'a, Message: Clone + 'a>(
+    label: &str,
+    message: Option<Message>,
+    fleche: bool,
+    padding: [u16; 2],
+) -> Element<'a, Message> {
+    let actif = message.is_some();
+    let texte = texte_item(label, actif);
+    let contenu = if fleche {
+        row![container(texte).width(Length::Fill), Chevron::new()].spacing(ECART_RACCOURCI).align_y(Alignment::Center).into()
+    } else {
+        texte
+    };
+    let mut b = button(contenu)
         .width(Length::Fill)
         .padding(padding)
         .style(move |_theme, statut| {
@@ -163,7 +186,7 @@ pub(super) fn item_button<'a, Message: Clone + 'a>(
                 ..Default::default()
             }
         });
-    if let Some(message) = item.message.clone() {
+    if let Some(message) = message {
         b = b.on_press(message);
     }
     b.into()
@@ -376,18 +399,18 @@ fn hauteur_entree<Message>(item: &MenuItem<Message>) -> f32 {
 const MARGES_ITEM: f32 = 42.0;
 
 /// Largeur du deroulant d'un menu : 230, ou plus pour loger une entree a
-/// raccourci. Les entrees sans tabulation ne l'elargissent pas (comme avant).
+/// raccourci ou a sous-menu. Les autres ne l'elargissent pas (comme avant).
 fn largeur_deroulant<Message>(items: &[MenuItem<Message>]) -> f32 {
     items
         .iter()
-        .filter(|c| c.label.contains('\t') && !c.is_separator())
-        .map(|c| largeur_texte(&c.label) + MARGES_ITEM)
+        .filter(|c| (c.label.contains('\t') || !c.children.is_empty()) && !c.is_separator())
+        .map(|c| largeur_entree(c) + MARGES_ITEM)
         .fold(LARGEUR_DEROULANT, f32::max)
 }
 
 /// Largeur d'un sous-menu : 230, ou plus pour loger la plus longue entree.
 fn largeur_sous_menu<Message>(items: &[MenuItem<Message>]) -> f32 {
-    items.iter().filter(|c| !c.is_separator()).map(|c| largeur_texte(&c.label) + MARGES_ITEM).fold(LARGEUR_DEROULANT, f32::max)
+    items.iter().filter(|c| !c.is_separator()).map(|c| largeur_entree(c) + MARGES_ITEM).fold(LARGEUR_DEROULANT, f32::max)
 }
 
 /// Comme `menu_dropdown`, avec des sous-menus : survoler l'entree `k`, quelle
@@ -421,8 +444,8 @@ pub fn menu_dropdown_sub<'a, Message: Clone + 'a>(
             }
             // Entree a sous-menu : active si une de ses entrees l'est, ouverte au survol.
             let actif = item.children.iter().any(|c| c.message.is_some());
-            let tete = MenuItem { label: format!("{}  ›", item.label).into(), message: actif.then(|| ouvrir_sous(k)), children: vec![] };
-            mouse_area(item_button(&tete, [8, 20])).on_enter(ouvrir_sous(k)).into()
+            let tete = bouton_entree(&item.label, actif.then(|| ouvrir_sous(k)), true, [8, 20]);
+            mouse_area(tete).on_enter(ouvrir_sous(k)).into()
         })
         .collect();
     let mut groupes = row![boite_menu(boutons, largeur_deroulant(&menus[i].items))];
@@ -517,6 +540,68 @@ mod tests {
         let _ = item_button(&MenuItem::when("Nouveau\tCtrl+N", false, Essai(0)), [8, 20]);
         let m = vec![Menu::new("Fichier", long)];
         let _ = menu_dropdown(&m, Some(0), Essai(1));
+    }
+
+    /// Une entree a sous-menu porte un chevron contre le bord droit, sur la
+    /// colonne des raccourcis, centre en hauteur, gris si elle est grisee ;
+    /// une entree sans enfant n'en a pas. Lu dans le menu rendu.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn la_fleche_d_un_sous_menu_est_a_droite() {
+        let m = vec![Menu::new("Fichier", vec![
+            MenuItem::new("Enregistrer\tCtrl+S", Essai(0)),
+            MenuItem::submenu("Importer", vec![MenuItem::new("STL", Essai(1))]),
+            MenuItem::submenu("Exporter", vec![MenuItem::when("STL", false, Essai(2))]),
+            MenuItem::new("Quitter", Essai(3)),
+        ])];
+        let mut vue = menu_dropdown(&m, Some(0), Essai(9));
+        let image = crate::testing::capture::rendre(&mut vue, 300, 200);
+        if let Some(d) = std::env::var_os("RUSTUI_CAPTURE") {
+            image.save_png(std::path::Path::new(&d).join("menu_fleches.png")).unwrap();
+        }
+        // Une entree : padding 8, une ligne de 13 (interligne 1,3), padding 8.
+        let h = 16.0 + 13.0 * 1.3;
+        // Le bord droit du contenu : decalage 4, largeur 230, bordure 1, padding 20.
+        let droite = 4.0 + LARGEUR_DEROULANT - 1.0 - 20.0;
+        let lum = |x: u32, y: u32| {
+            let p = image.pixel(x, y).unwrap();
+            p.red() as i32 + p.green() as i32 + p.blue() as i32
+        };
+        // Le rectangle dessine dans les 12 derniers pixels de l'entree `k`, et son point le plus clair.
+        let fleche = |k: usize| {
+            let haut = HAUTEUR_BARRE + k as f32 * h;
+            let fond = lum(droite as u32 + 8, (haut + h / 2.0) as u32);
+            let (mut x, mut y, mut clair) = ((u32::MAX, 0), (u32::MAX, 0), 0);
+            for j in (haut + 2.0) as u32..(haut + h - 2.0) as u32 {
+                for i in droite as u32 - 12..droite as u32 + 8 {
+                    if lum(i, j) > fond + 60 {
+                        (x, y) = ((x.0.min(i), x.1.max(i + 1)), (y.0.min(j), y.1.max(j + 1)));
+                        clair = clair.max(lum(i, j));
+                    }
+                }
+            }
+            (x, y, clair, haut + h / 2.0)
+        };
+        let (active, grisee) = (fleche(1), fleche(2));
+        for (x, y, _, milieu) in [active, grisee] {
+            assert!((x.1 as f32 - droite).abs() <= 1.0, "contre le bord droit {droite} : {x:?}");
+            assert!((7..=9).contains(&(x.1 - x.0)) && (12..=14).contains(&(y.1 - y.0)), "8 x 13 : {x:?} {y:?}");
+            assert!(((y.0 + y.1) as f32 / 2.0 - milieu).abs() <= 1.0, "centre en hauteur {milieu} : {y:?}");
+        }
+        assert!(active.2 > 700 && grisee.2 < active.2 - 150, "blanche {} puis grise {}", active.2, grisee.2);
+        let raccourci = fleche(0);
+        assert!((raccourci.0.1 as f32 - droite).abs() <= 2.0, "la colonne des raccourcis : {:?}", raccourci.0);
+        assert_eq!(fleche(3).2, 0, "pas de fleche sans sous-menu");
+    }
+
+    /// Un long libelle a sous-menu elargit le deroulant : la fleche ne le recouvre pas.
+    #[test]
+    fn la_fleche_compte_dans_la_largeur() {
+        let long = vec![MenuItem::submenu("Exporter la selection en maillage", vec![MenuItem::new("STL", Essai(0))])];
+        let attendu = 33.0 * LARGEUR_CARACTERE + ECART_RACCOURCI + LARGEUR_CHEVRON + MARGES_ITEM;
+        assert!(attendu > LARGEUR_DEROULANT);
+        assert!((largeur_deroulant(&long) - attendu).abs() < 1e-3);
+        assert!((largeur_sous_menu(&long) - attendu).abs() < 1e-3);
     }
 
     /// `MenuItem::when` remplace les fermetures que chaque appelant reecrivait.
