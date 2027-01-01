@@ -1138,6 +1138,7 @@ pub(crate) class Primitif {
             let taille = viewport.physical_size();
             gpu.profondeur(device, taille.width, taille.height);
             let s = viewport.scale_factor();
+            Gpu::rendre_hors_ecran();
             gpu.preparer(device, queue, &self.vue, self.vue.id, [bounds.x * s, bounds.y * s, bounds.width * s, bounds.height * s], s);
             if let Some(d) = debut {
                 let preparations = self.vue.preparations.load(std::sync::atomic::Ordering::Relaxed);

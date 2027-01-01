@@ -809,6 +809,9 @@ pub class View3d {
     /// Les preparations de pieces en cours hors du fil de l'interface (la
     /// vue se redessine jusqu'a ce qu'elles soient pretes ; partage entre les copies).
     pub(crate) preparations: Arc<AtomicU32>,
+    /// Le jeton de la vue, partage entre ses copies : la derniere disparue,
+    /// le GPU rend ce qui etait a elle (`Vies`).
+    pub(crate) vie: Arc<()>,
     pub(crate) survol: bool,
     pub(crate) pointeur: bool,
     pub(crate) cles_navigation: bool,
@@ -869,6 +872,7 @@ pub class View3d {
             rt_compteur: Arc::new(AtomicU32::new(0)),
             rt_chrono: Arc::new(std::sync::Mutex::new(ChronoRt::default())),
             preparations: Arc::new(AtomicU32::new(0)),
+            vie: Arc::new(()),
             survol: true,
             pointeur: false,
             cles_navigation: true,

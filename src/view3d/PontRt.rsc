@@ -290,6 +290,23 @@ pub(crate) class PontRt {
         self.traceur.en_preparation(vue)
     }
 
+    /// La vue `vue` est detruite : plus rien a elle (sa cible : `cle`).
+    pub(crate) fn oublier_vue(&mut self, vue: u64, cle: u64) {
+        self.traceur.oublier_vue(vue, cle);
+        self.vues.remove(&cle);
+        // Ce device ne recoit plus rien si aucune autre vue ne s'y trace :
+        // rendre tout de suite ce que ses envois finis retenaient.
+        if let Ok(m) = Self::materiel() {
+            let _ = m.device.poll(wgpu::PollType::Poll);
+        }
+    }
+
+    /// Tests : ce qui est encore garde pour la vue `vue` (sa cible : `cle`).
+    #[cfg(test)]
+    pub(crate) fn gardes(&self, vue: u64, cle: u64) -> usize {
+        self.traceur.gardes(vue, cle) + usize::from(self.vues.contains_key(&cle))
+    }
+
     /// La vue `vue` n'est plus tracee par les coeurs RT.
     pub(crate) fn sans_attente(&mut self, vue: u64) {
         self.traceur.sans_attente(vue);

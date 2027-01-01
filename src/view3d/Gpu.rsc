@@ -341,6 +341,12 @@ struct Cible {
     vu: u64,
 }
 
+/// Le peripherique du rendu hors fenetre, cree au premier `View3d::render`.
+#[cfg(feature = "view3d")]
+type Materiel = Mutex<(wgpu::Device, wgpu::Queue, Gpu)>;
+#[cfg(feature = "view3d")]
+static MATERIEL: OnceLock<Result<Materiel, String>> = OnceLock::new();
+
 #[cfg(feature = "view3d")]
 pub(crate) class Gpu {
     srgb: bool,
@@ -358,6 +364,8 @@ pub(crate) class Gpu {
     // Traits par-dessus : toujours, la part visible, la part cachee (en pointille).
     dessus: [wgpu::RenderPipeline; 6],
     maillages: HashMap<(u64, MeshId), MaillageGpu>,
+    /// Les vues deja dessinees ici, pour rendre ce qui est aux detruites.
+    vies: super::Vies,
     cibles: HashMap<u64, Cible>,
     profondeur: Option<(wgpu::Texture, wgpu::TextureView)>,
     image: u64,
@@ -745,6 +753,7 @@ pub(crate) class Gpu {
             reperes,
             dessus,
             maillages: HashMap::new(),
+            vies: super::Vies::new(),
             cibles: HashMap::new(),
             profondeur: None,
             image: 0,
@@ -825,9 +834,56 @@ pub(crate) class Gpu {
         self.profondeur = Some((texture, vue));
     }
 
+    /// Rend tout ce qui etait aux vues detruites depuis la derniere image :
+    /// maillages, cibles, preparations en cours, rendu. Une vue seulement
+    /// cachee (un autre onglet) garde les siens.
+    fn rendre_les_detruites(&mut self) -> bool {
+        let mortes = self.vies.mortes();
+        for &(vue, cle) in &mortes {
+            self.maillages.retain(|k, _| k.0 != vue);
+            self.cibles.remove(&cle);
+            self.atelier_faces.oublier(|k| k.0 != vue);
+            self.atelier_aretes.oublier(|k| k.0 != vue);
+            self.atelier_fils.oublier(|k| k.0 != vue);
+            self.atelier_voisins.oublier(|k| k.0 != vue);
+            self.voisins.retain(|k, _| k.0 != vue);
+            if let Some(t) = &mut self.traceur {
+                t.oublier_vue(vue, cle);
+            }
+            if let Some(Some(p)) = &mut self.pont {
+                p.oublier_vue(vue, cle);
+            }
+        }
+        !mortes.is_empty()
+    }
+
+    /// Le meme menage dans le GPU du rendu hors fenetre, qui ne dessine
+    /// peut-etre plus. S'il dessine en ce moment, a la prochaine image.
+    pub(crate) fn rendre_hors_ecran() {
+        if let Some(Ok(m)) = MATERIEL.get()
+            && let Ok(mut verrou) = m.try_lock()
+        {
+            let (device, _, gpu) = &mut *verrou;
+            if gpu.rendre_les_detruites() {
+                let _ = device.poll(wgpu::PollType::Poll);
+            }
+        }
+    }
+
+    /// Tests : ce qui est encore garde pour la vue `vue` (sa cible : `cle`).
+    #[cfg(test)]
+    fn gardes(&self, vue: u64, cle: u64) -> usize {
+        let a_elle = |k: &(u64, MeshId)| k.0 == vue;
+        self.maillages.keys().filter(|k| a_elle(k)).count() + usize::from(self.cibles.contains_key(&cle)) + self.atelier_faces.en_cours(a_elle) + self.atelier_aretes.en_cours(a_elle)
+            + self.traceur.as_ref().map_or(0, |t| t.gardes(vue, cle)) + self.atelier_fils.en_cours(a_elle) + self.atelier_voisins.en_cours(a_elle) + self.voisins.keys().filter(|k| a_elle(k)).count()
+            + self.pont.as_ref().and_then(|p| p.as_ref()).map_or(0, |p| p.gardes(vue, cle))
+    }
+
     /// Charge ce qui a change et prepare les appels de la vue `cle`.
     /// `viewport` : sa place dans la cible, en pixels physiques.
     pub(crate) fn preparer(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, vue: &View3d, cle: u64, viewport: [f32; 4], echelle: f32) {
+        self.rendre_les_detruites();
+        self.vies.noter(vue, cle);
         self.image += 1;
         let image = self.image;
         let aspect = viewport[2] / viewport[3].max(1.0);
@@ -1401,7 +1457,7 @@ pub(crate) class Gpu {
         cible.viewport = viewport;
         cible.vu = image;
 
-        // Oublie ce qui n'a pas servi depuis longtemps (maillages retires, vues fermees).
+        // Oublie ce qui n'a pas servi depuis longtemps (maillages retires, vues cachees).
         self.maillages.retain(|_, g| image - g.vu < 600);
         self.cibles.retain(|_, c| image - c.vu < 600);
     }
@@ -1817,8 +1873,6 @@ pub(crate) class Gpu {
     /// Dessine `vue` hors fenetre, avec un peripherique a soi (cree une fois).
     /// `echantillons` : par pixel, en `RenderStyle::RayTraced`.
     pub(crate) fn hors_ecran(vue: &View3d, largeur: u32, hauteur: u32, echantillons: u32) -> Result<Image, String> {
-        type Materiel = Mutex<(wgpu::Device, wgpu::Queue, Gpu)>;
-        static MATERIEL: OnceLock<Result<Materiel, String>> = OnceLock::new();
         let materiel = MATERIEL.get_or_init(|| {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
             let adaptateur = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -2507,6 +2561,13 @@ impl iced::widget::shader::Pipeline for Gpu {
         surveiller(device, "fenetre");
         Gpu::new(device, format)
     }
+
+    /// A chaque image de la fenetre, meme sans vue 3D affichee : la derniere
+    /// vue fermee ne laisse rien non plus.
+    fn trim(&mut self) {
+        self.rendre_les_detruites();
+        Gpu::rendre_hors_ecran();
+    }
 }
 
 #[cfg(all(any(test, feature = "testing"), feature = "view3d"))]
@@ -3156,5 +3217,100 @@ mod preparation_differee {
                 assert!(t.version_preparee(k(cachees[3])).is_some());
             }
         }
+    }
+    /// Une vue detruite rend tout (maillages, cible, preparations en cours,
+    /// rendu) a l'image suivante d'une autre vue, avant comme apres la
+    /// livraison de ses maillages ; tant qu'une copie existe, elle garde tout.
+    /// Une vue cachee pendant ce temps est la des sa premiere image.
+    #[test]
+    fn une_vue_detruite_rend_tout_a_l_image_suivante() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor { backends: wgpu::Backends::all(), ..Default::default() });
+        let Ok(adaptateur) = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, force_fallback_adapter: false, compatible_surface: None })) else {
+            eprintln!("pas de GPU, test saute");
+            return;
+        };
+        let (device, queue) = pollster::block_on(adaptateur.request_device(&wgpu::DeviceDescriptor { label: None, required_features: wgpu::Features::empty(), required_limits: wgpu::Limits::default(), ..Default::default() })).unwrap();
+        let mut gpu = Gpu::new(&device, FORMAT_IMAGE);
+        gpu.profondeur(&device, 160, 120);
+        let image = |gpu: &mut Gpu, v: &View3d| gpu.preparer(&device, &queue, v, v.id, [0.0, 0.0, 160.0, 120.0], 1.0);
+        let attendre = |gpu: &mut Gpu, v: &View3d| {
+            for _ in 0..20_000 {
+                image(gpu, v);
+                if v.preparations.load(Relaxed) == 0 {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("preparations jamais finies");
+        };
+        let vue = |style: RenderStyle| {
+            let mut v = View3d::new();
+            v.set_render_style(style);
+            let id = v.add_mesh(grille(300));
+            v.set_instance(id, Instance { edges: true, ..Default::default() });
+            v.set_triangle_ids(id, Some(vec![1; 300 * 300 * 2]));
+            v.set_id_highlight(Some(crate::view3d::IdHighlight { meshes: vec![id], ids: vec![1], ..Default::default() }));
+            v
+        };
+        let autre = View3d::new();
+        for style in [RenderStyle::Shaded, RenderStyle::Wireframe, RenderStyle::RayTraced, RenderStyle::RayTracedRt] {
+            // Cachee ensuite, jamais detruite.
+            let cachee = vue(style);
+            attendre(&mut gpu, &cachee);
+            let garde = gpu.gardes(cachee.id, cachee.id);
+            assert!(garde >= 2, "{style:?} : {garde}");
+            for livree in [false, true] {
+                let v = vue(style);
+                let id = v.id;
+                image(&mut gpu, &v);
+                if livree {
+                    attendre(&mut gpu, &v);
+                } else {
+                    assert!(v.preparations.load(Relaxed) > 0, "{style:?} : travaux en cours");
+                }
+                let avant = gpu.gardes(id, id);
+                assert!(avant >= 2, "{style:?}, livree {livree} : {avant}");
+                // Une copie existe encore (celle de l'image en cours) : tout reste.
+                let copie = v.clone();
+                drop(v);
+                image(&mut gpu, &autre);
+                assert_eq!(gpu.gardes(id, id), avant, "{style:?}, livree {livree} : une copie la garde");
+                drop(copie);
+                image(&mut gpu, &autre);
+                assert_eq!(gpu.gardes(id, id), 0, "{style:?}, livree {livree} : tout est rendu");
+            }
+            // Remontree : rien a refaire.
+            assert_eq!(gpu.gardes(cachee.id, cachee.id), garde, "{style:?} : la cachee garde tout");
+            image(&mut gpu, &cachee);
+            assert_eq!(cachee.preparations.load(Relaxed), 0, "{style:?} : rien a preparer en la remontrant");
+        }
+    }
+
+    /// Le GPU du rendu hors fenetre rend lui aussi ce qui etait a une vue
+    /// detruite, sans attendre un autre rendu.
+    #[test]
+    fn une_vue_detruite_rend_aussi_le_hors_fenetre() {
+        let mut v = View3d::new();
+        v.add_mesh(grille(20));
+        if v.render(64, 48, None).is_err() {
+            eprintln!("pas de GPU, test saute");
+            return;
+        }
+        let (id, cle) = (v.id, u64::MAX - v.id);
+        let gardes = || MATERIEL.get().unwrap().as_ref().unwrap().lock().unwrap().2.gardes(id, cle);
+        assert!(gardes() > 0);
+        Gpu::rendre_hors_ecran();
+        assert!(gardes() > 0, "la vue existe encore");
+        drop(v);
+        // D'autres essais dessinent hors fenetre en meme temps : reessayer.
+        for _ in 0..2_000 {
+            Gpu::rendre_hors_ecran();
+            if gardes() == 0 {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("la vue detruite garde {} choses", gardes());
     }
 }

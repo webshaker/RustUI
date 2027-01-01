@@ -863,6 +863,20 @@ pub(crate) class Traceur {
         self.atelier.en_cours(|k| k.0 == vue) + self.attentes.get(&vue).copied().unwrap_or(0)
     }
 
+    /// La vue `vue` est detruite : plus rien a elle (sa cible : `cle`).
+    pub(crate) fn oublier_vue(&mut self, vue: u64, cle: u64) {
+        self.maillages.retain(|k, _| k.0 != vue);
+        self.atelier.oublier(|k| k.0 != vue);
+        self.attentes.remove(&vue);
+        self.vues.remove(&cle);
+    }
+
+    /// Tests : ce qui est encore garde pour la vue `vue` (sa cible : `cle`).
+    #[cfg(test)]
+    pub(crate) fn gardes(&self, vue: u64, cle: u64) -> usize {
+        self.maillages.keys().filter(|k| k.0 == vue).count() + self.atelier.en_cours(|k| k.0 == vue) + usize::from(self.attentes.contains_key(&vue)) + usize::from(self.vues.contains_key(&cle))
+    }
+
     /// La vue `vue` n'est plus tracee : ses pieces cachees n'attendent plus.
     pub(crate) fn sans_attente(&mut self, vue: u64) {
         self.attentes.remove(&vue);
