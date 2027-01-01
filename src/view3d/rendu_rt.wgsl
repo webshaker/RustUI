@@ -49,7 +49,10 @@ fn lancer(o: vec3<f32>, d: vec3<f32>, tmax: f32, ombre: bool) -> Touche {
             let dl = (inst.inv * vec4<f32>(d, 0.0)).xyz;
             let cn = abs(dot(normalize(cross(p1 - p0, p2 - p0)), normalize(dl)));
             let r0 = (inst.optique.z - 1.0) / (inst.optique.z + 1.0);
-            let fr = r0 * r0 + (1.0 - r0 * r0) * pow(1.0 - cn, 5.0);
+            var fr = r0 * r0 + (1.0 - r0 * r0) * pow(1.0 - cn, 5.0);
+            if voile(inst.optique) {
+                fr = 0.0;
+            }
             let u = c.barycentrics.x;
             let v = c.barycentrics.y;
             let w = 1.0 - u - v;
@@ -57,7 +60,7 @@ fn lancer(o: vec3<f32>, d: vec3<f32>, tmax: f32, ombre: bool) -> Touche {
             let c1 = sommets[inst.decalages.z + tri.y].couleur;
             let c2 = sommets[inst.decalages.z + tri.z].couleur;
             let teinte = lineaire(deballer(c0) * w + deballer(c1) * u + deballer(c2) * v) * lineaire(inst.teinte.rgb);
-            g_passe = g_passe * inst.optique.y * sqrt(teinte) * (1.0 - fr);
+            g_passe = g_passe * inst.optique.y * teinte_du_passage(teinte, inst.optique.w) * (1.0 - fr);
             if max(g_passe.x, max(g_passe.y, g_passe.z)) < 1e-3 {
                 rayQueryTerminate(&rq);
                 return Touche(c.t, k, it, u, v);

@@ -173,7 +173,7 @@ struct InstanceRt {
     teinte: [f32; 4],
     materiau: [f32; 4],
     decalages: [u32; 4],
-    // x : metallic ; y : transmission ; z : indice de refraction.
+    // x : metallic ; y : transmission ; z : indice de refraction ; w : 1 - tint.
     optique: [f32; 4],
 }
 
@@ -589,13 +589,15 @@ pub(crate) class Traceur {
                     teinte: i.color,
                     materiau: [m.materiau.roughness, m.materiau.specular, if i.highlight { 1.0 } else { 0.0 }, if i.ignore_section { 1.0 } else { 0.0 }],
                     decalages: [d[0], d[1], d[2], 0],
-                    optique: [m.materiau.metallic.clamp(0.0, 1.0), m.materiau.transmission.clamp(0.0, 1.0), m.materiau.ior.clamp(1.0, 3.0), 0.0],
+                    optique: [m.materiau.metallic.clamp(0.0, 1.0), m.materiau.transmission.clamp(0.0, 1.0), m.materiau.ior.clamp(1.0, 3.0), 1.0 - m.materiau.tint.clamp(0.0, 1.0)],
                 });
             }
             let arbre = Bvh::construire(&boites);
             let instances: Vec<InstanceRt> = arbre.ordre.iter().map(|&k| instances[k as usize]).collect();
             let poses: Vec<(MeshId, Mat4)> = arbre.ordre.iter().map(|&k| poses[k as usize]).collect();
             let verre = instances.iter().any(|i| i.optique[1] > 0.0);
+            // Comme `voile` dans rendu.wgsl.
+            let voile = instances.iter().any(|i| i.optique[1] > 0.0 && i.optique[3] > 0.0 && i.optique[2] == 1.0);
             // Coeurs RT : les instances (leur rang dans `instances` en custom
             // data), construites avec les BLAS de la scene s'ils ne le sont pas.
             if self.rt {
@@ -727,7 +729,7 @@ pub(crate) class Traceur {
                 soleil: [soleil.x, soleil.y, soleil.z, 2.5f32.to_radians().cos()],
                 scene: [diagonale * 2e-5, 0.85, 2.8 * vue.soleil_force * e, 0.9 * vue.ciel_force * e],
                 compte: [0, 0, 0, drapeaux],
-                tailles: [instances.len() as u32, 0, 0, verre as u32],
+                tailles: [instances.len() as u32, 0, 0, verre as u32 | (voile as u32) << 1],
                 remplissage: [vue.opacite_coupe, 0.0, 0.0, 0.0],
                 reglages: [allumees.len() as u32, melanger_graine(vue.graine), 0, 0],
                 optique: [lentille.radius, lentille.focus_distance, pres, 0.0],

@@ -82,7 +82,8 @@ struct Instance {
     materiau: vec4<f32>,
     // x : premier noeud ; y : premier triangle ; z : premier sommet.
     decalages: vec4<u32>,
-    // x : metallic ; y : transmission ; z : indice de refraction.
+    // x : metallic ; y : transmission ; z : indice de refraction ; w : la
+    // clarte (1 - `Material::tint` ; 0 : le verre teinte par sa couleur).
     optique: vec4<f32>,
 };
 
@@ -119,6 +120,22 @@ var<private> g_passe: vec3<f32>;
 // La suite stratifiee du pixel (decalage fixe + indice de l'echantillon
 // x nombre d'or) : le choix reflexion / refraction d'une vitre vue de l'oeil.
 var<private> g_strate: f32;
+// Les guides vus au travers de voiles : l'albedo des voiles traverses, et la
+// part de ce qui est derriere (`guider`).
+var<private> g_voile: vec3<f32>;
+var<private> g_reste: f32;
+
+// Ce que la lumiere garde a chaque passage d'une face : la racine de la
+// teinte (la teinte entiere pour une piece traversee), jusqu'a rien de
+// change pour une clarte de 1.
+fn teinte_du_passage(teinte: vec3<f32>, clarte: f32) -> vec3<f32> {
+    return mix(sqrt(teinte), vec3<f32>(1.0), clarte);
+}
+
+// Un voile : une clarte, et un indice de 1 ; on voit tout droit au travers.
+fn voile(optique: vec4<f32>) -> bool {
+    return optique.y > 0.0 && optique.w > 0.0 && optique.z == 1.0;
+}
 
 fn hasard() -> f32 {
     graine = graine * 747796405u + 2891336453u;
@@ -275,13 +292,16 @@ fn dans_l_instance(k: u32, ow: vec3<f32>, dw: vec3<f32>, meilleur: ptr<function,
             if ombre && inst.optique.y > 0.0 {
                 let cn = abs(dot(normalize(cross(e1, e2)), normalize(d)));
                 let r0 = (inst.optique.z - 1.0) / (inst.optique.z + 1.0);
-                let fr = r0 * r0 + (1.0 - r0 * r0) * pow(1.0 - cn, 5.0);
+                var fr = r0 * r0 + (1.0 - r0 * r0) * pow(1.0 - cn, 5.0);
+                if voile(inst.optique) {
+                    fr = 0.0;
+                }
                 let w = 1.0 - u - v;
                 let c0 = sommets[inst.decalages.z + tri.x].couleur;
                 let c1 = sommets[inst.decalages.z + tri.y].couleur;
                 let c2 = sommets[inst.decalages.z + tri.z].couleur;
                 let teinte = lineaire(deballer(c0) * w + deballer(c1) * u + deballer(c2) * v) * lineaire(inst.teinte.rgb);
-                g_passe = g_passe * inst.optique.y * sqrt(teinte) * (1.0 - fr);
+                g_passe = g_passe * inst.optique.y * teinte_du_passage(teinte, inst.optique.w) * (1.0 - fr);
                 if max(g_passe.x, max(g_passe.y, g_passe.z)) < 1e-3 {
                     *meilleur = Touche(t, k, it, u, v);
                     return true;
@@ -637,6 +657,10 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
     var virtuel = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
     // Les passages par le verre plus loin dans le chemin : pas des rebonds.
     var passages = 0;
+    // Rien que des voiles depuis l'oeil : le rayon va tout droit.
+    var droit = true;
+    g_voile = vec3<f32>(0.0);
+    g_reste = 1.0;
     for (var rebond = 0; rebond - miroirs - passages < 3 && rebond < 3 + MIROIRS_MAX; rebond = rebond + 1) {
         // Le rebond compte a partir du premier impact qui n'est ni un miroir
         // ni une vitre ; les passages par le verre n'y comptent pas.
@@ -715,9 +739,10 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             }
             if apparent == 0 {
                 // Vu dans un miroir : le fond, et le disque du soleil
-                // (eclairement / angle solide du disque).
+                // (eclairement / angle solide du disque) ; au travers de
+                // voiles seuls, le fond tel quel.
                 var vu = aces_inverse(rt.fond.rgb);
-                if dot(d, rt.soleil.xyz) >= rt.soleil.w {
+                if !droit && dot(d, rt.soleil.xyz) >= rt.soleil.w {
                     vu = vu + vec3<f32>(rt.scene.z / (2.0 * PI * (1.0 - rt.soleil.w)));
                 }
                 g_albedo = poids * rt.fond.rgb;
@@ -808,7 +833,10 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         if coupee {
             verre = 0.0;
         }
-        let traversant = verre >= 0.99 && rugosite < SEUIL_MIROIR;
+        // Un voile, lui, se traverse tout droit quelle que soit sa part :
+        // ce qu'on voit derriere reste un premier impact.
+        let droite = verre > 0.0 && voile(inst.optique);
+        let traversant = verre >= 0.99 && rugosite < SEUIL_MIROIR && !droite;
         if apparent == 0 && !miroir && !traversant {
             if miroirs == 0 {
                 g_t = distance;
@@ -831,7 +859,41 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         // (hasard() seulement pour le verre : le tirage des autres pieces ne change pas.)
         var traverse = false;
         if verre > 0.0 {
-            traverse = hasard() < verre;
+            if droite && apparent == 0 {
+                // Stratifie, comme les reflets d'une vitre ; le tirage est
+                // ramene a 0..1 pour le verre suivant, qui en reste independant.
+                let u = fract(g_strate);
+                traverse = u < verre;
+                g_strate = select((u - verre) / max(1.0 - verre, 1e-6), u / verre, traverse);
+                if guide {
+                    // Les guides : ce qui compte le plus, le voile ou ce qui
+                    // est derriere ; l'albedo est celui du melange.
+                    traverse = verre >= 0.5;
+                    if traverse {
+                        g_voile = g_voile + g_reste * (1.0 - verre) * poids * albedo;
+                        g_reste = g_reste * verre;
+                    } else {
+                        g_voile = g_voile + g_reste * verre * vec3<f32>(0.5);
+                        g_reste = g_reste * (1.0 - verre);
+                    }
+                }
+            } else {
+                traverse = hasard() < verre;
+            }
+        }
+        if traverse && droite {
+            poids = poids * teinte_du_passage(albedo, inst.optique.w);
+            o = p - n * eps;
+            if apparent == 0 {
+                miroirs = miroirs + 1;
+                parcours = parcours + distance;
+            } else {
+                passages = passages + 1;
+                if densite > 0.0 {
+                    densite = 0.0;
+                }
+            }
+            continue;
         }
         if traverse {
             let eta = select(1.0 / inst.optique.z, inst.optique.z, dos);
@@ -867,9 +929,10 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
                 if dot(d, n) >= 0.0 {
                     break;
                 }
-                poids = poids * sqrt(albedo);
+                poids = poids * teinte_du_passage(albedo, inst.optique.w);
                 o = p - n * eps;
             }
+            droit = false;
             if apparent == 0 && traversant {
                 miroirs = miroirs + 1;
                 parcours = parcours + distance;
@@ -963,6 +1026,7 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
             } else {
                 poids = poids * (f / fv) * (1.0 + l_v) / (1.0 + l_v + lambda_(nl2, a));
             }
+            droit = false;
             if miroir {
                 miroirs = miroirs + 1;
                 parcours = parcours + distance;
@@ -981,6 +1045,21 @@ fn echantillon(px: vec2<f32>, guide: bool) -> vec3<f32> {
         o = po;
     }
     return lumiere;
+}
+
+// Range les guides du debruiteur du pixel `i`. Rend la luminance de leur
+// albedo.
+fn guider(i: u32) -> f32 {
+    let n = g_n / (abs(g_n.x) + abs(g_n.y) + abs(g_n.z));
+    var oct = n.xy;
+    if n.z < 0.0 {
+        oct = (1.0 - abs(n.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
+    }
+    let a = clamp(g_albedo, vec3<f32>(0.0), vec3<f32>(1.0));
+    guides[4u * i] = pack2x16snorm(oct);
+    guides[4u * i + 1u] = bitcast<u32>(g_t);
+    guides[4u * i + 2u] = pack4x8unorm(vec4<f32>(a, 1.0));
+    return max(luminance(max(a, vec3<f32>(0.02))), 0.02);
 }
 
 @compute @workgroup_size(8, 8)
@@ -1006,9 +1085,23 @@ fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
         }
         g_strate = f32(melanger((i * 7919u + 17u) ^ rt.reglages.y) & 0xffffffu) / 16777216.0 + f32(rt.compte.x + k) * 0.618034;
         let px = vec2<f32>(f32(id.x) + hasard(), f32(id.y) + hasard());
-        let e = echantillon(px, rt.compte.x == 0u && k == 0u);
-        if rt.compte.x == 0u && k == 0u {
-            ya = max(luminance(max(clamp(g_albedo, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.02))), 0.02);
+        // Les guides : ceux du tout premier echantillon. Avec des voiles,
+        // leur chemin est force (`traverse`) : un echantillon a part, qui ne
+        // compte pas dans l'image.
+        let premier = rt.compte.x == 0u && k == 0u;
+        let voiles = (rt.tailles.w & 2u) != 0u;
+        if premier && voiles {
+            let suite = graine;
+            let strate = g_strate;
+            _ = echantillon(px, true);
+            g_albedo = g_voile + g_reste * g_albedo;
+            ya = guider(i);
+            graine = suite;
+            g_strate = strate;
+        }
+        let e = echantillon(px, premier && !voiles);
+        if premier && !voiles {
+            ya = guider(i);
         }
         c = c + e;
         // Comprimee (y / (1 + y)) : une luciole ne pese pas plus que 1 dans
@@ -1017,17 +1110,6 @@ fn cs_rendu(@builtin(global_invocation_id) id: vec3<u32>) {
         let yc = y / (1.0 + y);
         comprimee = comprimee + yc;
         carres = carres + yc * yc;
-        // Les guides : le premier impact du tout premier echantillon.
-        if rt.compte.x == 0u && k == 0u {
-            let n = g_n / (abs(g_n.x) + abs(g_n.y) + abs(g_n.z));
-            var oct = n.xy;
-            if n.z < 0.0 {
-                oct = (1.0 - abs(n.yx)) * select(vec2<f32>(-1.0), vec2<f32>(1.0), n.xy >= vec2<f32>(0.0));
-            }
-            guides[4u * i] = pack2x16snorm(oct);
-            guides[4u * i + 1u] = bitcast<u32>(g_t);
-            guides[4u * i + 2u] = pack4x8unorm(vec4<f32>(clamp(g_albedo, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
-        }
     }
     if rt.compte.x > 0u {
         c = c + vec3<f32>(somme[4u * i], somme[4u * i + 1u], somme[4u * i + 2u]);
